@@ -95,6 +95,16 @@ async fn explicit_limits_are_precise_and_unset_fields_stay_unknown() {
             "field {field}"
         );
     }
+    for bad in [
+        json!([limits["free"], limits["pro"], limits["ultra"]]),
+        json!({"free":["42",10],"pro":limits["pro"],"ultra":limits["ultra"]}),
+    ] {
+        fs::write(&config, bad.to_string()).unwrap();
+        assert!(matches!(
+            dn7_server::control_plane(&data.0, ORIGIN, None).await,
+            Err(dn7_server::StartupError::Membership)
+        ));
+    }
     let original = data.0.join("membership.backup");
     fs::rename(&config, &original).unwrap();
     fs::write(&original, limits.to_string()).unwrap();

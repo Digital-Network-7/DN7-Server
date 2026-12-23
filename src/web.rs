@@ -88,8 +88,8 @@ impl<T: DeserializeOwned + Send> FromRequest<State> for Payload<T> {
     type Rejection = Error;
     async fn from_request(req: Request, state: &State) -> Result<Self> {
         one(req.headers(), "content-type")?;
-        let Json(input) =
-            Json::<T>::from_request(req, state)
+        let Json(crate::json::Object(input)) =
+            Json::<crate::json::Object<T>>::from_request(req, state)
                 .await
                 .map_err(|e| match e.status() {
                     StatusCode::PAYLOAD_TOO_LARGE => Error::PayloadTooLarge,

@@ -143,7 +143,7 @@ impl Controller {
     ) -> std::result::Result<(SocketAddr, Router), StartupError> {
         let read = || -> Result<Config> {
             let files = Files::open(dir)?;
-            serde_json::from_slice(&files.read("admin.json")?).map_err(|_| Error::InvalidInput)
+            crate::json::read(&files.read("admin.json")?)
         };
         let config = read().map_err(|_| StartupError::Admin)?;
         let origin = validation::origin(&config.origin).ok_or(StartupError::Admin)?;

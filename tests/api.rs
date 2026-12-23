@@ -612,3 +612,38 @@ async fn every_writable_entry_point_owns_the_same_exclusive_lease() {
     drop(controller);
     let _restarted = data.router();
 }
+
+#[tokio::test]
+async fn http_inputs_require_named_fields_and_preserve_duplicate_detection() {
+    let data = Data::new();
+    let app = data.router();
+    let email = "objects-only@example.invalid";
+    json_req(
+        &app,
+        request("POST", "auth/register"),
+        json!([email, "local test fixture only"]),
+        400,
+    )
+    .await
+    .error("invalid_input");
+    let user = register(&app, email).await;
+    json_req(
+        &app,
+        user.request("POST", "identities"),
+        json!(["identity", "user", "private_key"]),
+        400,
+    )
+    .await
+    .error("invalid_input");
+    send(
+        &app,
+        user.request("POST", "identities")
+            .header(header::CONTENT_TYPE, "application/json"),
+        r#"{"name":"first","name":"second","username":"user","kind":"private_key"}"#,
+        400,
+    )
+    .await
+    .error("invalid_input");
+    let page = empty(&app, user.request("GET", "identities"), 200).await;
+    assert_eq!(page.value["items"], json!([]));
+}

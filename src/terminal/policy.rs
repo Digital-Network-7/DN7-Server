@@ -18,6 +18,7 @@ pub(super) struct Policy {
     pub terminal: SocketAddr,
     pub relay_id: RelayId,
     pub instance_id: String,
+    #[serde(deserialize_with = "crate::json::objects")]
     pub bindings: Vec<Binding>,
 }
 
@@ -58,8 +59,7 @@ pub(super) fn load(
     keys: &mut Keys,
 ) -> Result<(Policy, Transport, transport::Validity)> {
     let files = Files::open(dir)?;
-    let policy: Policy =
-        serde_json::from_slice(&files.read("relay.json")?).map_err(|_| Error::InvalidInput)?;
+    let policy: Policy = crate::json::read(&files.read("relay.json")?)?;
     policy.check(origin)?;
     let (transport, validity) =
         transport::relay(&files, policy.control, keys, "/relay/v1/control")?;

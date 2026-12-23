@@ -19,8 +19,11 @@ struct Limits {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Catalog {
+    #[serde(deserialize_with = "crate::json::object")]
     free: Limits,
+    #[serde(deserialize_with = "crate::json::object")]
     pro: Limits,
+    #[serde(deserialize_with = "crate::json::object")]
     ultra: Limits,
 }
 
@@ -42,7 +45,7 @@ impl Catalog {
             Ok(_) => {}
         }
         let raw = Files::open(data)?.read("membership.json")?;
-        let catalog: Self = serde_json::from_slice(&raw).map_err(|_| Error::InvalidInput)?;
+        let catalog: Self = crate::json::read(&raw)?;
         for item in catalog.offers() {
             if item
                 .limits

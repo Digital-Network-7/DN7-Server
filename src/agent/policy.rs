@@ -51,8 +51,7 @@ pub(crate) type Transport = transport::Transport<Peer>;
 
 pub(crate) fn load(dir: &Path, keys: &mut Keys) -> Result<(Policy, Transport)> {
     let files = Files::open(dir)?;
-    let cfg: Config =
-        serde_json::from_slice(&files.read("agent.json")?).map_err(|_| Error::InvalidInput)?;
+    let cfg: Config = crate::json::read(&files.read("agent.json")?)?;
     if !(1..=CAPACITY).contains(&cfg.installations.len()) {
         return Err(Error::InvalidInput);
     }

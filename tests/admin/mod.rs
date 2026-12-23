@@ -178,6 +178,14 @@ async fn user_identity_and_ordinary_same_site_requests_have_no_admin_authority()
     empty(&admin, Request::builder().uri("/api/v1/auth/me"), 404)
         .await
         .error("not_found");
+    json_req(
+        &admin,
+        admin_req("POST", "auth/login"),
+        json!(["lead", PASSWORD]),
+        400,
+    )
+    .await
+    .error("invalid_input");
     let failed = json!({"username":"lead","password":"local test fixture only"});
     json_req(&admin, admin_req("POST", "auth/login"), failed, 401)
         .await

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](api.zh-CN.md) · [Run the server](../README.md#run)
 
-All paths below are relative to `/api/v1`. Use same-origin fetch with JSON for nonempty request bodies. The server rejects unknown fields. The request body limit is 16 KiB. Responses include `Cache-Control: no-store`. Keep tokens out of URLs, persistent browser state, proxy logs and analytics.
+All paths below are relative to `/api/v1`. Use same-origin fetch and a JSON object with named fields for each nonempty request. Unknown fields, duplicate keys and positional alternatives to objects are rejected. The request body limit is 16 KiB. Responses include `Cache-Control: no-store`. Keep tokens out of URLs, persistent browser state, proxy logs and analytics.
 
 ## Account
 

@@ -22,6 +22,7 @@ struct Config {
     data: SocketAddr,
     relay_id: RelayId,
     instance_id: String,
+    #[serde(deserialize_with = "crate::json::objects")]
     bindings: Vec<Permission>,
 }
 
@@ -125,8 +126,7 @@ pub(crate) fn load(
     keys: &mut Keys,
 ) -> Result<(Registry, Transport)> {
     let files = Files::open(dir)?;
-    let config: Config =
-        serde_json::from_slice(&files.read("transfer.json")?).map_err(|_| Error::InvalidInput)?;
+    let config: Config = crate::json::read(&files.read("transfer.json")?)?;
     canonical_id(&config.instance_id)?;
     let browser = url::Url::parse(origin).map_err(|_| Error::InvalidInput)?;
     let addresses = [config.control, config.data];

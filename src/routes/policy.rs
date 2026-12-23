@@ -4,7 +4,6 @@ use super::Registry;
 use crate::{
     agent,
     error::{Error, Result},
-    json::Object,
     terminal, transfer,
     transport::{self, Files, Keys, Validity},
 };
@@ -27,7 +26,8 @@ struct Config {
     instance_id: InstanceId,
     standby: String,
     control: SocketAddr,
-    peers: Vec<Object<Peer>>,
+    #[serde(deserialize_with = "crate::json::objects")]
+    peers: Vec<Peer>,
 }
 
 #[derive(Deserialize)]
@@ -57,8 +57,7 @@ pub(crate) fn load(
     transfers: &transfer::Registry,
 ) -> Result<(Registry, Transport)> {
     let files = Files::open(dir)?;
-    let Object(cfg): Object<Config> =
-        serde_json::from_slice(&files.read("routes.json")?).map_err(|_| Error::InvalidInput)?;
+    let cfg: Config = crate::json::read(&files.read("routes.json")?)?;
     let instance = cfg.instance_id.to_string();
     let url = format!("wss://{}{}", cfg.standby, v1::STANDBY_PATH);
     let standby = v1::standby_endpoint(&url).map_err(|_| Error::InvalidInput)?;
@@ -74,7 +73,7 @@ pub(crate) fn load(
     }
     let mut peers = HashMap::new();
     let mut ids = HashSet::new();
-    for Object(peer) in cfg.peers {
+    for peer in cfg.peers {
         let slot = peer.installation_id;
         if !agents.contains_key(&slot) {
             return Err(Error::InvalidInput);
