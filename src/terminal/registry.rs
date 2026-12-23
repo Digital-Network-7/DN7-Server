@@ -237,9 +237,11 @@ impl Registry {
              LEFT JOIN browser_sessions b ON b.token_hash=t.login_hash AND b.owner_id=t.owner_id
              LEFT JOIN devices d ON d.id=t.device_id AND d.owner_id=t.owner_id
              LEFT JOIN identities i ON i.id=t.identity_id AND i.owner_id=t.owner_id
+             LEFT JOIN host_key_reviews h ON h.device_id=t.device_id AND h.owner_id=t.owner_id
              WHERE t.completed_at IS NULL AND
                (b.token_hash IS NULL OR b.expires_at<=?1 OR b.issued_at>?1
                 OR d.id IS NULL OR i.id IS NULL OR d.identity_id IS NOT i.id
+                OR (h.device_id IS NOT NULL AND h.state!='trusted')
                 OR d.version!=t.device_version OR i.version!=t.identity_version)",
         )?;
         let invalid = query
@@ -611,6 +613,10 @@ impl Registry {
 }
 
 impl Registry {
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = &crate::assignment::Binding> {
+        self.policy.iter().flat_map(|p| p.bindings.iter())
+    }
+
     pub(crate) fn meter_profile(&self) -> Option<crate::metering::Profile<'_>> {
         let policy = self.policy.as_ref()?;
         Some((

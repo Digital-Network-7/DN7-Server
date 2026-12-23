@@ -42,6 +42,8 @@ struct Permission {
     kind: String,
     algorithm: String,
     fingerprint: String,
+    #[serde(default)]
+    require_owner_confirmation: bool,
     budget_ref: String,
     root_ref: String,
     operations: Vec<String>,
@@ -96,6 +98,7 @@ impl Permission {
             kind: self.kind,
             algorithm: self.algorithm,
             fingerprint: self.fingerprint,
+            require_owner_confirmation: self.require_owner_confirmation,
             budget_ref: self.budget_ref,
         };
         if target.host != "127.0.0.1"

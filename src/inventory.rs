@@ -42,6 +42,7 @@ impl<T: Serialize> Record<T> {
 }
 
 pub(crate) trait Entry: Sized + Serialize + Send + 'static {
+    const CHECK_HOST_KEYS: bool = false;
     // Only compile-time SQL prefixes enter the query builder, never user data.
     const SELECT: &'static str;
     const DELETE: &'static str;
@@ -120,8 +121,11 @@ pub(crate) async fn create<T: Entry>(
     let data = input.normalize()?;
     let id = Uuid::new_v4().to_string();
     let record = session
-        .access(&state, move |tx, user| {
+        .coordinated(&state, move |tx, user, _, _, registry| {
             data.write(tx, &user.id, &id, None)?;
+            if T::CHECK_HOST_KEYS {
+                crate::host_keys::asset_written(tx, registry, &user.id, &id)?;
+            }
             lookup::<T>(tx, &user.id, &id)
         })
         .await?;
@@ -137,11 +141,14 @@ pub(crate) async fn update<T: Entry>(
 ) -> Result<Response> {
     let data = input.normalize()?;
     let record = session
-        .access(&state, move |tx, user| {
+        .coordinated(&state, move |tx, user, _, _, registry| {
             if lookup::<T>(tx, &user.id, &id)?.version != version {
                 return Err(Error::VersionConflict);
             }
             data.write(tx, &user.id, &id, Some(version))?;
+            if T::CHECK_HOST_KEYS {
+                crate::host_keys::asset_written(tx, registry, &user.id, &id)?;
+            }
             lookup::<T>(tx, &user.id, &id)
         })
         .await?;
@@ -177,6 +184,7 @@ pub(crate) struct Identity {
 }
 
 impl Entry for Identity {
+    const CHECK_HOST_KEYS: bool = true;
     const SELECT: &'static str = "SELECT id, version, name, username, kind FROM identities";
     const DELETE: &'static str = "DELETE FROM identities WHERE owner_id=? AND id=? AND version=?";
 
@@ -250,6 +258,7 @@ pub(crate) struct Device {
 }
 
 impl Entry for Device {
+    const CHECK_HOST_KEYS: bool = true;
     const SELECT: &'static str =
         "SELECT id, version, name, host, port, group_name, tags_json, identity_id FROM devices";
     const DELETE: &'static str = "DELETE FROM devices WHERE owner_id=? AND id=? AND version=?";

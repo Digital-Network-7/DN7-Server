@@ -72,3 +72,7 @@ The private SQLite journal retains the canonical create body, including its rela
 Progress and publication intent are committed before acknowledgment. Every incoming control connection starts a new generation. Disconnects, restarts or a failed durable commit close prior authorizations. During an upload, loss of confirmation after `committing` produces `uncertain`. Preserve the task ID, inspect `cleanup_pending` and obtain independent evidence at the destination. Never automatically publish again, delete a destination or assume a temporary file is yours.
 
 Run `cargo test --frozen --test api -- transfer::` for [local mTLS and SQLite recovery tests](../tests/transfer/mod.rs).
+
+## SSH host key review
+
+For a new owner-reviewed enrollment, include `"require_owner_confirmation": true` in each matching Server binding. Apply the same value to both roles. Read the [review procedure](host-keys.md) before enabling it.

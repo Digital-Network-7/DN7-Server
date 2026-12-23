@@ -480,6 +480,12 @@ impl Registry {
 type ReplyBody = (Body, Option<Gate>);
 
 impl Registry {
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = &crate::assignment::Binding> {
+        self.policy
+            .iter()
+            .flat_map(|p| p.bindings.iter().map(|b| &b.target))
+    }
+
     pub(crate) fn meter_profile(&self) -> Option<crate::metering::Profile<'_>> {
         let p = self.policy.as_ref()?;
         Some((

@@ -71,3 +71,7 @@ SQLite journals the canonical request, owner and assignment metadata, progress, 
 The first ticket lasts up to 30 seconds. Setup has a 20-second deadline after redemption, leases last up to 60 seconds and cleanup has 5 seconds. Login and certificate deadlines also apply. Revocations are published after a successful commit. A blocked authorization write is abandoned and the socket closed if permission ends during that write. Duplicate renewal acknowledgements carry only the remaining duration. An individual control denial is nonfatal. Known disconnects close grants promptly. Inventory and browser login changes are checked in the same serialized database operation.
 
 Run `cargo test --frozen --test api -- terminal::` for the [control tests](../tests/terminal/mod.rs). They generate private certificates and exercise real loopback mTLS and WebSocket traffic. They do not contact SSH hosts. [Online metering](metering.md) requires its own control role. Dynamic scheduling, credential delivery, policy distribution and public deployment remain separate tasks.
+
+## SSH host key review
+
+For a new owner-reviewed enrollment, include `"require_owner_confirmation": true` in each matching Server binding. Apply the same value to both roles. Read the [review procedure](host-keys.md) before enabling it.

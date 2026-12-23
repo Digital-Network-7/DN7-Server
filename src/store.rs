@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0010_metering_delivery.sql"),
     include_str!("../migrations/0011_traffic_history.sql"),
     include_str!("../migrations/0012_node_budget.sql"),
+    include_str!("../migrations/0013_host_keys.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -131,6 +132,7 @@ impl Store {
             Instant::now(),
         )?;
         registry.metering.enforce_mode(&tx, data_roles)?;
+        crate::host_keys::prepare(&tx, &registry)?;
         registry.terminals.reset(&tx)?;
         registry.transfers.reset(&tx, wall()?)?;
         registry.routes.reset(&tx)?;
@@ -454,6 +456,76 @@ mod tests {
             INSERT INTO admin_events(sequence,occurred_at,action,outcome,subject_id,previous,current)
             VALUES(91,456,'account.state','ok','old','active','suspended');").unwrap();
         db
+    }
+
+    #[test]
+    fn host_keys_upgrade_preserves_inventory_orders_and_owner_isolation() {
+        let root = Temp::new();
+        let mut db = existing_accounts(&root);
+        for (index, migration) in MIGRATIONS.iter().enumerate().take(12).skip(5) {
+            db.execute_batch(migration).unwrap();
+            let checksum = digest(&SHA256, migration.as_bytes());
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?,?)",
+                params![index + 1, checksum.as_ref()],
+            )
+            .unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO identities(id, owner_id, name, username, kind, version)
+            VALUES('login','old','Existing identity','owner','private_key',5);
+            INSERT INTO devices(id,owner_id,name,host,port,group_name,tags_json,identity_id,version)
+            VALUES ('x','old','First','one.invalid',22,'lab','[]','login',8),
+                   ('y','old','Second','two.invalid',2222,'lab','[]','login',17);",
+        )
+        .unwrap();
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        let records: String = db
+            .query_row(
+                "SELECT group_concat(id||'/'||version||'/'||identity_id, ',')
+            FROM (SELECT * FROM devices WHERE owner_id='old' ORDER BY id)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(records, "x/8/login,y/17/login");
+        assert_eq!(
+            db.query_row(
+                "SELECT version FROM identities WHERE id='login'",
+                [],
+                |row| row.get::<_, u64>(0)
+            )
+            .unwrap(),
+            5
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM host_key_reviews", [], |row| row
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+        let insert = "INSERT INTO host_key_reviews(owner_id,device_id,review_json,confirmed_before)
+            VALUES(?,'x',json_object('version',1,'state','pending','source','operator',
+              'target',json_object('device_id','x')),0)";
+        assert!(db.execute(insert, ["other"]).is_err());
+        assert_eq!(db.execute(insert, ["old"]).unwrap(), 1);
+        assert_eq!(
+            db.execute("DELETE FROM devices WHERE id='x'", []).unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM host_key_reviews", [], |row| row
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
     }
 
     #[test]

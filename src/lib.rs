@@ -11,6 +11,7 @@ mod assignment;
 mod capacity;
 mod control;
 mod error;
+mod host_keys;
 mod inventory;
 mod json;
 mod membership;
@@ -195,6 +196,10 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
         .merge(terminal::routes())
         .merge(transfer::routes())
         .merge(agent::routes())
+        .route(
+            "/api/v1/host-keys/{id}",
+            get(host_keys::inspect).put(host_keys::update),
+        )
         .route("/api/v1/account/membership", get(membership::overview))
         .route("/api/v1/account/usage", get(membership::usage::history))
         .route("/api/v1/auth/register", post(account::register))

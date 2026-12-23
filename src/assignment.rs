@@ -19,6 +19,8 @@ pub(crate) struct Binding {
     pub kind: String,
     pub algorithm: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub require_owner_confirmation: bool,
     pub budget_ref: String,
 }
 
@@ -26,6 +28,10 @@ impl Binding {
     /// Called inside a serialized transaction. The static mapping cannot turn
     /// an unlinked identity, a moved host or a stale approval into a grant.
     pub fn current(&self, tx: &Transaction<'_>) -> Result<bool> {
+        Ok(self.matches_inventory(tx)? && crate::host_keys::permits(tx, self)?)
+    }
+
+    pub(crate) fn matches_inventory(&self, tx: &Transaction<'_>) -> Result<bool> {
         Ok(tx.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM devices d JOIN identities i
@@ -62,6 +68,7 @@ impl Binding {
             && !self.username.chars().any(char::is_whitespace)
             && matches!(self.kind.as_str(), "private_key" | "password")
             && printable(&self.algorithm)
+            && (!self.require_owner_confirmation || self.algorithm == "ssh-ed25519")
             && printable(&self.budget_ref)
             && fingerprint.is_some_and(|bytes| bytes.len() == 32)
     }

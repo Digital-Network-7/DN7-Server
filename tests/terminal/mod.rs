@@ -1,4 +1,5 @@
 //! Real mTLS and WebSocket Relay peers coupled to the same-origin API.
+mod host_keys;
 mod traffic;
 use super::transport::{self, Failure, Socket};
 use super::*;
@@ -89,12 +90,19 @@ impl Rig {
     }
 
     async fn build(managed: bool) -> (Self, Option<Router>) {
+        Self::configured(managed, false).await
+    }
+
+    async fn configured(managed: bool, review: bool) -> (Self, Option<Router>) {
         let data = Data::new();
         if managed {
             super::admin::provision(&data, "lead", "administrator").await;
         }
         let app = data.router();
-        let (alice, binding) = transport::asset(&app, "Edge.Example.Invalid").await;
+        let (alice, mut binding) = transport::asset(&app, "Edge.Example.Invalid").await;
+        if review {
+            binding["require_owner_confirmation"] = json!(true);
+        }
         let request = json!({"device_id":binding["device_id"],"identity_id":binding["identity_id"],
             "purpose":"terminal","terminal":{"cols":137,"rows":43}});
         drop(app);

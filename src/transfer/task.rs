@@ -263,6 +263,7 @@ mod tests {
             kind: "private_key".into(),
             algorithm: "ssh-ed25519".into(),
             fingerprint: "test".into(),
+            require_owner_confirmation: false,
             budget_ref: "owner".into(),
         };
         let request = Create {

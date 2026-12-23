@@ -72,3 +72,7 @@ cargo run --frozen -- --data-dir .local --origin https://localhost:5173 --transf
 先持久化进度与发布意图，再发送确认。每次控制连接均生成新代次。断线、重启或数据库提交失败会关闭原授权。上传进入 `committing` 后若未获确认，状态保留为 `uncertain`。保留任务 ID，核对 `cleanup_pending` 并独立核验目标端结果。禁止自动重复发布、删除目标或假定临时文件的归属。
 
 执行 `cargo test --frozen --test api -- transfer::` 可运行[本机 mTLS 与 SQLite 恢复测试](../tests/transfer/mod.rs)。
+
+## SSH 主机密钥复核
+
+新的用户复核模式需在 Server 对应绑定里添加 `"require_owner_confirmation": true`。同一设备的终端和文件角色设置必须一致。启用前请阅读[复核流程](host-keys.zh-CN.md)。

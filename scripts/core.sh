@@ -13,23 +13,24 @@ case "$*" in
     *) echo "usage: sh scripts/core.sh prepare|check" >&2; exit 2 ;;
 esac
 
-# The lock is data. Accept exactly these thirteen fields, with full SHA-256 IDs.
+# The lock is data. Accept exactly these fifteen fields, with full SHA-256 IDs.
 repo=https://github.com/Digital-Network-7/DN7-Core.git
 tag=v0.1.0-rc.1
 ref=refs/tags/$tag
-core=.deps/DN7-Core-metering-v1
+core=.deps/DN7-Core-host-keys-v1
 [ -f core.lock ] && [ ! -L core.lock ] || fail "missing or invalid core.lock"
 base=$(sed -n 's/^commit=//p' core.lock)
 agent=$(sed -n 's/^agent_commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
 enrollment=$(sed -n 's/^enrollment_commit=//p' core.lock)
 route=$(sed -n 's/^route_commit=//p' core.lock)
-commit=$(sed -n 's/^metering_commit=//p' core.lock)
-case "$base$agent$transfer$enrollment$route$commit" in
+metering=$(sed -n 's/^metering_commit=//p' core.lock)
+commit=$(sed -n 's/^host_keys_commit=//p' core.lock)
+case "$base$agent$transfer$enrollment$route$metering$commit" in
     *[!0-9a-f]*) fail "invalid commit in core.lock" ;;
 esac
-[ "${#base}" -eq 64 ] && [ "${#agent}" -eq 64 ] && [ "${#transfer}" -eq 64 ] && [ "${#enrollment}" -eq 64 ] && [ "${#route}" -eq 64 ] && [ "${#commit}" -eq 64 ] || fail "expected full SHA-256 commit in core.lock"
-printf 'repository=%s\ntag=%s\ncommit=%s\nprotocol=V1\nagent_commit=%s\nagent_protocol=V1\ntransfer_commit=%s\ntransfer_protocol=V1\nenrollment_commit=%s\nroute_commit=%s\nroute_protocol=V1\nmetering_commit=%s\nmetering_protocol=V1\n' "$repo" "$tag" "$base" "$agent" "$transfer" "$enrollment" "$route" "$commit" |
+[ "${#base}" -eq 64 ] && [ "${#agent}" -eq 64 ] && [ "${#transfer}" -eq 64 ] && [ "${#enrollment}" -eq 64 ] && [ "${#route}" -eq 64 ] && [ "${#metering}" -eq 64 ] && [ "${#commit}" -eq 64 ] || fail "expected full SHA-256 commit in core.lock"
+printf 'repository=%s\ntag=%s\ncommit=%s\nprotocol=V1\nagent_commit=%s\nagent_protocol=V1\ntransfer_commit=%s\ntransfer_protocol=V1\nenrollment_commit=%s\nroute_commit=%s\nroute_protocol=V1\nmetering_commit=%s\nmetering_protocol=V1\nhost_keys_commit=%s\nhost_keys_protocol=V1\n' "$repo" "$tag" "$base" "$agent" "$transfer" "$enrollment" "$route" "$metering" "$commit" |
     cmp -s - core.lock || fail "invalid core.lock (expected DN7-Core $tag, protocol V1)"
 
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -49,10 +50,12 @@ check_tag() {
         fail "enrollment must descend from Transfer V1"
     git -C "$1" merge-base --is-ancestor "$enrollment" "$route" ||
         fail "route must descend from file enrollment"
-    git -C "$1" merge-base --is-ancestor "$route" "$commit" ||
+    git -C "$1" merge-base --is-ancestor "$route" "$metering" ||
         fail "metering must descend from Route V1"
+    git -C "$1" merge-base --is-ancestor "$metering" "$commit" ||
+        fail "host keys must descend from Metering V1"
     git -C "$1" merge-base --is-ancestor "$commit" refs/remotes/origin/main ||
-        fail "metering revision is absent from fetched main history"
+        fail "host keys revision is absent from fetched main history"
     git -C "$1" diff --quiet --no-ext-diff "$base" "$commit" -- \
         contracts/v1 crates/dn7-protocol/src/v1 crates/dn7-types ||
         fail "terminal V1 or shared type definitions diverge from baseline"
@@ -64,8 +67,13 @@ check_tag() {
         fail "missing file enrollment"
     git -C "$1" cat-file -e "$route:crates/dn7-protocol/src/route/v1/mod.rs" ||
         fail "missing Route V1"
-    git -C "$1" cat-file -e "$commit:crates/dn7-protocol/src/metering/v1/mod.rs" ||
+    git -C "$1" cat-file -e "$metering:crates/dn7-protocol/src/metering/v1/mod.rs" ||
         fail "missing Metering V1"
+    git -C "$1" cat-file -e "$commit:crates/dn7-protocol/src/host_keys/v1/mod.rs" ||
+        fail "missing host keys V1"
+    git -C "$1" diff --quiet --no-ext-diff "$metering" "$commit" -- \
+        contracts/metering/v1 crates/dn7-protocol/src/metering ||
+        fail "Metering V1 definitions diverge from baseline"
     git -C "$1" diff --quiet --no-ext-diff "$route" "$commit" -- \
         contracts/route/v1 crates/dn7-protocol/src/route ||
         fail "Route V1 definitions diverge from baseline"
@@ -108,7 +116,7 @@ if [ "$1" = prepare ]; then
         mkdir -p .deps
         work=$(mktemp -d .deps/.prepare.XXXXXXXX)
         trap 'rm -rf "$work"' EXIT
-        candidate=$work/DN7-Core-metering-v1
+        candidate=$work/DN7-Core-host-keys-v1
         git init --quiet --object-format=sha256 "$candidate"
         git -C "$candidate" remote add origin "$repo"
         git -C "$candidate" fetch --quiet --no-tags origin "$ref:$ref" refs/heads/main:refs/remotes/origin/main
@@ -121,4 +129,4 @@ if [ "$1" = prepare ]; then
     fi
 fi
 check_tree "$core"
-printf 'Core %s terminal baseline, Agent V1, Transfer V1, file enrollment, Route V1 and Metering V1 verified at %s\n' "$tag" "$commit"
+printf 'Core %s terminal baseline, Agent V1, Transfer V1, file enrollment, Route V1, Metering V1 and host keys V1 verified at %s\n' "$tag" "$commit"

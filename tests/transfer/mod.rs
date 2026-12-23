@@ -1,5 +1,6 @@
 //! Independent loopback mTLS WebSocket peers, real account and inventory
 //! transactions, native Core requests and the durable file task journal.
+mod host_keys;
 mod traffic;
 use super::transport::{self, Socket};
 use super::*;
@@ -138,12 +139,18 @@ impl Rig {
         Self::build(json!(["list", "download", "upload"]), false).await
     }
     async fn build(operations: Value, managed: bool) -> Self {
+        Self::configured(operations, managed, false).await
+    }
+    async fn configured(operations: Value, managed: bool, review: bool) -> Self {
         let data = Data::new();
         if managed {
             super::admin::provision(&data, "lead", "administrator").await;
         }
         let app = data.router();
-        let (alice, binding) = transport::asset(&app, "127.0.0.1").await;
+        let (alice, mut binding) = transport::asset(&app, "127.0.0.1").await;
+        if review {
+            binding["require_owner_confirmation"] = json!(true);
+        }
         let other = register(&app, "other@example.invalid").await;
         drop(app);
         let files = Files::new(binding, operations);
