@@ -6,19 +6,42 @@
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
-DN7 的控制平面，负责持久保存账户与主机信息、校验连接请求，并调度承载实时会话的中继节点。
+DN7 Server 是第七网络的控制平面。现在可以在本机注册、登录、保存 SSH 主机和身份元数据，并通过同源 [WebApp](https://github.com/Digital-Network-7/DN7-WebApp) 管理它们。数据与登录会话在重启后保留。
 
-> 当前处于规划阶段。下列功能是首阶段的设计目标，尚无可运行版本。
+**本地联调阶段。** 目前注册时仅以邮箱标识账户，尚未验证邮箱归属。请使用测试账户。身份只存名称、用户名和认证类型，不接收 SSH 密码或密钥。当前程序尚不能签发终端票据。
 
-## 首阶段计划
+## 启动
 
-- 管理账户、登录会话、设备访问和多因素认证。
-- 同步各客户端的主机资产、凭据关联和快捷指令。
-- 记录订阅和用量，执行账户配额策略，并按节点健康状况和可用容量分配中继。
+在 macOS 或 Linux 上安装 [rustup](https://rustup.rs/) 和 C 编译工具链。构建会编译内置 SQLite。[工具链](rust-toolchain.toml)固定 Rust 1.100.1，最低支持 1.96.0。
 
-## 建立连接
+```sh
+cargo fetch --locked
+cargo run --frozen -- --data-dir .local --origin http://localhost:5173
+```
 
-客户端申请连接已保存的主机。DN7 Server 校验账户、选定节点并返回会话授权。客户端直接通过该节点传输终端数据和文件，节点将用量上报给 DN7 Server 汇总。
+- 在仓库根目录执行。首次运行会创建权限为 `0700` 的 `.local` 目录和 `0600` 的 `control.sqlite3` 文件。请让父目录由服务账户控制。程序拒绝权限过宽的目录、数据库软链接以及不认识的迁移记录。
+- 仅监听回环地址，默认 `127.0.0.1:18700`，可通过 `--listen` 修改。让 WebApp 的同源代理将 `/api/` 转发到这里，保留原始 `Origin`。浏览器使用 `localhost`，与联调 Relay 的 `127.0.0.1` 区分。
+- `--origin` 是浏览器看到的精确来源，不带路径或末尾斜杠。HTTP 只接受 `localhost`。浏览器若限制本机 Secure Cookie，请使用受信任的本地 HTTPS，并对应修改 `--origin`。请勿把此服务直接开放到公网。
+- 停止服务可用 Ctrl+C 或 SIGTERM。数据库启用了 WAL，请在完整停止后备份整个私有目录，包含日志文件。先在独立副本上验证升级。
+
+[浏览器接口与错误码](docs/api.zh-CN.md) · [数据库迁移](migrations/0001_accounts.sql) · [独立进程测试](tests/process.rs)
+
+## 验证
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --frozen -- -D warnings
+cargo test --frozen
+cargo build --release --frozen
+```
+
+[CI](.github/workflows/ci.yml) 在 macOS 与 Ubuntu 上使用两版 Rust。独立进程测试需监听随机回环端口，全部凭据与数据均为临时生成。测试覆盖持久化、登出、并发编辑、跨账户权限、错误请求与迁移保护。
+
+## 后续工作
+
+- 依据 [Core V1](https://github.com/Digital-Network-7/DN7-Core/blob/v0.1.0-rc.1/contracts/v1/protocol.zh-CN.md) 接入真实会话授权、主机指纹核验、临时凭据与 Relay 选点。
+- 扩展设备访问权限、邮箱验证、多因素认证、凭据管理和快捷指令。
+- 接入 Agent 在线状态、订阅、用量计量和跨节点配额。当前 SQLite 方案面向单节点本地控制平面。
 
 ## 相关项目
 

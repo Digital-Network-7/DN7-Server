@@ -6,19 +6,42 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-The control plane for DN7. It will store account and host data, authorize connection requests, and coordinate the relay nodes that carry live sessions.
+DN7 Server is the DN7 control plane. You can register locally, sign in, and manage SSH hosts and identity metadata from the same-origin [Web App](https://github.com/Digital-Network-7/DN7-WebApp). Accounts, browser sessions and saved records survive restarts.
 
-> We are planning the first release. No runnable build is available yet.
+**Local integration stage.** Sign-up treats an email address as an account name. Email ownership verification is pending, so use test accounts. Identities contain a label, username and authentication type. The service rejects SSH passwords and keys. Terminal grant issuance is pending.
 
-## Planned features
+## Run
 
-- Manage accounts, sign-in sessions, device access, and multi-factor authentication.
-- Sync saved hosts, credential references, and command snippets across clients.
-- Track subscriptions and usage, apply account limits, and select relays using node health and capacity.
+Install [rustup](https://rustup.rs/) and a C toolchain on macOS or Linux. The build compiles bundled SQLite. [rust-toolchain.toml](rust-toolchain.toml) selects Rust 1.100.1. The minimum supported version is 1.96.0.
 
-## Opening a connection
+```sh
+cargo fetch --locked
+cargo run --frozen -- --data-dir .local --origin http://localhost:5173
+```
 
-A client requests access to a saved host. DN7 Server checks the account, selects a relay, and returns a session grant. The client sends terminal and file data directly through that relay. Usage reports return to DN7 Server for accounting.
+- Run from the repository root. The server creates `.local` with mode `0700` and `control.sqlite3` with mode `0600`. Keep the parent directory under the service account's control. Permissive directories, symlinked databases and unrecognized migration histories fail startup.
+- The listener accepts loopback addresses only. It defaults to `127.0.0.1:18700` and supports `--listen`. Forward `/api/` through the Web App's same-origin proxy and preserve the browser's `Origin`. Use `localhost` for the browser and `127.0.0.1` for the lab Relay to keep the hosts separate.
+- Set `--origin` to the exact browser origin without a path or trailing slash. HTTP is limited to `localhost`. If the browser restricts local Secure cookies, use trusted local HTTPS and update `--origin`. Keep this service off the public network.
+- Stop with Ctrl+C or SIGTERM. SQLite uses WAL. Take backups of the entire private directory, including journal files, after a complete shutdown. Rehearse upgrades on a separate copy.
+
+[Browser API and errors](docs/api.md) · [Database migration](migrations/0001_accounts.sql) · [Process tests](tests/process.rs)
+
+## Verify
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --frozen -- -D warnings
+cargo test --frozen
+cargo build --release --frozen
+```
+
+[CI](.github/workflows/ci.yml) runs both toolchains on macOS and Ubuntu. Process tests require random loopback ports and use disposable credentials and data. Tests exercise persistence, logout, concurrent editors, ownership, malformed requests and migration checks.
+
+## Planned work
+
+- Integrate session grants, host key approval, temporary credentials and Relay selection with [Core V1](https://github.com/Digital-Network-7/DN7-Core/blob/v0.1.0-rc.1/contracts/v1/protocol.md).
+- Add device access controls, email verification, multi-factor authentication, credential management and command snippets.
+- Connect Agent status, subscriptions, usage reports and cross-node budgets. The current SQLite design targets a single local control plane.
 
 ## Related projects
 

@@ -1,0 +1,75 @@
+# Browser API
+
+**English** · [简体中文](api.zh-CN.md) · [Run the server](../README.md#run)
+
+All paths below are relative to `/api/v1`. Use same-origin fetch with JSON for nonempty request bodies. The server rejects unknown fields. The request body limit is 16 KiB. Responses include `Cache-Control: no-store`. Keep tokens out of URLs, persistent browser state, proxy logs and analytics.
+
+## Account
+
+| Request | Body | Successful response |
+| --- | --- | --- |
+| `POST /auth/register` | `{email,password}` | 201 with sign-in |
+| `POST /auth/login` | `{email,password}` | 200 with a fresh session |
+| `GET /auth/me` | Empty | 200 with the current session |
+| `POST /auth/logout` | Empty | 204 and cookie expiry |
+
+Registration, login and the current session return `{user:{id,email,plan},csrf_token}`. Account names are trimmed ASCII email addresses normalized to lowercase. Passwords are 12–128 UTF-8 bytes without normalization. Password verification uses [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) with a fresh salt, 19 MiB, two passes and one lane. Two hashes may run at once. The server limits attempts per 60-second window to 10 per normalized email and 240 in total. Registration and login share the counters. This local limit needs edge controls before opening sign-up to the internet.
+
+The [host-only cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie) `__Host-dn7_session` uses `Path=/`, `Secure`, `HttpOnly` and `SameSite=Strict`. Sessions expire after 24 hours. Registration and login replace the browser's prior session. Separate browsers remain signed in. Logout invalidates the current session in storage before clearing the cookie.
+
+Send the exact configured `Origin` on writes. Except at login and registration, also send `X-CSRF-Token` with the current `csrf_token`. Keep that value in memory and restore it with `GET /auth/me` after a reload. It remains stable until the session changes. Never automatically retry a write under another account. See [OWASP's CSRF reference](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
+
+## Inventory
+
+Both `/identities` and `/devices` require sign-in. Use these request shapes for creation and full replacement.
+
+```json
+{
+  "name": "Operations",
+  "username": "operator",
+  "kind": "private_key"
+}
+```
+
+```json
+{
+  "name": "Gateway",
+  "host": "gateway.example.invalid",
+  "port": 22,
+  "group": "Operations",
+  "tags": ["linux", "edge"],
+  "identity_id": null
+}
+```
+
+- Names contain 1–80 characters. The SSH username contains 1–64 characters without whitespace. An identity's kind is `password` or `private_key`. Both describe a login method only. There is no credential field.
+- Use an ASCII DNS name, an IPv4 address or a bare IPv6 literal with an integer port from 1 to 65535. Saving an address does not authorize a network connection.
+- Set `group` to a string up to 64 characters, or `""` for ungrouped. Use up to 16 tags of 1–32 characters each. The server trims them and keeps the first occurrence.
+- An identity reference must belong to the same account. Pass `null` to detach a device. Detach all linked devices before deleting an identity.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /devices` | 200 with `{items,next_cursor}`. Up to 100 records by UUID, ascending. When the cursor is non-null, append `?after=<cursor>` to the next request. |
+| `POST /devices` | 201 with the saved record and a strong ETag. |
+| `GET /devices/{id}` | 200 with the record and ETag. Other accounts' records return 404. |
+| `PUT /devices/{id}` | 200 with the replacement and its next ETag. |
+| `DELETE /devices/{id}` | 204. |
+
+Replace `devices` with `identities` for the same operations. The server adds `id` and a numeric `version`, starting at 1. Omit them from input. PUT and DELETE require the exact current tag, such as `If-Match: "1"`. On 412, reload and resolve the conflict before resubmitting. Cursors do not establish a snapshot across requests.
+
+## Errors
+
+The application returns `{"error":{"code":"invalid_input"}}` for validation failures. A timeout or proxy error may have no JSON body. Reconcile state before repeating a write with an unknown outcome.
+
+| HTTP status | Code |
+| --- | --- |
+| 400 | `invalid_input` |
+| 401 | `unauthorized`, `invalid_credentials` |
+| 403 | `origin_denied`, `csrf_invalid` |
+| 404, 405 | `not_found`, `method_not_allowed` |
+| 409 | `email_taken`, `invalid_identity`, `identity_in_use` |
+| 412, 428 | `version_conflict`, `precondition_required` |
+| 413, 415 | `payload_too_large`, `unsupported_media_type` |
+| 429, 503 | `rate_limited`, `unavailable` |
+
+The API tests cover [account isolation and concurrent edits](../tests/api.rs). The [restart test](../tests/process.rs) uses a standalone process with temporary state.
