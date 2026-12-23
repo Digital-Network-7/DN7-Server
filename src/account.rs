@@ -172,7 +172,7 @@ impl Session {
                 User,
                 digest::Digest,
                 i64,
-                &mut crate::terminal::Registry,
+                &mut crate::store::Registry,
             ) -> Result<T>
             + Send
             + 'static,

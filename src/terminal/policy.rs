@@ -113,7 +113,7 @@ impl Policy {
     }
 }
 
-pub(super) type Transport = transport::Transport<()>;
+pub(crate) type Transport = transport::Transport<()>;
 
 pub(super) fn load(dir: &Path, origin: &str, keys: &mut Keys) -> Result<(Policy, Transport)> {
     let files = Files::open(dir)?;

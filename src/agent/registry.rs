@@ -1,0 +1,272 @@
+//! Live enrollment and control handles run on the SQLite owner thread.
+//! Peer events are published only after a successful durable commit.
+mod pairing;
+
+use super::{
+    fresh,
+    policy::{Peer, Policy, Role, Validity},
+    storage,
+};
+use crate::error::{Error, Result};
+use dn7_protocol::{
+    agent::v1::{
+        AgentId, Binding, Body, Control, Failure, FailureCode, Heartbeat, Metrics, Presence,
+        Register, Registered,
+    },
+    types::RequestId,
+};
+use rusqlite::Transaction;
+use serde::Serialize;
+use std::{collections::HashMap, num::NonZeroU32, time::Instant};
+use tokio::sync::oneshot;
+
+const INTERVAL: NonZeroU32 = NonZeroU32::new(30_000).unwrap();
+
+pub(super) struct Opened {
+    pub(super) reply: Body,
+    pub(super) event: Option<oneshot::Receiver<Body>>,
+}
+
+struct Live {
+    validity: Validity,
+    control: Control,
+    presence: Presence,
+    metrics: Option<Metrics>,
+    event: oneshot::Sender<Body>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Device {
+    #[serde(flatten)]
+    binding: Binding,
+    device_name: String,
+    online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<Metrics>,
+}
+
+pub(crate) struct Registry {
+    policy: Policy,
+    origin: Instant,
+    enrollments: HashMap<RequestId, pairing::Enrollment>,
+    live: HashMap<AgentId, Live>,
+    events: Vec<(oneshot::Sender<Body>, Body)>,
+}
+
+fn failure(code: FailureCode) -> Failure {
+    Failure {
+        code,
+        retry_after_ms: (code == FailureCode::Busy).then_some(NonZeroU32::new(60_000).unwrap()),
+    }
+}
+
+impl Registry {
+    pub(crate) fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            origin: Instant::now(),
+            enrollments: HashMap::new(),
+            live: HashMap::new(),
+            events: Vec::new(),
+        }
+    }
+    pub(super) fn enabled(&self) -> bool {
+        let now = Instant::now();
+        self.policy.values().any(|s| s.pairing_validity().live(now))
+    }
+
+    pub(crate) fn fence(&mut self) {
+        self.events.clear();
+        self.live.clear();
+        self.enrollments.clear();
+    }
+
+    pub(crate) fn committed(&mut self) {
+        for (event, body) in self.events.drain(..) {
+            let _ = event.send(body);
+        }
+    }
+
+    pub(crate) fn expire(&mut self, now: Instant) {
+        self.enrollments.retain(|slot, enrollment| {
+            self.policy
+                .get(slot)
+                .is_some_and(|s| s.pairing_validity().live(now))
+                && enrollment.active(now)
+        });
+        let elapsed = now.saturating_duration_since(self.origin);
+        self.live.retain(|_, live| {
+            !live.event.is_closed() && live.validity.live(now) && live.presence.is_online(elapsed)
+        });
+    }
+
+    pub(super) fn devices(&self, tx: &Transaction<'_>, owner: &str) -> Result<Vec<Device>> {
+        let mut items = Vec::new();
+        for (binding, device_name) in storage::devices(tx, owner)? {
+            let online = self
+                .live
+                .get(&binding.agent_id)
+                .filter(|l| l.control.binding == binding && !l.event.is_closed());
+            items.push(Device {
+                binding,
+                device_name,
+                online: online.is_some(),
+                metrics: online.and_then(|l| l.metrics),
+            });
+        }
+        Ok(items)
+    }
+
+    fn retire(&mut self, binding: Binding) {
+        if let Some(live) = self.live.remove(&binding.agent_id) {
+            self.events.push((live.event, Body::Revoked(live.control)));
+        }
+        for enrollment in self.enrollments.values_mut() {
+            enrollment.invalidate(binding);
+        }
+    }
+
+    pub(super) fn open(&mut self, tx: &Transaction<'_>, peer: Peer, body: Body) -> Result<Opened> {
+        let (event, receiver) = oneshot::channel();
+        let reply = match (peer.role, body) {
+            (Role::Enrollment, Body::PairingStart(start)) => {
+                self.begin(tx, peer.slot, start, event)?
+            }
+            (Role::Control, Body::Register(request)) => {
+                self.register(tx, peer.slot, request, event)?
+            }
+            (Role::Control, _) => Body::ControlError(failure(FailureCode::Denied)),
+            (Role::Enrollment, _) => Body::EnrollmentError(failure(FailureCode::Invalid)),
+        };
+        let active = matches!(reply, Body::Registered(_) | Body::PairingPending(_));
+        Ok(Opened {
+            reply,
+            event: active.then_some(receiver),
+        })
+    }
+
+    fn register(
+        &mut self,
+        tx: &Transaction<'_>,
+        slot: RequestId,
+        request: Register,
+        event: oneshot::Sender<Body>,
+    ) -> Result<Body> {
+        let installation = self.policy.get(&slot).ok_or(Error::Unavailable)?;
+        if !storage::authenticated(tx, slot, installation, request.binding)?
+            || !installation.control.validity.live(Instant::now())
+        {
+            return Ok(Body::ControlError(failure(FailureCode::Denied)));
+        }
+        let control = Control {
+            binding: request.binding,
+            boot_id: request.boot_id,
+            control_id: fresh()?,
+        };
+        let reply = Registered {
+            control,
+            heartbeat_ms: INTERVAL,
+        };
+        let presence = Presence::start(request.binding, &request, reply, self.origin.elapsed())
+            .map_err(|_| Error::Unavailable)?;
+        // Drop the prior socket's sender without falsely reporting revocation.
+        self.live.insert(
+            request.binding.agent_id,
+            Live {
+                validity: installation.control.validity,
+                control,
+                presence,
+                metrics: None,
+                event,
+            },
+        );
+        Ok(Body::Registered(reply))
+    }
+
+    pub(super) fn heartbeat(&mut self, expected: Control, ping: Heartbeat) -> Body {
+        let denied = || Body::ControlError(failure(FailureCode::Denied));
+        let Some(live) = self.live.get_mut(&expected.binding.agent_id) else {
+            return denied();
+        };
+        if live.control != expected
+            || live.event.is_closed()
+            || ping.control != expected
+            || !live.validity.live(Instant::now())
+        {
+            return denied();
+        }
+        match live.presence.accept(&ping, self.origin.elapsed()) {
+            Ok(received) => {
+                live.metrics = ping.metrics;
+                Body::Received(received)
+            }
+            Err(_) => Body::ControlError(failure(FailureCode::Conflict)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn control_is_retired_exactly_at_three_missed_intervals() {
+        check_lifetime(120, 90);
+    }
+
+    #[test]
+    fn active_control_ends_at_the_client_certificate_deadline() {
+        check_lifetime(15, 15);
+    }
+
+    fn check_lifetime(credential_seconds: u64, expected_seconds: u64) {
+        let mut registry = Registry::new(Policy::default());
+        let binding = Binding {
+            device_id: fresh().unwrap(),
+            agent_id: fresh().unwrap(),
+        };
+        let control = Control {
+            binding,
+            boot_id: fresh().unwrap(),
+            control_id: fresh().unwrap(),
+        };
+        let request = Register {
+            binding,
+            boot_id: control.boot_id,
+            software_version: "0.1.0".into(),
+            supports_metrics: true,
+        };
+        let reply = Registered {
+            control,
+            heartbeat_ms: INTERVAL,
+        };
+        let presence = Presence::start(binding, &request, reply, Duration::ZERO).unwrap();
+        let (event, mut receiver) = oneshot::channel();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap();
+        let mut validity = Validity::read(cert.der()).unwrap();
+        validity.deadline = registry.origin + Duration::from_secs(credential_seconds);
+        registry.live.insert(
+            binding.agent_id,
+            Live {
+                validity,
+                control,
+                presence,
+                event,
+                metrics: None,
+            },
+        );
+        let end = registry.origin + Duration::from_secs(expected_seconds);
+        registry.expire(end - Duration::from_millis(1));
+        assert_eq!(registry.live.len(), 1);
+        registry.expire(end);
+        assert!(registry.live.is_empty());
+        assert_eq!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
+}

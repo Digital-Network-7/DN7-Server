@@ -40,25 +40,9 @@ fn required<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
 impl FromRequest<State> for Operation {
     type Rejection = Error;
     async fn from_request(request: Request, state: &State) -> Result<Self> {
-        let headers = request.headers();
-        if !one(headers, "content-type")?
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|v| {
-                v.split(';')
-                    .next()
-                    .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
-            })
-        {
-            return Err(Error::UnsupportedMediaType);
-        }
-        let raw = canonical_id(required(headers, "idempotency-key")?)?;
+        let raw = canonical_id(required(request.headers(), "idempotency-key")?)?;
         let key = digest::digest(&SHA256, raw.as_bytes());
-        let bytes = Bytes::from_request(request, state)
-            .await
-            .map_err(|e| match e.status() {
-                StatusCode::PAYLOAD_TOO_LARGE => Error::PayloadTooLarge,
-                _ => Error::InvalidInput,
-            })?;
+        let bytes = crate::web::raw_json(request, state).await?;
         let request = http::decode_request(&bytes).map_err(|_| Error::InvalidInput)?;
         Ok(Self { key, request })
     }
@@ -72,7 +56,7 @@ fn grant(status: StatusCode, issued: Issued) -> Result<Response> {
 async fn capabilities(App(state): App<State>, session: Session) -> Result<Response> {
     let items = session
         .coordinated(&state, |tx, user, login, _, registry| {
-            registry.capabilities(
+            registry.terminals.capabilities(
                 tx,
                 &Caller {
                     owner: user.id,
@@ -87,7 +71,7 @@ async fn capabilities(App(state): App<State>, session: Session) -> Result<Respon
 async fn create(App(state): App<State>, session: Session, op: Operation) -> Result<Response> {
     let issued = session
         .coordinated(&state, move |tx, user, login, wall, registry| {
-            registry.create(
+            registry.terminals.create(
                 tx,
                 &Caller {
                     owner: user.id,
@@ -104,7 +88,7 @@ async fn create(App(state): App<State>, session: Session, op: Operation) -> Resu
 async fn status(App(state): App<State>, session: Session, op: Operation) -> Result<Response> {
     let status = session
         .coordinated(&state, move |tx, user, login, _, registry| {
-            registry.status(
+            registry.terminals.status(
                 tx,
                 &Caller {
                     owner: user.id,
@@ -131,7 +115,7 @@ async fn replace(
     }
     let issued = session
         .coordinated(&state, move |tx, user, login, wall, registry| {
-            registry.replace(
+            registry.terminals.replace(
                 tx,
                 &Caller {
                     owner: user.id,
@@ -158,7 +142,7 @@ async fn revoke(
     let id = raw.parse::<SessionId>().map_err(|_| Error::InvalidInput)?;
     session
         .coordinated(&state, move |tx, user, login, wall, registry| {
-            registry.cancel(
+            registry.terminals.cancel(
                 tx,
                 &Caller {
                     owner: user.id,

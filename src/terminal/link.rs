@@ -19,20 +19,11 @@ use tokio_tungstenite::tungstenite::Message;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(30);
 
-pub(super) async fn run(db: Store, listener: TcpListener, transport: Transport) -> io::Result<()> {
+pub(crate) async fn run(db: Store, listener: TcpListener, transport: Transport) -> io::Result<()> {
     let endpoint = Arc::new(transport);
     let mut workers = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                // Include inactive sockets in cleanup. When the DB cannot
-                // check revocation, stop serving both interfaces.
-                if !matches!(timeout(TIMEOUT,db.maintenance()).await,Ok(Ok(()))) {
-                    return Err(io::Error::other("authorization store unavailable"));
-                }
-            }
             Some(_) = workers.join_next(), if !workers.is_empty() => {}
             next = listener.accept() => {
                 let (io,_) = next?;
@@ -51,12 +42,12 @@ pub(super) async fn run(db: Store, listener: TcpListener, transport: Transport) 
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
     let (socket, ()) = timeout(TIMEOUT, transport.accept(io, MAX_JSON_BYTES)).await??;
     let bound = db
-        .coordinated(|tx, _, registry| registry.connect(tx))
+        .coordinated(|tx, _, registry| registry.terminals.connect(tx))
         .await
         .map_err(store_error)?;
     let epoch = bound.epoch;
     let result = serve(&db, bound, socket).await;
-    db.coordinated(move |tx, _, registry| registry.disconnect(tx, epoch))
+    db.coordinated(move |tx, _, registry| registry.terminals.disconnect(tx, epoch))
         .await
         .map_err(store_error)?;
     result
@@ -90,7 +81,7 @@ async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
                     _ => break
                 };
                 deadline=Instant::now()+IDLE;
-                db.coordinated(move |tx,wall,registry|registry.handle(tx,epoch,msg,wall))
+                db.coordinated(move |tx,wall,registry|registry.terminals.handle(tx,epoch,msg,wall))
                     .await.map_err(store_error)?
             }
         };

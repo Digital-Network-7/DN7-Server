@@ -142,3 +142,24 @@ impl FromRequestParts<State> for Revision {
         Ok(Self(n))
     }
 }
+
+/// Keep raw JSON for protocol codecs. Deserializing into a JSON value first
+/// would discard duplicate fields and original numeric spellings.
+pub(crate) async fn raw_json(request: Request, state: &State) -> Result<axum::body::Bytes> {
+    if !one(request.headers(), "content-type")?
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        return Err(Error::UnsupportedMediaType);
+    }
+    axum::body::Bytes::from_request(request, state)
+        .await
+        .map_err(|e| match e.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Error::PayloadTooLarge,
+            _ => Error::InvalidInput,
+        })
+}

@@ -2,17 +2,19 @@
 use std::{env, ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
 use tokio::{net::TcpListener, signal, time::timeout};
 
-const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR]";
+const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR]";
 
 struct Config {
     data: PathBuf,
     relay: Option<PathBuf>,
+    agent: Option<PathBuf>,
     origin: String,
     listen: SocketAddr,
 }
 
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
     let (mut data, mut origin, mut listen, mut relay) = (None, None, None, None);
+    let mut agent = None;
     while let Some(key) = args.next() {
         let value = args.next()?;
         match key.to_str()? {
@@ -21,6 +23,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
             }
             "--relay-dir" if relay.is_none() && !value.is_empty() => {
                 relay = Some(PathBuf::from(value))
+            }
+            "--agent-dir" if agent.is_none() && !value.is_empty() => {
+                agent = Some(PathBuf::from(value))
             }
             "--origin" if origin.is_none() => origin = Some(value.into_string().ok()?),
             "--listen" if listen.is_none() => {
@@ -33,24 +38,31 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
     listen.ip().is_loopback().then_some(Config {
         data: data?,
         relay,
+        agent,
         origin: origin.unwrap_or_else(|| "http://localhost:5173".into()),
         listen,
     })
 }
 
 async fn serve(cfg: Config) -> Result<(), &'static str> {
-    let (app, controller) = dn7_server::control_plane(&cfg.data, &cfg.origin, cfg.relay.as_deref())
-        .await
-        .map_err(|e| match e {
-            dn7_server::StartupError::Relay => {
-                "Check private Relay policy, control address and TLS identities"
-            }
-            dn7_server::StartupError::InvalidOrigin => "Invalid browser origin",
-            dn7_server::StartupError::Storage => {
-                "Check the private data directory and schema version"
-            }
-            dn7_server::StartupError::Passwords => "Could not initialize the password service",
-        })?;
+    let (app, controller) = dn7_server::control_plane_with_agents(
+        &cfg.data,
+        &cfg.origin,
+        cfg.relay.as_deref(),
+        cfg.agent.as_deref(),
+    )
+    .await
+    .map_err(|e| match e {
+        dn7_server::StartupError::Relay => {
+            "Check private Relay policy, control address and TLS identities"
+        }
+        dn7_server::StartupError::Agent => {
+            "Check private Agent policy, listener and paired TLS identities"
+        }
+        dn7_server::StartupError::InvalidOrigin => "Invalid browser origin",
+        dn7_server::StartupError::Storage => "Check the private data directory and schema version",
+        dn7_server::StartupError::Passwords => "Could not initialize the password service",
+    })?;
     let listener = TcpListener::bind(cfg.listen)
         .await
         .map_err(|_| "Cannot bind listener")?;

@@ -581,7 +581,9 @@ async fn valid_credentials_can_replace_one_bad_cookie_but_not_ambiguous_cookies(
     empty(&app, browser.request("GET", "auth/me"), 200).await;
 }
 
+mod agent;
 mod terminal;
+mod transport;
 
 #[tokio::test]
 async fn every_writable_entry_point_owns_the_same_exclusive_lease() {

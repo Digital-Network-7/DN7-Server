@@ -17,9 +17,14 @@ const APPLICATION_ID: i64 = 0x444e3701;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_accounts.sql"),
     include_str!("../migrations/0002_terminals.sql"),
+    include_str!("../migrations/0003_agents.sql"),
 ];
 
-use crate::terminal::Registry;
+use crate::{agent, terminal};
+pub(crate) struct Registry {
+    pub(crate) terminals: terminal::Registry,
+    pub(crate) agents: agent::Registry,
+}
 use std::time::Instant;
 type Job = Box<dyn FnOnce(&mut Connection, &mut Registry) + Send>;
 
@@ -38,7 +43,13 @@ fn wall() -> Result<i64> {
 
 impl Store {
     pub(crate) fn open(dir: &Path) -> Result<Self> {
-        Self::with_registry(dir, Registry::dormant()?)
+        Self::with_registry(
+            dir,
+            Registry {
+                terminals: terminal::Registry::dormant()?,
+                agents: agent::Registry::new(Default::default()),
+            },
+        )
     }
 
     pub(crate) fn with_registry(dir: &Path, mut registry: Registry) -> Result<Self> {
@@ -47,7 +58,7 @@ impl Store {
         let authority = Arc::new(authority(dir)?);
         let mut db = connect(dir)?;
         migrate(&mut db)?;
-        registry.reset(&db)?;
+        registry.terminals.reset(&db)?;
         let (send, mut jobs) = mpsc::channel::<Job>(64);
         std::thread::Builder::new()
             .name("dn7-sqlite".to_owned())
@@ -100,25 +111,28 @@ impl Store {
                 return;
             }
             let run = || {
-                if registry.needs_maintenance() {
+                registry.agents.expire(Instant::now());
+                if registry.terminals.needs_maintenance() {
                     // A rejected request must not undo an already due expiry.
                     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    registry.maintain(&tx, wall()?, Instant::now())?;
+                    registry.terminals.maintain(&tx, wall()?, Instant::now())?;
                     tx.commit()?;
                 }
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let before = tx.total_changes();
                 let result = operation(&tx, wall()?, registry)?;
-                if tx.total_changes() != before && registry.needs_maintenance() {
-                    registry.maintain(&tx, wall()?, Instant::now())?;
+                if tx.total_changes() != before && registry.terminals.needs_maintenance() {
+                    registry.terminals.maintain(&tx, wall()?, Instant::now())?;
                 }
                 tx.commit()?;
+                registry.agents.committed();
                 Ok(result)
             };
             let outcome = run();
             if matches!(outcome, Err(Error::Unavailable)) {
                 // Never keep a volatile grant after a failed durable commit.
-                registry.fence();
+                registry.terminals.fence();
+                registry.agents.fence();
             }
             drop(authority);
             let _ = done.send(outcome);

@@ -4,11 +4,13 @@
 //! deployment boundaries in the README before starting an instance.
 
 mod account;
+mod agent;
+mod control;
 mod error;
 mod inventory;
 mod store;
 mod terminal;
-pub use terminal::Controller;
+pub use control::Controller;
 mod transport;
 mod validation;
 mod web;
@@ -36,6 +38,8 @@ pub enum StartupError {
     Passwords,
     /// Relay mappings, trust material or the dedicated listener failed validation.
     Relay,
+    /// Private Agent listener or its installation credentials were rejected.
+    Agent,
 }
 
 #[derive(Clone)]
@@ -62,8 +66,19 @@ pub async fn control_plane(
     origin: &str,
     relay: Option<&Path>,
 ) -> Result<(Router, Controller), StartupError> {
+    control_plane_with_agents(data, origin, relay, None).await
+}
+
+/// Open an exclusive control plane with independently optional private
+/// listeners for trusted Relay instances and operator-provisioned Agents.
+pub async fn control_plane_with_agents(
+    data: &Path,
+    origin: &str,
+    relay: Option<&Path>,
+    agents: Option<&Path>,
+) -> Result<(Router, Controller), StartupError> {
     let browser = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
-    let service = Controller::open(data, origin, relay).await?;
+    let service = Controller::open(data, origin, relay, agents).await?;
     Ok((router(browser, service.store())?, service))
 }
 
@@ -75,6 +90,7 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
     };
     Ok(Router::new()
         .merge(terminal::routes())
+        .merge(agent::routes())
         .route("/api/v1/auth/register", post(account::register))
         .route("/api/v1/auth/login", post(account::login))
         .route("/api/v1/auth/me", get(account::me))

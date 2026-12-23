@@ -1,4 +1,5 @@
 //! Real mTLS and WebSocket Relay peers coupled to the same-origin API.
+use super::transport::{self, Failure, Socket};
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use dn7_protocol::{
@@ -14,32 +15,17 @@ use dn7_protocol::{
     },
 };
 use futures_util::{SinkExt, StreamExt};
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-};
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::{SocketAddr, TcpListener},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{
-    net::TcpStream,
     task::JoinHandle,
     time::{sleep, timeout},
 };
-use tokio_rustls::{
-    TlsConnector,
-    client::TlsStream,
-    rustls::{
-        ClientConfig, RootCertStore, crypto::aws_lc_rs::default_provider,
-        pki_types::PrivatePkcs8KeyDer,
-    },
-};
-use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
-
-type Socket = WebSocketStream<TlsStream<TcpStream>>;
-type Failure = Box<dyn std::error::Error + Send + Sync>;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::Message;
 const WAIT: Duration = Duration::from_secs(3);
 
 struct Relay {
@@ -49,49 +35,13 @@ struct Relay {
     stranger: TlsConnector,
 }
 
-fn client(ca: &CertifiedIssuer<'_, KeyPair>, enroll: Option<&Data>) -> TlsConnector {
-    let mut params = CertificateParams::new(vec![]).unwrap();
-    params
-        .extended_key_usages
-        .push(ExtendedKeyUsagePurpose::ClientAuth);
-    let key = KeyPair::generate().unwrap();
-    let leaf = params.signed_by(&key, ca).unwrap();
-    if let Some(dir) = enroll {
-        fs::write(dir.0.join("instance.der"), leaf.der()).unwrap();
-    }
-    let mut roots = RootCertStore::empty();
-    roots.add(ca.der().clone()).unwrap();
-    let tls = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(
-            vec![leaf.der().clone()],
-            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        )
-        .unwrap();
-    TlsConnector::from(Arc::new(tls))
-}
-
 impl Relay {
     fn new(binding: Value) -> Self {
         let dir = Data::new();
         fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
-        fs::write(dir.0.join("control-ca.der"), ca.der()).unwrap();
-        let mut params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
-        params
-            .extended_key_usages
-            .push(ExtendedKeyUsagePurpose::ServerAuth);
-        let key = KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, &ca).unwrap();
-        fs::write(dir.0.join("control.der"), cert.der()).unwrap();
-        fs::write(dir.0.join("control.key"), key.serialize_der()).unwrap();
-        fs::set_permissions(dir.0.join("control.key"), fs::Permissions::from_mode(0o600)).unwrap();
-        let identity = client(&ca, Some(&dir));
-        let stranger = client(&ca, None);
+        let ca = transport::authority(&dir, "control-ca.der", "control");
+        let identity = transport::client(&ca, Some(dir.0.join("instance.der")));
+        let stranger = transport::client(&ca, None);
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let control = free.local_addr().unwrap();
         let config = json!({"control":control.to_string(),"terminal":"127.0.0.1:17443",
@@ -106,10 +56,7 @@ impl Relay {
     }
 
     async fn dial(&self, identity: &TlsConnector, path: &str) -> Result<Socket, Failure> {
-        let stream = TcpStream::connect(self.control).await?;
-        let tls = identity.connect(Ipv4Addr::LOCALHOST.into(), stream).await?;
-        let (socket, _) = client_async(format!("wss://{}{path}", self.control), tls).await?;
-        Ok(socket)
+        transport::dial(self.control, identity, path).await
     }
 
     async fn open(&self) -> Socket {

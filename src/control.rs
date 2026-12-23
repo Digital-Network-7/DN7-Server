@@ -1,0 +1,102 @@
+//! The two private listeners share durable authorization and a maintenance
+//! loop. They use distinct CAs, keys, peer identities and protocol codecs.
+use crate::{
+    StartupError, agent,
+    store::{Registry, Store},
+    terminal,
+    transport::Keys,
+};
+use std::{io, path::Path, time::Duration};
+use tokio::{
+    net::TcpListener,
+    time::{MissedTickBehavior, interval, timeout},
+};
+
+/// Per-process control service. Call [Controller::run] alongside the HTTP server.
+pub struct Controller {
+    db: Store,
+    relay: Option<(TcpListener, terminal::Transport)>,
+    agents: Option<(TcpListener, agent::Transport)>,
+}
+
+impl Controller {
+    pub(crate) async fn open(
+        dir: &Path,
+        origin: &str,
+        relay: Option<&Path>,
+        agents: Option<&Path>,
+    ) -> Result<Self, StartupError> {
+        let mut keys = Keys::default();
+        let (terminals, relay) = match relay {
+            None => (
+                terminal::Registry::dormant().map_err(|_| StartupError::Relay)?,
+                None,
+            ),
+            Some(path) => {
+                let (registry, endpoint) =
+                    terminal::load(path, origin, &mut keys).map_err(|_| StartupError::Relay)?;
+                let bind = TcpListener::bind(endpoint.address)
+                    .await
+                    .map_err(|_| StartupError::Relay)?;
+                (registry, Some((bind, endpoint)))
+            }
+        };
+        let (policy, agents) = match agents {
+            None => (Default::default(), None),
+            Some(path) => {
+                let (policy, endpoint) =
+                    agent::load(path, &mut keys).map_err(|_| StartupError::Agent)?;
+                let bind = TcpListener::bind(endpoint.address)
+                    .await
+                    .map_err(|_| StartupError::Agent)?;
+                (policy, Some((bind, endpoint)))
+            }
+        };
+        let registry = Registry {
+            terminals,
+            agents: agent::Registry::new(policy),
+        };
+        let db = Store::with_registry(dir, registry).map_err(|_| StartupError::Storage)?;
+        Ok(Self { db, relay, agents })
+    }
+
+    pub(crate) fn store(&self) -> Store {
+        self.db.clone()
+    }
+
+    /// Stop the HTTP listener if either configured service or maintenance fails.
+    pub async fn run(self) -> io::Result<()> {
+        if self.relay.is_none() && self.agents.is_none() {
+            return std::future::pending().await;
+        }
+        tokio::select! {
+            result = async {
+                match self.relay {
+                    Some((listener, transport)) => terminal::run(self.db.clone(), listener, transport).await,
+                    None => std::future::pending().await,
+                }
+            } => result,
+            result = async {
+                match self.agents {
+                    Some((listener, transport)) => agent::run(self.db.clone(), listener, transport).await,
+                    None => std::future::pending().await,
+                }
+            } => result,
+            result = maintain(&self.db) => result,
+        }
+    }
+}
+
+async fn maintain(db: &Store) -> io::Result<()> {
+    let mut tick = interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if !matches!(
+            timeout(Duration::from_secs(5), db.maintenance()).await,
+            Ok(Ok(()))
+        ) {
+            return Err(io::Error::other("authorization store unavailable"));
+        }
+    }
+}

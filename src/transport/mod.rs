@@ -226,3 +226,28 @@ fn valid(req: &Request, host: &str, path: &str) -> bool {
         .iter()
         .all(|h| !headers.contains_key(*h))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{CertificateParams, KeyPair};
+
+    #[test]
+    fn reissuing_the_same_key_does_not_create_an_independent_role() {
+        let key = KeyPair::generate().unwrap();
+        let cert = |label: &str| {
+            CertificateParams::new(vec![label.into()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap()
+                .der()
+                .clone()
+        };
+        let first = cert("one.invalid");
+        let second = cert("two.invalid");
+        assert_ne!(first, second);
+        let mut keys = Keys::default();
+        keys.reserve(&first).unwrap();
+        assert_eq!(keys.reserve(&second), Err(Error::InvalidInput));
+    }
+}
