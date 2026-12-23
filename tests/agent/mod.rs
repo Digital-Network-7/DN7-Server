@@ -485,7 +485,7 @@ async fn control_generation_and_metric_sequence_are_independent_of_heartbeats_on
     let binding = rig.bind(0, None).await;
     let (mut first, prior) = rig.connect(0, &binding, true).await;
     let fixture:Value=serde_json::from_str(include_str!(
-   "../../.deps/DN7-Core-agent-v1/contracts/agent/v1/fixtures/valid/control-request.metrics.json"
+   "../../.deps/DN7-Core-transfer-v1/contracts/agent/v1/fixtures/valid/control-request.metrics.json"
  )).unwrap();
     let metrics = &fixture["payload"]["metrics"];
     let sample = json!({"control":prior,"seq":"1","metrics":metrics});
