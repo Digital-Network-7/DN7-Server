@@ -11,7 +11,7 @@ use std::{
 use tokio::{net::TcpListener, signal, time::timeout};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--admin-dir DIR]\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
+const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--admin-dir DIR]\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
 
 struct Config {
     data: PathBuf,
@@ -19,6 +19,7 @@ struct Config {
     agent: Option<PathBuf>,
     transfer: Option<PathBuf>,
     routes: Option<PathBuf>,
+    metering: Option<PathBuf>,
     admin: Option<PathBuf>,
     origin: String,
     listen: SocketAddr,
@@ -29,6 +30,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
     let mut agent = None;
     let mut transfer = None;
     let mut routes = None;
+    let mut metering = None;
     let mut admin = None;
     while let Some(key) = args.next() {
         let value = args.next()?;
@@ -44,6 +46,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
             }
             "--transfer-dir" if transfer.is_none() && !value.is_empty() => {
                 transfer = Some(PathBuf::from(value))
+            }
+            "--metering-dir" if metering.is_none() && !value.is_empty() => {
+                metering = Some(PathBuf::from(value))
             }
             "--routes-dir" if routes.is_none() && !value.is_empty() => {
                 routes = Some(PathBuf::from(value))
@@ -65,6 +70,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
         agent,
         transfer,
         routes,
+        metering,
         admin,
         origin: origin.unwrap_or_else(|| "http://localhost:5173".into()),
         listen,
@@ -72,13 +78,14 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
 }
 
 async fn serve(cfg: Config) -> Result<(), &'static str> {
-    let (app, controller) = dn7_server::control_plane_with_routes(
+    let (app, controller) = dn7_server::control_plane_with_metering(
         &cfg.data,
         &cfg.origin,
         cfg.relay.as_deref(),
         cfg.agent.as_deref(),
         cfg.transfer.as_deref(),
         cfg.routes.as_deref(),
+        cfg.metering.as_deref(),
     )
     .await
     .map_err(|e| match e {
@@ -93,6 +100,9 @@ async fn serve(cfg: Config) -> Result<(), &'static str> {
         }
         dn7_server::StartupError::Routes => {
             "Check private standby policy, Agent prerequisites, credentials and listener"
+        }
+        dn7_server::StartupError::Metering => {
+            "Check metering approval, private credentials and loopback listener"
         }
         dn7_server::StartupError::Membership => {
             "Check membership.json in the private data directory"

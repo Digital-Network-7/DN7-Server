@@ -13,6 +13,7 @@ mod error;
 mod inventory;
 mod json;
 mod membership;
+mod metering;
 mod passwords;
 mod routes;
 mod session;
@@ -52,6 +53,8 @@ pub enum StartupError {
     Transfer,
     /// Optional authenticated route listener or its Agent peer mappings are invalid.
     Routes,
+    /// The optional independent metering control or budget policy is invalid.
+    Metering,
     /// Private Agent listener or its installation credentials were rejected.
     Agent,
     /// Operator configuration, credentials or private endpoint are invalid.
@@ -120,8 +123,22 @@ pub async fn control_plane_with_routes(
     files: Option<&Path>,
     routes: Option<&Path>,
 ) -> Result<(Router, Controller), StartupError> {
+    control_plane_with_metering(data, origin, relay, agents, files, routes, None).await
+}
+
+/// Enable metering for all configured data planes. Once selected, a live
+/// authenticated metering channel is required for each business listener.
+pub async fn control_plane_with_metering(
+    data: &Path,
+    origin: &str,
+    relay: Option<&Path>,
+    agents: Option<&Path>,
+    files: Option<&Path>,
+    routes: Option<&Path>,
+    metering: Option<&Path>,
+) -> Result<(Router, Controller), StartupError> {
     let browser = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
-    let service = Controller::open(data, origin, relay, agents, files, routes).await?;
+    let service = Controller::open(data, origin, relay, agents, files, routes, metering).await?;
     Ok((router(browser, service.store())?, service))
 }
 

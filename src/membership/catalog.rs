@@ -37,7 +37,23 @@ pub(super) struct Offer {
     #[serde(flatten)]
     limits: Limits,
 }
+pub(crate) struct Policy {
+    pub bps: u32,
+    pub priority: u8,
+    pub monthly: u64,
+    pub reduced_bps: Option<u32>,
+}
+
 impl Catalog {
+    pub(crate) fn policy(&self, plan: Plan) -> Option<Policy> {
+        let offer = self.offers().into_iter().find(|p| p.plan == plan)?;
+        Some(Policy {
+            bps: offer.speed_mbps * 1_000_000,
+            priority: offer.priority,
+            monthly: offer.limits.monthly_high_speed_bytes?.get(),
+            reduced_bps: offer.limits.overage_kbps.map(|value| value * 1_000),
+        })
+    }
     pub(crate) fn load(data: &Path) -> Result<Self> {
         match data.join("membership.json").symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),

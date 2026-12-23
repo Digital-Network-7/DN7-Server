@@ -1,7 +1,7 @@
 //! Private listeners share durable authorization and a maintenance
 //! loop. They use distinct CAs, keys, peer identities and protocol codecs.
 use crate::{
-    StartupError, agent, routes,
+    StartupError, agent, metering, routes,
     store::{Registry, Store},
     terminal, transfer,
     transport::Keys,
@@ -20,6 +20,7 @@ pub struct Controller {
     agents: Option<(TcpListener, agent::Transport)>,
     files: Option<(TcpListener, transfer::Transport)>,
     routes: Option<(TcpListener, routes::Transport)>,
+    metering: Option<(TcpListener, metering::Transport)>,
 }
 
 impl Controller {
@@ -30,6 +31,7 @@ impl Controller {
         agents: Option<&Path>,
         files: Option<&Path>,
         routes: Option<&Path>,
+        metering: Option<&Path>,
     ) -> Result<Self, StartupError> {
         let mut keys = Keys::default();
         let (terminals, relay) = match relay {
@@ -90,7 +92,19 @@ impl Controller {
                 (registry, Some((listener, endpoint)))
             }
         };
+        let (traffic, metering) = match metering {
+            None => (Default::default(), None),
+            Some(path) => {
+                let (registry, endpoint) = metering::load(path, &mut keys, &terminals, &transfers)
+                    .map_err(|_| StartupError::Metering)?;
+                let listener = TcpListener::bind(endpoint.address)
+                    .await
+                    .map_err(|_| StartupError::Metering)?;
+                (registry, Some((listener, endpoint)))
+            }
+        };
         let registry = Registry {
+            metering: traffic,
             routes: standby,
             plans: crate::membership::Catalog::load(dir).map_err(|_| StartupError::Membership)?,
             terminals,
@@ -104,6 +118,7 @@ impl Controller {
             agents,
             files,
             routes,
+            metering,
             browser: origin.to_string(),
         })
     }
@@ -142,6 +157,12 @@ impl Controller {
             result=async {
                 match self.routes {
                     Some((listener,transport))=>routes::run(self.db.clone(),listener,transport).await,
+                    None=>std::future::pending().await,
+                }
+            }=>result,
+            result=async {
+                match self.metering {
+                    Some((listener,transport))=>metering::run(self.db.clone(),listener,transport).await,
                     None=>std::future::pending().await,
                 }
             }=>result,

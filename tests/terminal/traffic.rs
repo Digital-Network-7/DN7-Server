@@ -1,0 +1,307 @@
+use super::super::metering::{self, Meter};
+use super::*;
+use dn7_protocol::metering::v1::{self, Body as Wire, Kind};
+
+async fn launch() -> (Rig, Meter, Router) {
+    let data = Data::new();
+    super::super::admin::provision(&data, "lead", "administrator").await;
+    let app = data.router();
+    let (alice, binding) = transport::asset(&app, "edge.example.invalid").await;
+    let request = json!({"device_id":binding["device_id"],"identity_id":binding["identity_id"],
+        "purpose":"terminal","terminal":{"cols":137,"rows":43}});
+    drop(app);
+    let relay = Relay::new(binding);
+    let config =
+        serde_json::from_slice(&fs::read(relay.dir.0.join("relay.json")).unwrap()).unwrap();
+    let meter = Meter::new(&data, &config);
+    let (app, controller) = dn7_server::control_plane_with_metering(
+        &data.0,
+        ORIGIN,
+        Some(&relay.dir.0),
+        None,
+        None,
+        None,
+        Some(&meter.dir.0),
+    )
+    .await
+    .unwrap();
+    let admin = super::super::admin::management(&controller).await;
+    let service = tokio::spawn(controller.run());
+    (
+        Rig {
+            data,
+            relay,
+            app,
+            service,
+            alice,
+            request,
+        },
+        meter,
+        admin,
+    )
+}
+async fn usage(rig: &Rig, browser: &Browser) -> Value {
+    let result = empty(&rig.app, browser.request("GET", "account/membership"), 200)
+        .await
+        .value;
+    let value = &result["usage"];
+    if !value.is_null() {
+        let at = value["as_of"].as_i64().unwrap();
+        assert!(result["period"]["starts_at"].as_i64().unwrap() <= at);
+        assert!(result["period"]["ends_at"].as_i64().unwrap() > at);
+    }
+    value.clone()
+}
+async fn ended(peer: &mut Socket) {
+    assert!(matches!(
+        timeout(WAIT, peer.next()).await.unwrap(),
+        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+    ));
+}
+
+#[tokio::test]
+async fn exact_peer_and_meter_open_required_before_business_control() {
+    let (rig, meter, _) = launch().await;
+    assert!(rig.capabilities(&rig.alice).await.is_empty());
+    let mut early = rig.relay.open().await;
+    ended(&mut early).await;
+    assert!(
+        transport::dial(meter.address, &meter.stranger, v1::CONTROL_PATH)
+            .await
+            .is_err()
+    );
+    assert!(
+        transport::dial(meter.address, &meter.identity, "/relay/v1/control")
+            .await
+            .is_err()
+    );
+    assert!(
+        transport::dial(meter.address, &rig.relay.identity, v1::CONTROL_PATH)
+            .await
+            .is_err()
+    );
+    let mut wrong = meter.dial().await;
+    let mut role = meter.role;
+    role.instance_id = Uuid::new_v4().to_string().parse().unwrap();
+    metering::write(&mut wrong, &metering::message(Wire::Open(role))).await;
+    ended(&mut wrong).await;
+    assert!(rig.capabilities(&rig.alice).await.is_empty());
+    json_req(
+        &rig.app,
+        rig.post("sessions", Uuid::new_v4()),
+        rig.request.clone(),
+        503,
+    )
+    .await
+    .error("relay_unavailable");
+}
+
+#[tokio::test]
+async fn only_live_business_grants_can_reserve_and_late_receipts_do_not_revive_them() {
+    let (rig, meter, _) = launch().await;
+    let other = register(&rig.app, "other@example.invalid").await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    assert!(usage(&rig, &rig.alice).await.is_null());
+    let issued = rig.issue(Uuid::new_v4()).await;
+    let request = m.task(issued.session_id, Kind::Terminal);
+    m.reject(Wire::Acquire(request.clone())).await;
+    let session = accept(&mut peer, &issued).await;
+    m.reject(Wire::Acquire(request.clone())).await;
+    advance(&mut peer, &session, SessionState::Connecting, 1).await;
+    let mut wrong = request.clone();
+    wrong.budget_ref = "different".into();
+    m.reject(Wire::Acquire(wrong)).await;
+    m.reject(Wire::Acquire(m.task(session.session_id, Kind::Download)))
+        .await;
+    let first = m.acquire(&request).await;
+    assert_eq!(first.allocation.high_bytes.get(), 800);
+    let retry = m.acquire(&request).await;
+    assert!(retry.allocation.same_share(&first.allocation));
+    assert_eq!(retry.allocation.expires_at, first.allocation.expires_at);
+    advance(&mut peer, &session, SessionState::Ready, 2).await;
+    assert!(matches!(
+        m.call(Wire::Renew(first.allocation.scope)).await,
+        Wire::Renewed(_)
+    ));
+    let evidence = m.report(&first, 1, 8, 14, false).await;
+    assert_eq!(
+        m.call(Wire::Report(evidence)).await,
+        Wire::Recorded(evidence)
+    );
+    let snapshot = usage(&rig, &rig.alice).await;
+    assert_eq!(snapshot["uploaded_bytes"], "8");
+    assert_eq!(snapshot["downloaded_bytes"], "14");
+    assert_eq!(snapshot["high_speed_bytes"], "22");
+    assert_eq!(snapshot["reserved_bytes"], "778");
+    assert!(usage(&rig, &other).await.is_null());
+    empty(&rig.app, rig.alice.request("POST", "auth/logout"), 204).await;
+    revoked(&mut peer, &session).await;
+    m.reject(Wire::Acquire(request)).await;
+    m.reject(Wire::Renew(first.allocation.scope)).await;
+    m.report(&first, 2, 10, 15, true).await;
+    m.settle(&first, 1, 10, 15).await;
+    m.settle(&first, 1, 10, 15).await;
+    let fresh = json_req(
+        &rig.app,
+        request_login(),
+        credentials("owner@example.invalid"),
+        200,
+    )
+    .await
+    .browser();
+    let snapshot = usage(&rig, &fresh).await;
+    assert_eq!(snapshot["high_speed_bytes"], "25");
+    assert_eq!(snapshot["reserved_bytes"], "0");
+}
+fn request_login() -> Builder {
+    request("POST", "auth/login")
+}
+
+#[tokio::test]
+async fn replacing_meter_control_closes_data_plane_and_freezes_old_reservations() {
+    let (rig, meter, _) = launch().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
+    let g = m.acquire(&m.task(grant.session_id, Kind::Terminal)).await;
+    let mut new = meter.open().await;
+    assert_ne!(m.control, new.control);
+    ended(&mut m.socket).await;
+    ended(&mut peer).await;
+    assert!(rig.capabilities(&rig.alice).await.is_empty());
+    assert_eq!(usage(&rig, &rig.alice).await["reserved_bytes"], "800");
+    let mut current = rig.online().await;
+    let next = ready(&mut current, &rig, Uuid::new_v4()).await;
+    let another = new
+        .acquire(&new.task(next.session_id, Kind::Terminal))
+        .await;
+    assert_ne!(another.allocation.scope, g.allocation.scope);
+    assert_eq!(another.allocation.high_bytes.get(), 200);
+    let mut forged = another.allocation.scope;
+    forged.allocation_id = g.allocation.scope.allocation_id;
+    new.reject(Wire::Renew(forged)).await;
+    drop(new);
+    ended(&mut current).await;
+    assert!(rig.capabilities(&rig.alice).await.is_empty());
+    assert_eq!(usage(&rig, &rig.alice).await["reserved_bytes"], "1000");
+}
+
+#[tokio::test]
+async fn suspension_fences_the_share_but_preserves_late_final_receipts() {
+    let (rig, meter, admin) = launch().await;
+    let operator = super::super::admin::Operator::login(&admin, "lead").await;
+    let owner = empty(&rig.app, rig.alice.request("GET", "auth/me"), 200)
+        .await
+        .value["user"]["id"]
+        .clone();
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
+    let g = m.acquire(&m.task(grant.session_id, Kind::Terminal)).await;
+    operator
+        .state(&admin, owner.as_str().unwrap(), 1, true, 204)
+        .await;
+    revoked(&mut peer, &grant).await;
+    let stop = metering::read(&mut m.socket).await;
+    assert_eq!(stop.request_id, None);
+    assert_eq!(stop.body, Wire::Stop(g.allocation.scope));
+    m.reject(Wire::Renew(g.allocation.scope)).await;
+    m.report(&g, 1, 23, 2, true).await;
+    m.settle(&g, 1, 23, 2).await;
+}
+
+#[tokio::test]
+async fn startup_denies_unmatched_budgets_or_unsafe_policy_shapes() {
+    let data = Data::new();
+    let app = data.router();
+    let (_, binding) = transport::asset(&app, "edge.example.invalid").await;
+    drop(app);
+    let relay = Relay::new(binding);
+    let config =
+        serde_json::from_slice(&fs::read(relay.dir.0.join("relay.json")).unwrap()).unwrap();
+    let meter = Meter::new(&data, &config);
+    for i in 0..10 {
+        let mut value = meter.config.clone();
+        let role = &mut value["instances"][0];
+        let first = role["budgets"][0].clone();
+        match i {
+            0 => role["budgets"][0]["owner_id"] = json!(Uuid::new_v4()),
+            1 => role["budgets"][0]["budget_ref"] = json!("unknown"),
+            2 => role["instance_id"] = json!(Uuid::new_v4()),
+            3 => role["budgets"] = json!([first, first]),
+            4 => role["budgets"][0]["burst_bytes"] = json!("156251"),
+            5 => role["budgets"][0]["overage"] = Value::Null,
+            6 => role["budgets"][0]["overage"] = json!([1000, "10"]),
+            7 => role["relay_id"] = json!(Uuid::new_v4()),
+            8 => value["instances"] = json!([]),
+            _ => value["control"] = json!("0.0.0.0:18000"),
+        };
+        fs::write(meter.dir.0.join("metering.json"), value.to_string()).unwrap();
+        assert!(matches!(
+            dn7_server::control_plane_with_metering(
+                &data.0,
+                ORIGIN,
+                Some(&relay.dir.0),
+                None,
+                None,
+                None,
+                Some(&meter.dir.0)
+            )
+            .await,
+            Err(dn7_server::StartupError::Metering)
+        ));
+    }
+    fs::write(meter.dir.0.join("metering.json"), meter.config.to_string()).unwrap();
+    let leaf = meter.dir.0.join(format!("{}.der", meter.role.instance_id));
+    fs::copy(relay.dir.0.join("instance.der"), &leaf).unwrap();
+    assert!(matches!(
+        dn7_server::control_plane_with_metering(
+            &data.0,
+            ORIGIN,
+            Some(&relay.dir.0),
+            None,
+            None,
+            None,
+            Some(&meter.dir.0)
+        )
+        .await,
+        Err(dn7_server::StartupError::Metering)
+    ));
+}
+
+#[tokio::test]
+async fn metered_directories_never_fall_back_to_unmetered_data_planes() {
+    let data = Data::new();
+    let app = data.router();
+    let (_, binding) = transport::asset(&app, "edge.example.invalid").await;
+    drop(app);
+    let relay = Relay::new(binding);
+    let config =
+        serde_json::from_slice(&fs::read(relay.dir.0.join("relay.json")).unwrap()).unwrap();
+    let meter = Meter::new(&data, &config);
+    let plane = || {
+        dn7_server::control_plane_with_metering(
+            &data.0,
+            ORIGIN,
+            Some(&relay.dir.0),
+            None,
+            None,
+            None,
+            Some(&meter.dir.0),
+        )
+    };
+    drop(plane().await.unwrap());
+    assert!(
+        dn7_server::control_plane(&data.0, ORIGIN, Some(&relay.dir.0))
+            .await
+            .is_err()
+    );
+    drop(data.router());
+    assert!(
+        data.db()
+            .execute("UPDATE traffic_clock SET required=0", [])
+            .is_err()
+    );
+    drop(plane().await.unwrap());
+}

@@ -549,3 +549,58 @@ impl Registry {
         }
     }
 }
+
+impl Registry {
+    pub(crate) fn meter_profile(&self) -> Option<crate::metering::Profile<'_>> {
+        let policy = self.policy.as_ref()?;
+        Some((
+            policy.relay_id,
+            policy.instance_id.as_str(),
+            policy.bindings.iter().collect(),
+        ))
+    }
+
+    pub(crate) fn meter_task(
+        &self,
+        tx: &Transaction<'_>,
+        q: &dn7_protocol::metering::v1::Acquire,
+        owner: dn7_protocol::types::AccountId,
+    ) -> Result<Option<crate::transport::Gate>> {
+        use dn7_protocol::metering::v1::Kind;
+        let (Some(policy), Some(link)) = (&self.policy, &self.link) else {
+            return Ok(None);
+        };
+        let task = q.task_id.to_string();
+        let Some(live) = self
+            .active
+            .get(&task.parse::<SessionId>().map_err(|_| Error::Unavailable)?)
+        else {
+            return Ok(None);
+        };
+        if link.events.is_closed()
+            || q.kind != Kind::Terminal
+            || q.control.relay_id != policy.relay_id
+            || q.control.instance_id.to_string() != policy.instance_id
+            || !policy
+                .bindings
+                .iter()
+                .any(|b| b.owner_id == owner && b.budget_ref == q.budget_ref)
+        {
+            return Ok(None);
+        }
+        let approved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM terminal_intents WHERE
+            session_id=? AND owner_id=? AND relay_id=? AND instance_id=? AND channel_id=?
+            AND phase IN ('connecting','ready') AND completed_at IS NULL)",
+            params![
+                task,
+                owner.to_string(),
+                policy.relay_id.to_string(),
+                policy.instance_id,
+                link.epoch.to_string()
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(approved.then(|| live.gate()).flatten())
+    }
+}

@@ -14,6 +14,14 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 const APPLICATION_ID: i64 = 0x444e3701;
+#[cfg(test)]
+pub(crate) fn test_schema(db: &Connection) {
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")
+        .unwrap();
+    for migration in MIGRATIONS {
+        db.execute_batch(migration).unwrap()
+    }
+}
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_accounts.sql"),
     include_str!("../migrations/0002_terminals.sql"),
@@ -23,6 +31,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006_memberships.sql"),
     include_str!("../migrations/0007_routes.sql"),
     include_str!("../migrations/0008_snippets.sql"),
+    include_str!("../migrations/0009_metering.sql"),
+    include_str!("../migrations/0010_metering_delivery.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -31,6 +41,7 @@ pub(crate) struct Registry {
     pub(crate) agents: agent::Registry,
     pub(crate) transfers: transfer::Registry,
     pub(crate) routes: crate::routes::Registry,
+    pub(crate) metering: crate::metering::Registry,
     pub(crate) plans: crate::membership::Catalog,
 }
 use std::time::Instant;
@@ -39,12 +50,15 @@ impl Registry {
         self.terminals.needs_maintenance()
             || self.transfers.needs_maintenance()
             || self.routes.needs_maintenance()
+            || self.metering.needs_maintenance()
     }
     fn maintain(&mut self, tx: &Transaction<'_>) -> Result<()> {
         let wall = wall()?;
         self.terminals.maintain(tx, wall, Instant::now())?;
         self.transfers.maintain(tx, wall, Instant::now())?;
-        self.routes.maintain(tx, &mut self.agents)
+        self.routes.maintain(tx, &mut self.agents)?;
+        self.metering
+            .maintain(tx, wall, &mut self.terminals, &mut self.transfers)
     }
 }
 
@@ -72,6 +86,7 @@ impl Store {
                 agents: agent::Registry::new(Default::default()),
                 transfers: transfer::Registry::dormant()?,
                 routes: crate::routes::Registry::default(),
+                metering: Default::default(),
                 plans: crate::membership::Catalog::load(dir)?,
             },
         )
@@ -84,9 +99,15 @@ impl Store {
         let mut db = connect(dir)?;
         migrate(&mut db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        registry.metering.enforce_mode(
+            &tx,
+            registry.terminals.meter_profile().is_some()
+                || registry.transfers.meter_profile().is_some(),
+        )?;
         registry.terminals.reset(&tx)?;
         registry.transfers.reset(&tx, wall()?)?;
         registry.routes.reset(&tx)?;
+        crate::metering::recover(&tx)?;
         crate::membership::observe(&tx, wall()?)?;
         // No operator credential outlives this authority process.
         tx.execute("DELETE FROM admin_sessions", [])?;
@@ -152,6 +173,7 @@ impl Store {
                     registry.terminals.committed();
                     registry.transfers.committed();
                     registry.routes.committed();
+                    registry.metering.committed();
                     if registry.terminals.failed() || registry.transfers.failed() {
                         // Each overflow closes only the affected channel.
                         // Recover it before this operation runs.
@@ -175,6 +197,7 @@ impl Store {
                 tx.commit()?;
                 registry.agents.committed();
                 registry.routes.committed();
+                registry.metering.committed();
                 registry.terminals.committed();
                 registry.transfers.committed();
                 Ok(result)
@@ -186,6 +209,7 @@ impl Store {
                 registry.agents.fence();
                 registry.transfers.fence();
                 registry.routes.fence();
+                registry.metering.fence();
             }
             drop(authority);
             let _ = done.send(outcome);

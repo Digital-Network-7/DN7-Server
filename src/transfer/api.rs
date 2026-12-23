@@ -43,6 +43,14 @@ impl FromRequest<State> for Intent {
 async fn capabilities(App(state): App<State>, session: Session) -> Result<Response> {
     let items = session
         .coordinated(&state, |tx, user, _, _, registry| {
+            if !registry.metering.permits(
+                tx,
+                &registry.plans,
+                crate::metering::Service::Files,
+                &user.id,
+            )? {
+                return Ok(Vec::new());
+            }
             registry.transfers.capabilities(tx, &user.id)
         })
         .await?;
@@ -51,6 +59,14 @@ async fn capabilities(App(state): App<State>, session: Session) -> Result<Respon
 async fn create(App(state): App<State>, session: Session, op: Intent) -> Result<Response> {
     let issued = session
         .coordinated(&state, move |tx, user, login, wall, registry| {
+            if !registry.metering.permits(
+                tx,
+                &registry.plans,
+                crate::metering::Service::Files,
+                &user.id,
+            )? {
+                return Err(Error::RelayUnavailable);
+            }
             registry.transfers.create(
                 tx,
                 &Caller {

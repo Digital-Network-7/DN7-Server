@@ -182,6 +182,27 @@ impl<R: Copy> Transport<R> {
         leaf: Vec<u8>,
         key: Vec<u8>,
     ) -> Result<Self> {
+        Self::build(address, keys, ca, leaf, key, false)
+    }
+
+    pub fn tls13(
+        address: SocketAddr,
+        keys: &mut Keys,
+        ca: Vec<u8>,
+        leaf: Vec<u8>,
+        key: Vec<u8>,
+    ) -> Result<Self> {
+        Self::build(address, keys, ca, leaf, key, true)
+    }
+
+    fn build(
+        address: SocketAddr,
+        keys: &mut Keys,
+        ca: Vec<u8>,
+        leaf: Vec<u8>,
+        key: Vec<u8>,
+        tls13: bool,
+    ) -> Result<Self> {
         if !address.ip().is_loopback() || address.port() == 0 {
             return Err(Error::InvalidInput);
         }
@@ -204,8 +225,13 @@ impl<R: Copy> Transport<R> {
         let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
             .build()
             .map_err(|_| Error::InvalidInput)?;
+        let strict = [&tokio_rustls::rustls::version::TLS13];
         let mut tls = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(if tls13 {
+                &strict
+            } else {
+                tokio_rustls::rustls::DEFAULT_VERSIONS
+            })
             .map_err(|_| Error::InvalidInput)?
             .with_client_cert_verifier(verifier.clone())
             .with_single_cert(vec![leaf], PrivatePkcs8KeyDer::from(key).into())
@@ -242,7 +268,10 @@ impl<R: Copy> Transport<R> {
             .get_ref()
             .1
             .peer_certificates()
-            .and_then(|chain| chain.first())
+            .and_then(|chain| match chain {
+                [leaf] => Some(leaf),
+                _ => None,
+            })
             .and_then(|c| self.pins.get(c.as_ref()))
             .copied()
             .ok_or("unregistered peer")?;

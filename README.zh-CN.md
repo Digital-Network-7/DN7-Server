@@ -8,7 +8,7 @@
 
 DN7 Server 是第七网络的控制平面。现在可以在本机注册、登录、保存 SSH 主机、身份元数据和[个人快捷指令](docs/api.zh-CN.md#个人快捷指令)，并通过同源 [WebApp](https://github.com/Digital-Network-7/DN7-WebApp) 管理它们。数据与登录会话在重启后保留。
 
-**本地联调阶段。** 目前注册时仅以邮箱标识账户，尚未验证邮箱归属。请使用测试账户。身份只存名称、用户名和认证类型，不接收 SSH 密码或密钥。请勿在快捷指令中保存敏感信息。可由管理员为明确批准的设备和一台本机 Relay 开启 [Core V1 终端授权](docs/terminals.zh-CN.md)。独立的 [Agent 控制接口](docs/agents.zh-CN.md)支持预配本机安装的配对、替换、在线状态和撤销。[待命接口](docs/routes.zh-CN.md)验证 Agent 是否到达指定的 Relay。可选的[文件控制接口](docs/transfers.zh-CN.md)为独立核准的本机 Relay 逐项授权列目录、下载和上传。Server 只处理控制消息。
+**本地联调阶段。** 目前注册时仅以邮箱标识账户，尚未验证邮箱归属。请使用测试账户。身份只存名称、用户名和认证类型，不接收 SSH 密码或密钥。请勿在快捷指令中保存敏感信息。可由管理员为明确批准的设备和一台本机 Relay 开启 [Core V1 终端授权](docs/terminals.zh-CN.md)。独立的 [Agent 控制接口](docs/agents.zh-CN.md)支持预配本机安装的配对、替换、在线状态和撤销。[待命接口](docs/routes.zh-CN.md)验证 Agent 是否到达指定的 Relay。可选的[文件控制接口](docs/transfers.zh-CN.md)为独立核准的本机 Relay 逐项授权列目录、下载和上传。可选的[计量服务](docs/metering.zh-CN.md)在认证后的终端和文件进程间共享账户预算。Server 只处理控制消息。
 
 ## 启动
 
@@ -25,7 +25,7 @@ cargo run --frozen -- --data-dir .local --origin http://localhost:5173
 - `--origin` 是浏览器看到的精确来源，不带路径或末尾斜杠。HTTP 只接受 `localhost`。浏览器若限制本机 Secure Cookie，请使用受信任的本地 HTTPS，并对应修改 `--origin`。请勿把此服务直接开放到公网。
 - 停止服务可用 Ctrl+C 或 SIGTERM。数据库启用了 WAL，请在完整停止后备份整个私有目录，包含日志文件。先在独立副本上验证升级。
 
-[浏览器接口与错误码](docs/api.zh-CN.md) · [终端控制](docs/terminals.zh-CN.md) · [文件任务授权](docs/transfers.zh-CN.md) · [Agent 配对](docs/agents.zh-CN.md) · [Agent 待命](docs/routes.zh-CN.md) · [运维管理](docs/admin.zh-CN.md) · [个人会员](docs/membership.zh-CN.md) · [数据库迁移](migrations/) · [独立进程测试](tests/process.rs)
+[浏览器接口与错误码](docs/api.zh-CN.md) · [终端控制](docs/terminals.zh-CN.md) · [文件任务授权](docs/transfers.zh-CN.md) · [Agent 配对](docs/agents.zh-CN.md) · [Agent 待命](docs/routes.zh-CN.md) · [运维管理](docs/admin.zh-CN.md) · [个人会员](docs/membership.zh-CN.md) · [Relay 用量计量](docs/metering.zh-CN.md) · [数据库迁移](migrations/) · [独立进程测试](tests/process.rs)
 
 [管理后台](https://github.com/Digital-Network-7/DN7-Admin)使用单独预配的管理员身份、专用 HTTPS 来源与独立监听器。只有明确设置 `--admin-dir` 才启用。面向用户的浏览器路由不提供管理操作。
 
@@ -45,8 +45,8 @@ cargo build --release --frozen
 ## 后续工作
 
 - 补充在线主机指纹确认、临时凭据交付和多节点自动调度。
-- 扩展设备访问权限、邮箱验证、多因素认证、凭据管理和快捷指令。
-- 接入获授权的 Agent 数据传输、支付处理、用量计量和跨节点配额。当前 SQLite 方案面向单节点本地控制平面。
+- 扩展设备访问权限、邮箱验证、多因素认证和凭据管理。
+- 接入获授权的 Agent 数据传输、支付处理、审计核销和动态跨节点配额。当前 SQLite 方案面向单节点本地控制平面。
 
 ## 相关项目
 

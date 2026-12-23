@@ -68,11 +68,11 @@ impl Membership {
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
-struct Period {
-    starts_at: i64,
-    ends_at: i64,
+pub(crate) struct Period {
+    pub starts_at: i64,
+    pub ends_at: i64,
 }
-fn period(tx: &Transaction<'_>, now: i64) -> Result<Period> {
+pub(crate) fn period(tx: &Transaction<'_>, now: i64) -> Result<Period> {
     Ok(tx.query_row(
         "SELECT unixepoch(?1,'unixepoch','start of month'),
         unixepoch(?1,'unixepoch','start of month','+1 month')",
@@ -144,14 +144,28 @@ pub(crate) async fn overview(App(state): App<State>, session: Session) -> Result
     session
         .coordinated(&state, |tx, user, _, now, registry| {
             let current = Membership::current(tx, &user.id)?;
+            let period = if now < high_water(tx)? {
+                None
+            } else {
+                Some(period(tx, now)?)
+            };
+            let usage = match &period {
+                Some(p) => crate::metering::usage(tx, &user.id, p.starts_at)?.map(|m| {
+                    use dn7_protocol::types::ByteCount;
+                    UsageSnapshot {
+                        uploaded_bytes: ByteCount::new(m.known.up),
+                        downloaded_bytes: ByteCount::new(m.known.down),
+                        high_speed_bytes: ByteCount::new(m.known.high),
+                        reserved_bytes: ByteCount::new(m.reserved),
+                        as_of: now,
+                    }
+                }),
+                _ => None,
+            };
             Ok(Json(Overview {
                 membership: current,
-                period: if now < high_water(tx)? {
-                    None
-                } else {
-                    Some(period(tx, now)?)
-                },
-                usage: None,
+                period,
+                usage,
                 plans: registry.plans.offers(),
             }))
         })

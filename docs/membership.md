@@ -10,7 +10,7 @@ A new account starts on Free. An administrator can grant time-limited personal a
 | Pro | 0.99 | 9.90 | 30 Mbps | Second |
 | Ultra | 9.90 | 99.00 | 30 Mbps | First |
 
-These are catalog values. The current local service has no authoritative Relay accounting feed or cross-node enforcement. Do not derive billable usage from terminal status or file progress.
+The optional [local Relay metering service](metering.md) uses this catalog to authorize aggregate rates and priority. It requires explicit monthly allowances. Terminal status and file progress cannot establish measured usage.
 
 ## Browser API
 
@@ -56,12 +56,12 @@ Every request requires confirmation and a reason from `request`, `review` or `se
 
 The service checks expiries at startup and on account and management access. It records expiry at the agreed end, increments the revision and returns the account to continuous Free. The persisted latest observation prevents a backward clock from restoring expired access. New decisions freeze during clock rollback. Existing accounts created by earlier builds migrate to Free with their original creation time. A manually inserted paid account without an end time blocks migration for review. Preserve the private directory when investigating a failed upgrade.
 
-## Accounting contract for the next stage
+## Accounting rules
 
 - Keep traffic months independent of membership intervals. A tier change cannot reset already confirmed usage. Late reports belong to the original period.
 - At each authority, distribute combined upload and download rate, burst and remaining high-speed bytes across **all** processes and nodes. File and terminal instances share the account ceiling through separate bounded allocations. Expired rate capacity may be reassigned. Unconfirmed high-speed bytes stay reserved until reconciled.
 - Bind each approved allocation to its period, Relay, process, control generation and budget lease. Account for confirmed client payload only once. Exclude control frames, protocol overhead and duplicated Agent traffic. Send cumulative counters every 15 seconds and on close. In one transaction, validate the task and sequence, record only deltas, ignore stale or exact duplicate reports and flag conflicting counters.
-- A future usage snapshot contains `uploaded_bytes`, `downloaded_bytes`, `high_speed_bytes`, `reserved_bytes` as decimal strings and `as_of` as Unix seconds. Reservations represent outstanding high-speed grants. Exclude them from confirmed usage.
-- Enforce independent provider budgets before priority selection. Exclude unavailable, draining, unreachable and exhausted nodes. Honor current Agent placement, then capacity and latency. Never sell a specific region as a tier entitlement.
+- A verified usage snapshot contains `uploaded_bytes`, `downloaded_bytes`, `high_speed_bytes`, `reserved_bytes` as decimal strings and `as_of` as Unix seconds. Reservations represent outstanding high-speed grants. Exclude them from confirmed usage.
+- Future scheduling must enforce independent provider budgets before priority selection. Exclude unavailable, draining, unreachable and exhausted nodes. Honor current Agent placement, then capacity and latency. Never sell a specific region as a tier entitlement.
 
 [Catalog tests](../tests/membership/mod.rs) · [Authorization tests](../tests/admin/membership.rs) · [Migration](../migrations/0006_memberships.sql)

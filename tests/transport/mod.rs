@@ -45,7 +45,21 @@ pub(super) fn authority(path: &Data, root: &str, leaf: &str) -> CertifiedIssuer<
 }
 
 pub(super) fn client(ca: &CertifiedIssuer<'_, KeyPair>, enroll: Option<PathBuf>) -> TlsConnector {
+    named_client(ca, enroll, None)
+}
+
+pub(super) fn named_client(
+    ca: &CertifiedIssuer<'_, KeyPair>,
+    enroll: Option<PathBuf>,
+    name: Option<&str>,
+) -> TlsConnector {
     let mut params = CertificateParams::new(vec![]).unwrap();
+    if let Some(name) = name {
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+    }
     params
         .extended_key_usages
         .push(ExtendedKeyUsagePurpose::ClientAuth);

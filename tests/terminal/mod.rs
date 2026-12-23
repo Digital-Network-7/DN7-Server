@@ -1,4 +1,5 @@
 //! Real mTLS and WebSocket Relay peers coupled to the same-origin API.
+mod traffic;
 use super::transport::{self, Failure, Socket};
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};

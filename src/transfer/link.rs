@@ -32,7 +32,10 @@ fn store_error(_: Error) -> &'static str {
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
     let (socket, ()) = timeout(TIMEOUT, transport.accept(io, v1::MAX_BYTES)).await??;
     let channel = db
-        .coordinated(|tx, wall, registry| registry.transfers.connect(tx, wall))
+        .coordinated(|tx, wall, registry| {
+            registry.metering.require(crate::metering::Service::Files)?;
+            registry.transfers.connect(tx, wall)
+        })
         .await
         .map_err(store_error)?;
     let epoch = channel.epoch;

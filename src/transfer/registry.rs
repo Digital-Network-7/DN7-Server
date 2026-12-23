@@ -369,3 +369,63 @@ impl Registry {
     }
 }
 type ReplyBody = (Body, Option<Gate>);
+
+impl Registry {
+    pub(crate) fn meter_profile(&self) -> Option<crate::metering::Profile<'_>> {
+        let p = self.policy.as_ref()?;
+        Some((
+            p.relay_id,
+            p.instance_id.as_str(),
+            p.bindings.iter().map(|b| &b.target).collect(),
+        ))
+    }
+
+    pub(crate) fn meter_task(
+        &self,
+        tx: &Transaction<'_>,
+        q: &dn7_protocol::metering::v1::Acquire,
+        owner: dn7_protocol::types::AccountId,
+    ) -> Result<Option<(Gate, ByteCount)>> {
+        use dn7_protocol::{metering::v1::Kind, transfer::v1::Phase};
+        let (Some(policy), Some(link)) = (&self.policy, &self.link) else {
+            return Ok(None);
+        };
+        let task = q.task_id.to_string();
+        let Some(live) = self
+            .active
+            .get(&task.parse::<TransferId>().map_err(|_| Error::Unavailable)?)
+        else {
+            return Ok(None);
+        };
+        if link.events.is_closed()
+            || q.control.relay_id != policy.relay_id
+            || q.control.instance_id.to_string() != policy.instance_id
+            || !matches!(
+                (q.kind, live.grant.operation),
+                (Kind::Upload, Operation::Upload) | (Kind::Download, Operation::Download)
+            )
+            || live.grant.budget_ref != q.budget_ref
+            || !matches!(live.status().phase, Phase::Streaming | Phase::Committing)
+        {
+            return Ok(None);
+        }
+        let approved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transfer_tasks WHERE
+            transfer_id=? AND owner_id=? AND relay_id=? AND instance_id=? AND channel_id=?
+            AND redeemed_at IS NOT NULL AND completed_at IS NULL)",
+            rusqlite::params![
+                task,
+                owner.to_string(),
+                policy.relay_id.to_string(),
+                policy.instance_id,
+                link.epoch.to_string()
+            ],
+            |row| row.get(0),
+        )?;
+        if approved {
+            Ok(Some((live.gate(self.base)?, live.grant.max_bytes)))
+        } else {
+            Ok(None)
+        }
+    }
+}

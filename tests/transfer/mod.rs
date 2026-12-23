@@ -1,5 +1,6 @@
 //! Independent loopback mTLS WebSocket peers, real account and inventory
 //! transactions, native Core requests and the durable file task journal.
+mod traffic;
 use super::transport::{self, Socket};
 use super::*;
 use dn7_protocol::{
