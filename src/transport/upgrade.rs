@@ -7,17 +7,25 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const REQUEST: &[u8] = b"GET /relay/v1/control HTTP/1.1\r\n";
 const LIMIT: usize = 8192;
 
-#[derive(Default)]
 struct Header {
+    request: String,
     seen: usize,
     tail: u32,
     complete: bool,
 }
 
 impl Header {
+    fn new(path: &str) -> Self {
+        Self {
+            request: format!("GET {path} HTTP/1.1\r\n"),
+            seen: 0,
+            tail: 0,
+            complete: false,
+        }
+    }
+
     fn check(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.complete {
             return Ok(());
@@ -25,7 +33,9 @@ impl Header {
         for &b in bytes {
             let cr = self.tail as u8 == b'\r';
             if self.seen >= LIMIT
-                || REQUEST
+                || self
+                    .request
+                    .as_bytes()
                     .get(self.seen)
                     .is_some_and(|expected| *expected != b)
                 || cr != (b == b'\n')
@@ -43,15 +53,15 @@ impl Header {
     }
 }
 
-pub(super) struct Checked<S> {
+pub(crate) struct Checked<S> {
     headers: Header,
     io: S,
 }
 
 impl<S> Checked<S> {
-    pub(super) fn new(io: S) -> Self {
+    pub(super) fn new(io: S, path: &str) -> Self {
         Self {
-            headers: Header::default(),
+            headers: Header::new(path),
             io,
         }
     }
@@ -95,11 +105,9 @@ mod tests {
     use super::*;
     #[test]
     fn literal_path_and_header_bound_hold_across_split_reads() {
-        assert_eq!(
-            REQUEST,
-            format!("GET {} HTTP/1.1\r\n", super::super::PATH).as_bytes()
-        );
-        let mut headers = Header::default();
+        const PATH: &str = "/relay/v1/control";
+        const REQUEST: &[u8] = b"GET /relay/v1/control HTTP/1.1\r\n";
+        let mut headers = Header::new(PATH);
         for byte in REQUEST {
             headers.check(&[*byte]).unwrap();
         }
@@ -112,9 +120,9 @@ mod tests {
             "GET /relay/v1/control HTTP/1.1\n",
             "POST /relay/v1/control HTTP/1.1\r\n",
         ] {
-            assert!(Header::default().check(wrong.as_bytes()).is_err());
+            assert!(Header::new(PATH).check(wrong.as_bytes()).is_err());
         }
-        let mut full = Header::default();
+        let mut full = Header::new(PATH);
         full.check(REQUEST).unwrap();
         assert!(full.check(&[b'a'; LIMIT]).is_err());
     }

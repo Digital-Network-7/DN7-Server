@@ -1,10 +1,9 @@
 //! Authenticated Relay transport. A successful WebSocket upgrade receives a
 //! fresh channel generation. Dropping the generation interrupts even blocked sends.
 
-mod upgrade;
 use super::{policy::Transport, registry::Bound};
+use crate::transport::{LinkResult as Result, Socket};
 use crate::{error::Error, store::Store};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use dn7_protocol::v1::{
     MAX_JSON_BYTES,
     control::{self, ServerMessage as Down},
@@ -16,20 +15,9 @@ use tokio::{
     task::JoinSet,
     time::{Instant, sleep_until, timeout},
 };
-use tokio_rustls::server::TlsStream;
-use tokio_tungstenite::{
-    WebSocketStream, accept_hdr_async_with_config,
-    tungstenite::{
-        Message,
-        handshake::server::{ErrorResponse, Request, Response},
-        protocol::WebSocketConfig,
-    },
-};
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-type Socket = WebSocketStream<upgrade::Checked<TlsStream<TcpStream>>>;
+use tokio_tungstenite::tungstenite::Message;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(30);
-const PATH: &str = "/relay/v1/control";
 
 pub(super) async fn run(db: Store, listener: TcpListener, transport: Transport) -> io::Result<()> {
     let endpoint = Arc::new(transport);
@@ -60,74 +48,8 @@ pub(super) async fn run(db: Store, listener: TcpListener, transport: Transport) 
     }
 }
 
-fn valid(req: &Request, host: &str) -> bool {
-    let headers = req.headers();
-    req.uri()
-        .path_and_query()
-        .is_some_and(|p| p.as_str() == PATH)
-        && req.uri().scheme().is_none()
-        && req.uri().authority().is_none()
-        && headers
-            .get_all("host")
-            .iter()
-            .map(|h| h.as_bytes())
-            .eq([host.as_bytes()])
-        && [
-            "connection",
-            "upgrade",
-            "sec-websocket-key",
-            "sec-websocket-version",
-        ]
-        .iter()
-        .all(|h| headers.get_all(*h).iter().count() == 1)
-        && STANDARD.decode_slice(&headers["sec-websocket-key"], &mut [0u8; 16]) == Ok(16)
-        && [
-            "origin",
-            "authorization",
-            "proxy-authorization",
-            "idempotency-key",
-            "cookie",
-            "sec-websocket-protocol",
-            "sec-websocket-extensions",
-            "transfer-encoding",
-            "content-length",
-        ]
-        .iter()
-        .all(|h| !headers.contains_key(*h))
-}
-
-async fn negotiate(transport: &Transport, stream: TcpStream) -> Result<Socket> {
-    let tls = transport.tls.accept(stream).await?;
-    let cert = tls
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|chain| chain.first());
-    if cert.map(|c| c.as_ref()) != Some(transport.approved_leaf.as_slice()) {
-        return Err("unregistered instance".into());
-    }
-    let host = transport.address.to_string();
-    #[allow(clippy::result_large_err)]
-    let verify = move |request: &Request, response: Response| {
-        if valid(request, &host) {
-            Ok(response)
-        } else {
-            let mut denial = ErrorResponse::new(None);
-            *denial.status_mut() = axum::http::StatusCode::FORBIDDEN;
-            Err(denial)
-        }
-    };
-    let limits = WebSocketConfig::default()
-        .read_buffer_size(8192)
-        .write_buffer_size(0)
-        .max_write_buffer_size(2 * MAX_JSON_BYTES)
-        .max_frame_size(Some(MAX_JSON_BYTES))
-        .max_message_size(Some(MAX_JSON_BYTES));
-    Ok(accept_hdr_async_with_config(upgrade::Checked::new(tls), verify, Some(limits)).await?)
-}
-
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
-    let socket = timeout(TIMEOUT, negotiate(&transport, io)).await??;
+    let (socket, ()) = timeout(TIMEOUT, transport.accept(io, MAX_JSON_BYTES)).await??;
     let bound = db
         .coordinated(|tx, _, registry| registry.connect(tx))
         .await

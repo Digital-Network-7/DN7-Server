@@ -28,11 +28,12 @@ impl Controller {
         origin: &str,
         relay: Option<&Path>,
     ) -> Result<Self, StartupError> {
+        let mut keys = crate::transport::Keys::default();
         let (policy, endpoint) = match relay {
             None => (None, None),
             Some(path) => {
                 let (policy, transport) =
-                    policy::load(path, origin).map_err(|_| StartupError::Relay)?;
+                    policy::load(path, origin, &mut keys).map_err(|_| StartupError::Relay)?;
                 let bind = TcpListener::bind(transport.address)
                     .await
                     .map_err(|_| StartupError::Relay)?;

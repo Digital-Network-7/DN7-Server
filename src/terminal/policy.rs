@@ -1,6 +1,7 @@
 //! An immutable per-boot assignment. The Server loads only the Relay's public
 //! leaf certificate. SSH identity material stays outside this directory.
 
+use crate::transport::{self, Files, Keys};
 use crate::{
     error::{Error, Result},
     validation,
@@ -10,18 +11,7 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use dn7_protocol::types::{AccountId, DeviceId, IdentityId, RelayId};
 use rusqlite::{Transaction, params};
 use serde::Deserialize;
-use std::{
-    collections::HashSet, fs, net::SocketAddr, os::unix::fs::MetadataExt, path::Path, sync::Arc,
-};
-use tokio_rustls::{
-    TlsAcceptor,
-    rustls::{
-        RootCertStore, ServerConfig,
-        crypto::aws_lc_rs::default_provider,
-        pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime},
-        server::WebPkiClientVerifier,
-    },
-};
+use std::{collections::HashSet, net::SocketAddr, path::Path};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,63 +113,20 @@ impl Policy {
     }
 }
 
-pub(super) struct Transport {
-    pub address: SocketAddr,
-    pub tls: TlsAcceptor,
-    pub approved_leaf: Vec<u8>,
-}
+pub(super) type Transport = transport::Transport<()>;
 
-pub(super) fn load(dir: &Path, origin: &str) -> Result<(Policy, Transport)> {
-    let metadata = dir.symlink_metadata().map_err(|_| Error::InvalidInput)?;
-    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
-        return Err(Error::InvalidInput);
-    }
-    let read = |name: &str| -> Result<Vec<u8>> {
-        let path = dir.join(name);
-        let metadata = path.symlink_metadata().map_err(|_| Error::InvalidInput)?;
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || metadata.len() == 0
-            || metadata.len() > 256 * 1024
-            || (name == "control.key" && metadata.mode() & 0o077 != 0)
-        {
-            return Err(Error::InvalidInput);
-        }
-        fs::read(path).map_err(|_| Error::InvalidInput)
-    };
+pub(super) fn load(dir: &Path, origin: &str, keys: &mut Keys) -> Result<(Policy, Transport)> {
+    let files = Files::open(dir)?;
     let policy: Policy =
-        serde_json::from_slice(&read("relay.json")?).map_err(|_| Error::InvalidInput)?;
+        serde_json::from_slice(&files.read("relay.json")?).map_err(|_| Error::InvalidInput)?;
     policy.check(origin)?;
-    let provider = Arc::new(default_provider());
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(read("control-ca.der")?))
-        .map_err(|_| Error::InvalidInput)?;
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|_| Error::InvalidInput)?;
-    let approved_leaf = read("instance.der")?;
-    verifier
-        .verify_client_cert(
-            &CertificateDer::from(approved_leaf.as_slice()),
-            &[],
-            UnixTime::now(),
-        )
-        .map_err(|_| Error::InvalidInput)?;
-    let mut tls = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::InvalidInput)?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(
-            vec![CertificateDer::from(read("control.der")?)],
-            PrivatePkcs8KeyDer::from(read("control.key")?).into(),
-        )
-        .map_err(|_| Error::InvalidInput)?;
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let transport = Transport {
-        address: policy.control,
-        tls: TlsAcceptor::from(Arc::new(tls)),
-        approved_leaf,
-    };
+    let mut transport = Transport::new(
+        policy.control,
+        keys,
+        files.read("control-ca.der")?,
+        files.read("control.der")?,
+        files.read("control.key")?,
+    )?;
+    transport.pin(keys, files.read("instance.der")?, "/relay/v1/control", ())?;
     Ok((policy, transport))
 }

@@ -9,6 +9,7 @@ mod inventory;
 mod store;
 mod terminal;
 pub use terminal::Controller;
+mod transport;
 mod validation;
 mod web;
 
