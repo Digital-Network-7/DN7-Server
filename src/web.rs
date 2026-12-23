@@ -58,6 +58,7 @@ fn check_request(origin: &HeaderValue, req: &Request) -> Result<()> {
                         | "/api/v1/identities"
                         | "/api/v1/snippets"
                         | "/api/v1/account/usage"
+                        | "/api/v1/account/logins"
                         | "/admin/v1/accounts"
                         | "/admin/v1/operators"
                         | "/admin/v1/audit"

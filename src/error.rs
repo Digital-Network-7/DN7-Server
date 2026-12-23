@@ -13,6 +13,7 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 pub(crate) enum Error {
     InvalidInput,
     InvalidCredentials,
+    CurrentPasswordInvalid,
     Unauthorized,
     Forbidden,
     OriginDenied,
@@ -32,6 +33,7 @@ pub(crate) enum Error {
     UnsupportedMediaType,
     PreconditionRequired,
     RateLimited,
+    BrowserClockBehind,
     Unavailable,
 }
 
@@ -41,6 +43,7 @@ impl Error {
         match self {
             InvalidInput => (StatusCode::BAD_REQUEST, "invalid_input"),
             InvalidCredentials => (StatusCode::UNAUTHORIZED, "invalid_credentials"),
+            CurrentPasswordInvalid => (StatusCode::FORBIDDEN, "current_password_invalid"),
             Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             OriginDenied => (StatusCode::FORBIDDEN, "origin_denied"),
@@ -60,7 +63,7 @@ impl Error {
             UnsupportedMediaType => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"),
             PreconditionRequired => (StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
             RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-            Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            Unavailable | BrowserClockBehind => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         }
     }
 }

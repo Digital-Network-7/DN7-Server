@@ -277,3 +277,52 @@ async fn exact_renewal_replay_returns_only_remaining_ttl_and_cannot_cross_tasks(
     deny(&mut socket, &progress(&b, 3, Phase::Committing, 19)).await;
     ack(&mut socket, &progress(&a, 2, Phase::Succeeded, 20)).await;
 }
+
+#[tokio::test]
+async fn browser_password_rotation_stops_uploads_without_reviving_prior_tickets() {
+    let rig = Rig::new().await;
+    let mut socket = rig.online().await;
+    let upload = streaming(&mut socket, &rig, "upload").await;
+    let pending = rig.issue("download").await;
+    let owner = "owner@example.invalid";
+    let second = json_req(
+        &rig.app,
+        secure(super::super::request("POST", "auth/login")),
+        credentials(owner),
+        200,
+    )
+    .await
+    .browser();
+    let replacement = "replacement fixture only";
+    json_req(
+        &rig.app,
+        secure(second.request("PUT", "account/password")),
+        json!({"current_password":credentials(owner)["password"],"new_password":replacement}),
+        204,
+    )
+    .await;
+    revoked(&mut socket, &upload).await;
+    deny(&mut socket, &renewal(&upload, 1)).await;
+    for old in [&second, &rig.alice] {
+        empty(&rig.app, secure(old.request("GET", "auth/me")), 401).await;
+    }
+    let fresh = json_req(
+        &rig.app,
+        secure(super::super::request("POST", "auth/login")),
+        json!({"email":owner,"password":replacement}),
+        200,
+    )
+    .await
+    .browser();
+    deny(&mut socket, &redeem(&pending)).await;
+    for id in [upload.transfer_id, pending.transfer_id] {
+        let status = empty(
+            &rig.app,
+            secure(fresh.request("GET", &format!("transfers/{id}"))),
+            200,
+        )
+        .await;
+        assert_eq!(status.value["phase"], "cancelled");
+    }
+    assert_eq!(rig.capabilities(&fresh).await.as_array().unwrap().len(), 1);
+}

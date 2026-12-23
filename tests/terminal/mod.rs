@@ -744,3 +744,32 @@ async fn admin_suspension_revokes_ready_and_pending_access_before_reactivation()
     .error("unauthorized");
     assert_eq!(operator.overview(&admin).await["relay"]["ready"], 0);
 }
+
+#[tokio::test]
+async fn retiring_another_browser_ends_its_terminal_without_disabling_the_account() {
+    let rig = Rig::launch().await;
+    let mut peer = rig.online().await;
+    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
+    let pending = rig.issue(Uuid::new_v4()).await;
+    let actor = json_req(
+        &rig.app,
+        request("POST", "auth/login"),
+        credentials("owner@example.invalid"),
+        200,
+    )
+    .await
+    .browser();
+    let page = empty(&rig.app, actor.request("GET", "account/logins"), 200).await;
+    let other = page.value["others"][0]["id"].as_str().unwrap();
+    empty(
+        &rig.app,
+        actor.request("DELETE", &format!("account/logins/{other}")),
+        204,
+    )
+    .await;
+    revoked(&mut peer, &grant).await;
+    denied(&mut peer, renewal(&grant, 1)).await;
+    denied(&mut peer, redeem(&pending)).await;
+    empty(&rig.app, rig.alice.request("GET", "auth/me"), 401).await;
+    assert_eq!(rig.capabilities(&actor).await.len(), 1);
+}

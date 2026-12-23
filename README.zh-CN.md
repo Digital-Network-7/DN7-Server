@@ -6,7 +6,7 @@
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
-DN7 Server 是第七网络的控制平面。现在可以在本机注册、登录、保存 SSH 主机、身份元数据和[个人快捷指令](docs/api.zh-CN.md#个人快捷指令)，并通过同源 [WebApp](https://github.com/Digital-Network-7/DN7-WebApp) 管理它们。数据与登录会话在重启后保留。
+DN7 Server 是第七网络的控制平面。现在可以在本机注册、登录、保存 SSH 主机、身份元数据和[个人快捷指令](docs/api.zh-CN.md#个人快捷指令)，并通过同源 [WebApp](https://github.com/Digital-Network-7/DN7-WebApp) 管理它们。数据与未过期的登录会话在重启后保留。用户可通过[账户安全](docs/api.zh-CN.md#登录记录与修改密码)查看有效登录、撤销其他浏览器的访问并修改账户密码。
 
 **本地联调阶段。** 目前注册时仅以邮箱标识账户，尚未验证邮箱归属。请使用测试账户。身份只存名称、用户名和认证类型，不接收 SSH 密码或密钥。请勿在快捷指令中保存敏感信息。可由管理员为明确批准的设备和一台本机 Relay 开启 [Core V1 终端授权](docs/terminals.zh-CN.md)。可为预配置目标启用[设备所有者复核主机指纹](docs/host-keys.zh-CN.md)，同时约束终端与文件授权。独立的 [Agent 控制接口](docs/agents.zh-CN.md)支持预配本机安装的配对、替换、在线状态和撤销。[待命接口](docs/routes.zh-CN.md)验证 Agent 是否到达指定的 Relay。可选的[文件控制接口](docs/transfers.zh-CN.md)为独立核准的本机 Relay 逐项授权列目录、下载和上传。可选的[计量服务](docs/metering.zh-CN.md)在认证后的终端和文件进程间共享账户预算。可选的[物理节点预算](docs/node-budget.zh-CN.md)依据供应商用量快照，对同一台已核准的 Relay 开放转发、排空或锁停。Server 只处理控制消息。
 

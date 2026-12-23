@@ -19,6 +19,29 @@
 
 写请求必须带与配置完全相符的 `Origin`。除登录和注册外，还需用 `X-CSRF-Token` 发送本次登录的 `csrf_token`。令牌只保留在内存中，刷新网页后通过 `GET /auth/me` 恢复。同一会话期间令牌保持稳定，切换账户后禁止自动重放上个账户的请求。参见 [OWASP CSRF 防护指南](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)。
 
+### 登录记录与修改密码
+
+沿用上面的同源、会话及 CSRF 要求。这些操作针对 DN7 账户。SSH 凭据、已配对的 Agent、会员权益、资产和主机密钥复核记录独立保留。
+
+| 请求 | 正文 | 成功结果 |
+| --- | --- | --- |
+| `GET /account/logins` | 空 | 200 和 `{current,others,next_cursor}` |
+| `DELETE /account/logins/{id}` | 空 | 204，撤销当前账户的一次其他有效登录 |
+| `POST /account/logins/revoke-others` | `{current_password}` | 204，保留当前浏览器登录 |
+| `PUT /account/password` | `{current_password,new_password}` | 204，清除 Cookie，所有浏览器退出，包括当前浏览器 |
+
+**查看登录。** 当前登录单独返回，其他登录每页最多 25 条。每条记录只含 `{id,browser,platform,issued_at,expires_at}`。ID 是独立的 UUIDv4，没有认证能力。时间为 UTC Unix 整秒，相差 86400 秒。浏览器提示为 `edge`、`firefox`、`chrome`、`safari` 或 `other`，系统提示为 `ios`、`android`、`windows`、`macos`、`linux` 或 `other`。这些提示未经核实，可能不准确。登录记录不存原始 User-Agent 或网络地址。[第 14 个迁移](../migrations/0014_browser_logins.sql)为旧登录补充独立 ID，提示均为 `other`。
+
+其他登录按签发时间从新到旧排列，同一秒内按 ID 升序。还有下一页时，`next_cursor` 是本页最后一个其他登录的 ID，追加 `?after=<next_cursor>` 继续，末页为 null。游标失效返回 412，请从首页重新读取。翻页时可能发生新的登录或退出。
+
+**终止访问。** 单次撤销不能指向自己，误用返回 409。当前浏览器请使用退出登录。过期、缺失或其他账户的登录均返回 404。撤销登录时，同一个数据库事务会终止它的待用和活动 SSH 与文件授权。已经提交的上传无法回滚，结果不确定时请先检查远端。
+
+**核实身份。** 批量退出和改密均需当前密码。密码错误返回 403 `current_password_invalid`，原登录仍有效。新旧密码必须不同，长度与注册相同。复核操作使用独立的 60 秒窗口，每个账户合计最多 5 次，全实例合计 60 次。所有密码计算仍共享两个工作位。429 响应带 `Retry-After`。最终事务再次核对登录、所有者、密码验证值和登录代次。并发冲突可能返回 401 或 412。旧代次已经开始的密码验证不能再用来签发新登录。
+
+[登录时钟](../src/account/time.rs)独立记录已观察到的到期时间，与会员账期分开。处理过期登录时先提交清理，后续请求失败也不能使它恢复。系统时钟回拨期间，签发时间位于未来的登录不可用，新的注册和登录在时钟追平前返回 503。请先校准系统时钟，不要清空时间记录或恢复旧的授权数据。
+
+写入响应丢失时不要自动重试。先刷新登录记录或由用户主动重新登录。参考[账户回归](../tests/security/mod.rs)、[终端撤销](../tests/terminal/mod.rs)和[文件撤销](../tests/transfer/authorization.rs)。
+
 ## 资产
 
 `/identities` 与 `/devices` 均要求登录。创建和完整替换使用以下请求体。

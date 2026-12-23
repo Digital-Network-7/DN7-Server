@@ -19,6 +19,29 @@ The [host-only cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Referen
 
 Send the exact configured `Origin` on writes. Except at login and registration, also send `X-CSRF-Token` with the current `csrf_token`. Keep that value in memory and restore it with `GET /auth/me` after a reload. It remains stable until the session changes. Never automatically retry a write under another account. See [OWASP's CSRF reference](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
 
+### Browser logins and password changes
+
+Use the same session, origin and CSRF requirements as above. These controls manage the DN7 account. SSH credentials, paired Agents, active membership, inventory and saved host key decisions are independent.
+
+| Request | Body | Result |
+| --- | --- | --- |
+| `GET /account/logins` | Empty | 200 with `{current,others,next_cursor}` |
+| `DELETE /account/logins/{id}` | Empty | 204 for one other active login owned by this user |
+| `POST /account/logins/revoke-others` | `{current_password}` | 204, preserves this browser login |
+| `PUT /account/password` | `{current_password,new_password}` | 204, expires the cookie and signs out every browser, including this one |
+
+**Read.** The current login and each of up to 25 other logins have exactly `{id,browser,platform,issued_at,expires_at}`. The ID is an independent UUIDv4, never a credential. Times are integer UTC seconds, 86400 seconds apart. Browser hints are `edge`, `firefox`, `chrome`, `safari` or `other`. Platform hints are `ios`, `android`, `windows`, `macos`, `linux` or `other`. Hints are unverified and may be wrong. The Server stores neither raw User-Agent strings nor network addresses with these logins. Older logins display `other` after [migration 14](../migrations/0014_browser_logins.sql).
+
+Other logins are ordered by newest issue time, then ascending ID. Append `?after=<next_cursor>` when the cursor is non-null. It names the last other item on a full page. If a cursor expires or becomes invalid, the server returns 412. Refresh the list from the beginning before continuing. New activity can change the list between requests.
+
+**End access.** This browser cannot revoke itself through the individual route (409). Use logout. An expired, absent or foreign login returns 404. Ending a login retires its pending and active SSH and file access in the same database transaction. Already committed uploads cannot be rolled back. Inspect uncertain outcomes before retrying.
+
+**Verify.** Bulk retirement and password change require the current password. A mismatch returns 403 `current_password_invalid` and leaves the login intact. The new password must differ, with the same UTF-8 byte bounds as registration. Rechecks share a separate 60-second window of five per account and 60 per instance. All password work remains subject to the same two-worker limit. A 429 response includes `Retry-After`. The final transaction revalidates the browser, owner, password verifier and login generation. A concurrent operation can return 401 or 412. A verification started under a retired generation cannot authorize a fresh login.
+
+The [browser clock](../src/account/time.rs) records observed expiry independently of the membership period. An expired login is removed before a rejected request can roll back its retirement. During clock regression, credentials issued in the future cannot be used, and new registrations and logins return 503 until the clock catches up. Correct the system clock before retrying. Do not reset clock rows or restore old authorization data.
+
+Never replay a change after losing the response. Refresh the login list or explicitly sign in again. See the [account tests](../tests/security/mod.rs), [terminal revocation](../tests/terminal/mod.rs) and [file revocation](../tests/transfer/authorization.rs).
+
 ## Inventory
 
 Both `/identities` and `/devices` require sign-in. Use these request shapes for creation and full replacement.

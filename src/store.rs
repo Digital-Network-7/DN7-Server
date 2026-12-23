@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_traffic_history.sql"),
     include_str!("../migrations/0012_node_budget.sql"),
     include_str!("../migrations/0013_host_keys.sql"),
+    include_str!("../migrations/0014_browser_logins.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -58,8 +59,7 @@ impl Registry {
             || self.metering.needs_maintenance()
             || self.budget.enabled()
     }
-    fn maintain(&mut self, tx: &Transaction<'_>) -> Result<()> {
-        let wall = wall()?;
+    fn maintain(&mut self, tx: &Transaction<'_>, wall: i64) -> Result<()> {
         let now = Instant::now();
         let ms = crate::capacity::now_ms()?;
         let decision = self.budget.observe(tx, ms, now)?;
@@ -138,6 +138,7 @@ impl Store {
         registry.routes.reset(&tx)?;
         crate::metering::recover(&tx)?;
         crate::membership::observe(&tx, wall()?)?;
+        crate::account::time::expire(&tx, wall()?)?;
         // No operator credential outlives this authority process.
         tx.execute("DELETE FROM admin_sessions", [])?;
         tx.commit()?;
@@ -207,10 +208,18 @@ impl Store {
             }
             let run = || {
                 registry.agents.expire(Instant::now());
-                if registry.needs_maintenance() {
-                    // A rejected request must not undo an already due expiry.
-                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    registry.maintain(&tx)?;
+                // Capture one decision instant after acquiring the writer.
+                // A rejected request must not roll back an expired browser
+                // login, even if the authority has no attached Relay.
+                let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let observed = wall()?;
+                let before = tx.total_changes();
+                crate::account::time::expire(&tx, observed)?;
+                let maintain = registry.needs_maintenance();
+                if maintain || tx.total_changes() != before {
+                    if maintain {
+                        registry.maintain(&tx, observed)?;
+                    }
                     tx.commit()?;
                     registry.terminals.committed();
                     registry.transfers.committed();
@@ -229,14 +238,14 @@ impl Store {
                         }
                         recovery.commit()?;
                     }
+                    tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 }
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let before = tx.total_changes();
-                let mut result = operation(&tx, wall()?, registry)?;
+                let mut result = operation(&tx, observed, registry)?;
                 if registry.budget.enabled()
                     || (tx.total_changes() != before && registry.needs_maintenance())
                 {
-                    registry.maintain(&tx)?;
+                    registry.maintain(&tx, wall()?)?;
                 }
                 project(&tx, registry, &mut result)?;
                 tx.commit()?;
@@ -410,6 +419,16 @@ fn migrate(db: &mut Connection) -> Result<()> {
         }
     }
     verify_schema(&tx, MIGRATIONS.len())?;
+    // A valid login without a public label would be invisible to its owner.
+    if tx
+        .prepare(
+            "SELECT 1 FROM browser_sessions s LEFT JOIN browser_login_details l USING(token_hash)
+         WHERE l.public_id IS NULL LIMIT 1",
+        )?
+        .exists([])?
+    {
+        return Err(Error::Unavailable);
+    }
     tx.commit()?;
     let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if mode != "wal" {
@@ -456,6 +475,60 @@ mod tests {
             INSERT INTO admin_events(sequence,occurred_at,action,outcome,subject_id,previous,current)
             VALUES(91,456,'account.state','ok','old','active','suspended');").unwrap();
         db
+    }
+
+    #[test]
+    fn old_login_labels_survive_upgrade_without_losing_agent_generations() {
+        let root = Temp::new();
+        let mut db = existing_accounts(&root);
+        db.execute_batch(
+            "INSERT INTO browser_sessions VALUES(zeroblob(32),'old',123,86523);
+             INSERT INTO browser_sessions VALUES(randomblob(32),'old',123,86523);
+             INSERT INTO agent_logins VALUES(zeroblob(32),'old-generation');",
+        )
+        .unwrap();
+        migrate(&mut db).unwrap();
+        let labels = |db: &Connection| {
+            db.prepare(
+                "SELECT public_id FROM browser_login_details
+                 WHERE browser='other' AND platform='other' ORDER BY public_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let before = labels(&db);
+        assert_eq!(before.len(), 2);
+        assert_ne!(before[0], before[1]);
+        for id in &before {
+            assert_eq!(crate::web::canonical_id(id).unwrap(), *id);
+        }
+        migrate(&mut db).unwrap();
+        assert_eq!(labels(&db), before);
+        let generation: String = db
+            .query_row(
+                "SELECT generation FROM agent_logins JOIN browser_login_details USING(token_hash)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, "old-generation");
+        db.execute(
+            "DELETE FROM browser_sessions WHERE token_hash=zeroblob(32)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(labels(&db).len(), 1);
+        assert!(
+            !db.prepare("SELECT 1 FROM agent_logins")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        db.execute("DELETE FROM browser_login_details", []).unwrap();
+        assert!(migrate(&mut db).is_err());
     }
 
     #[test]

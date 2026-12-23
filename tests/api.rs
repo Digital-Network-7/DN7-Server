@@ -585,6 +585,7 @@ mod admin;
 mod agent;
 mod membership;
 mod metering;
+mod security;
 mod snippets;
 mod terminal;
 mod transfer;

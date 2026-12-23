@@ -1,4 +1,6 @@
 //! Same-origin user sessions. The account is resolved inside each transaction.
+pub(crate) mod security;
+pub(crate) mod time;
 pub(crate) use crate::session::Session;
 use crate::{
     State,
@@ -68,7 +70,7 @@ impl Session {
         state
             .db
             .coordinated(move |tx, now, registry| {
-                crate::membership::observe(tx,now)?;
+                crate::membership::observe(tx, now)?;
                 let user = tx
                     .query_row(
                         "SELECT a.id, a.email, a.plan FROM browser_sessions s
@@ -139,19 +141,29 @@ enum Flow {
     Login,
 }
 
-/// Fixed windows on arbitrary account names and the entire instance. The
-/// global bound also caps the number of new rows an unauthenticated caller
-/// can allocate. Rejected credentials consume attempts, successful ones too.
-async fn reserve(state: &State, email: &str) -> Result<()> {
-    let key = digest::digest(&SHA256, email.as_bytes());
+enum Window {
+    SignIn,
+    Recheck,
+}
+
+/// Preserve the empty and 32-byte buckets for login and registration. An
+/// authenticated recheck has disjoint one- and 33-byte buckets and requires
+/// the same browser cookie and CSRF protection as the eventual operation.
+async fn reserve(state: &State, email: &str, window: Window) -> Result<()> {
+    let (scope, total, personal): (&[u8], i64, i64) = match window {
+        Window::SignIn => (&[], 240, 10),
+        Window::Recheck => (&[1], 60, 5),
+    };
+    let key = [scope, digest::digest(&SHA256, email.as_bytes()).as_ref()].concat();
     state
         .db
         .transaction(move |tx, now| {
+            // A wall clock rollback cannot clear a still-active limit.
             tx.execute(
-                "DELETE FROM auth_attempts WHERE started_at <= ? OR started_at > ?",
-                params![now - 60, now],
+                "DELETE FROM auth_attempts WHERE started_at <= ?",
+                [now - 60],
             )?;
-            for (bucket, cap) in [(&[][..], 240), (key.as_ref(), 10)] {
+            for (bucket, cap) in [(scope, total), (key.as_slice(), personal)] {
                 if tx.execute(
                     "INSERT INTO auth_attempts VALUES (?,?,1) ON CONFLICT(bucket)
                  DO UPDATE SET attempts=attempts+1 WHERE attempts < ?",
@@ -166,6 +178,56 @@ async fn reserve(state: &State, email: &str) -> Result<()> {
         .await
 }
 
+fn check_password_length(password: &str) -> Result<()> {
+    if !(12..=128).contains(&password.len()) {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+
+// Both sign-in and reauthentication use the same optimistic check after
+// hashing outside the database owner. Neither counter replaces the other.
+struct LoginVersion {
+    id: String,
+    management: i64,
+    epoch: i64,
+}
+
+fn credentials(tx: &Transaction<'_>, email: &str) -> Result<Option<(LoginVersion, String)>> {
+    let record = tx
+        .query_row(
+            "SELECT id, management_version, login_epoch, password_hash
+         FROM accounts WHERE email=? AND suspended=0",
+            [email],
+            |row| {
+                let version = LoginVersion {
+                    id: row.get(0)?,
+                    management: row.get(1)?,
+                    epoch: row.get(2)?,
+                };
+                Ok((version, row.get(3)?))
+            },
+        )
+        .optional()?;
+    Ok(record)
+}
+
+fn authorized_plan(
+    tx: &Transaction<'_>,
+    version: &LoginVersion,
+    email: &str,
+    phc: &str,
+) -> Result<String> {
+    tx.query_row(
+        "SELECT plan FROM accounts WHERE id=? AND email=? AND password_hash=?
+           AND management_version=? AND login_epoch=? AND suspended=0",
+        params![version.id, email, phc, version.management, version.epoch],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(Error::InvalidCredentials)
+}
+
 async fn authenticate(
     state: State,
     headers: HeaderMap,
@@ -175,31 +237,30 @@ async fn authenticate(
     let previous = Session::previous(&headers)?;
     let email = validation::email(&input.email)?;
     let password = input.password;
-    if !(12..=128).contains(&password.len()) {
-        return Err(Error::InvalidInput);
-    }
-    reserve(&state, &email).await?;
-    let (id, revision, phc, status) = match flow {
+    check_password_length(&password)?;
+    let hints = security::Hints::read(&headers);
+    reserve(&state, &email, Window::SignIn).await?;
+    let (version, phc, status) = match flow {
         Flow::Register => {
             let phc = state.passwords.hash(password).await?;
-            (Uuid::new_v4().to_string(), 1, phc, StatusCode::CREATED)
+            (
+                LoginVersion {
+                    id: Uuid::new_v4().to_string(),
+                    management: 1,
+                    epoch: 1,
+                },
+                phc,
+                StatusCode::CREATED,
+            )
         }
         Flow::Login => {
             let lookup = email.clone();
-            let record: Option<((String, i64), String)> = state
+            let record = state
                 .db
-                .transaction(move |tx, _| {
-                    Ok(tx
-                        .query_row(
-                            "SELECT id, management_version, password_hash FROM accounts WHERE email=? AND suspended=0",
-                            [lookup],
-                            |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)),
-                        )
-                        .optional()?)
-                })
+                .transaction(move |tx, _| credentials(tx, &lookup))
                 .await?;
-            let ((id, revision), phc) = state.passwords.verify(password, record).await?;
-            (id, revision, phc, StatusCode::OK)
+            let (version, phc) = state.passwords.verify(password, record).await?;
+            (version, phc, StatusCode::OK)
         }
     };
     let session = Session::generate()?;
@@ -207,7 +268,8 @@ async fn authenticate(
     let user = state
         .db
         .transaction(move |tx, now| {
-            crate::membership::observe(tx,now)?;
+            crate::membership::observe(tx, now)?;
+            let id = &version.id;
             if matches!(flow, Flow::Register)
                 && tx.execute(
                     "INSERT INTO accounts (id,email,password_hash,created_at,membership_started_at) VALUES (?1,?2,?3,?4,?4)
@@ -219,20 +281,17 @@ async fn authenticate(
             }
             // Recheck after hashing. A deleted account or changed credential can
             // never authorize a new session from an older in-flight login.
-            let plan = tx
-                .query_row(
-                    "SELECT plan FROM accounts WHERE id=? AND email=? AND password_hash=? AND management_version=? AND suspended=0",
-                    params![id, email, phc, revision],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(Error::InvalidCredentials)?;
-            tx.execute("DELETE FROM browser_sessions WHERE expires_at<=?", [now])?;
+            let plan = authorized_plan(tx, &version, &email, &phc)?;
+            time::issue(tx, now)?;
             if let Some(old) = previous {
                 tx.execute("DELETE FROM browser_sessions WHERE token_hash=?", [old.as_ref()])?;
             }
-            tx.execute("INSERT INTO browser_sessions VALUES (?,?,?,?)", params![digest.as_ref(), id, now, now + TTL])?;
-            Ok(User { id, email, plan })
+            tx.execute(
+                "INSERT INTO browser_sessions VALUES (?,?,?,?)",
+                params![digest.as_ref(), id, now, now + TTL],
+            )?;
+            hints.save(tx, digest.as_ref())?;
+            Ok(User { id: version.id, email, plan })
         })
         .await?;
     let header = session.header(TTL)?;
