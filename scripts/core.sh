@@ -9,8 +9,8 @@ fail() {
 }
 
 case "$*" in
-    prepare|check) ;;
-    *) echo "usage: sh scripts/core.sh prepare|check" >&2; exit 2 ;;
+    prepare|check|verified-path) ;;
+    *) echo "usage: sh scripts/core.sh prepare|check|verified-path" >&2; exit 2 ;;
 esac
 
 # The lock is data. Accept exactly these fifteen fields, with full SHA-256 IDs.
@@ -116,7 +116,7 @@ if [ "$1" = prepare ]; then
         mkdir -p .deps
         work=$(mktemp -d .deps/.prepare.XXXXXXXX)
         trap 'rm -rf "$work"' EXIT
-        candidate=$work/DN7-Core-host-keys-v1
+        candidate=$work/${core##*/}
         git init --quiet --object-format=sha256 "$candidate"
         git -C "$candidate" remote add origin "$repo"
         git -C "$candidate" fetch --quiet --no-tags origin "$ref:$ref" refs/heads/main:refs/remotes/origin/main
@@ -129,4 +129,8 @@ if [ "$1" = prepare ]; then
     fi
 fi
 check_tree "$core"
+if [ "$1" = verified-path ]; then
+    printf '%s\n' "$core"
+    exit 0
+fi
 printf 'Core %s terminal baseline, Agent V1, Transfer V1, file enrollment, Route V1, Metering V1 and host keys V1 verified at %s\n' "$tag" "$commit"

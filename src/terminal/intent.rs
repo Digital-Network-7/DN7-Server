@@ -373,9 +373,12 @@ mod tests {
     use serde_json::json;
 
     fn start(now: Instant) -> (Live, Issued, hmac::Key) {
-        let request = http::decode_request(include_bytes!(
-            "../../.deps/DN7-Core-metering-v1/contracts/v1/fixtures/valid/request/create.json"
-        ))
+        let request = http::decode_request(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            env!("DN7_VERIFIED_CORE"),
+            "/contracts/v1/fixtures/valid/request/create.json"
+        )))
         .unwrap();
         let account = AccountId::try_from(Uuid::new_v4()).unwrap();
         let binding: Binding = serde_json::from_value(json!({

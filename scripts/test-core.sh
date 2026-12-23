@@ -37,6 +37,7 @@ reject() {
 }
 
 reject check 'missing Core checkout'
+reject verified-path 'missing Core checkout'
 mkdir -p "$core"
 touch "$core/keep"
 reject prepare 'missing Core checkout'
@@ -45,6 +46,7 @@ mv "$core" untouched
 sh scripts/core.sh prepare
 sh scripts/core.sh prepare
 sh scripts/core.sh check
+[ "$(sh scripts/core.sh verified-path)" = "$core" ] || exit 1
 mv core.lock missing
 reject check core.lock
 for change in 's/protocol=V1/protocol=V2/' 's/DN7-Core.git/other.git/' 's/tag=.*/tag=main/' 's/commit=.*/commit=deadbeef/'; do
@@ -84,6 +86,7 @@ cp "$source_dir/core.lock" .
 
 printf 'local edits\n' >>"$core/README.md"
 reject check 'dirty Core'
+reject verified-path 'dirty Core'
 reject prepare 'dirty Core'
 grep -q 'local edits' "$core/README.md"
 git -C "$core" add README.md
