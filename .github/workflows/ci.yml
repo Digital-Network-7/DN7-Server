@@ -48,3 +48,22 @@ jobs:
       - name: Build release binary
         if: matrix.toolchain == 'pinned'
         run: cargo build --release --frozen
+      - name: Rehearse a private schema-13 backup and upgrade
+        if: matrix.toolchain == 'pinned' && matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous=8c42d28360550d08948603475c96fc9c438df26e9bc11a479765be1904269a38
+          base=$(mktemp -d "$RUNNER_TEMP/dn7-v13.XXXXXXXX")
+          git init --quiet --object-format=sha256 "$base"
+          git -C "$base" fetch --quiet --no-tags --depth=1 https://github.com/Digital-Network-7/DN7-Server.git "$previous"
+          test "$(git -C "$base" rev-parse --verify FETCH_HEAD)" = "$previous"
+          git -C "$base" checkout --quiet --detach "$previous"
+          if cmp -s core.lock "$base/core.lock"; then
+            cp -R .deps "$base/.deps"
+            (cd "$base" && sh scripts/core.sh check)
+          else
+            (cd "$base" && sh scripts/core.sh prepare)
+          fi
+          (cd "$base" && cargo fetch --locked && cargo build --frozen --bin dn7-server)
+          python3 -B scripts/test-upgrade.py --previous "$base/target/debug/dn7-server" --candidate target/release/dn7-server

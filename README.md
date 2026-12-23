@@ -42,6 +42,18 @@ cargo build --release --frozen
 
 [CI](.github/workflows/ci.yml) runs both toolchains on macOS and Ubuntu. Process tests require random loopback ports and use disposable credentials and data. Tests exercise persistence, logout, concurrent editors, ownership, malformed requests and migration checks.
 
+## Rehearse a stopped backup
+
+[The upgrade check](scripts/test-upgrade.py) uses a [reviewed schema-13 build](https://github.com/Digital-Network-7/DN7-Server/commit/8c42d28360550d08948603475c96fc9c438df26e9bc11a479765be1904269a38) and this checkout's candidate. Use two trusted builds in separate directories, Python 3.9+ with SQLite 3.37+ and a non-privileged test account. The script creates its own private data, launches only on random loopback ports and takes no input database.
+
+```sh
+python3 -B scripts/test-upgrade.py --previous /path/to/schema-13/dn7-server --candidate target/release/dn7-server
+```
+
+The check stops the older service cleanly, copies the complete directory and upgrades one copy. It checks two accounts, three browser sessions, identity links, saved devices, snippets, Free membership and SQLite integrity. One login is retired, then the new build restarts. A downgrade attempt must fail on an isolated copy. The old binary reopens a separate copy of the original snapshot. The test compares the source and backup again at the end.
+
+**A snapshot preserves access as of the backup.** Restoring it can undo later password changes, revocations and accounting decisions. Keep restores isolated from clients and Relay traffic until you have reconciled newer changes and invalidated stale access. An automated production restore procedure remains out of scope. Never point an older executable at your active directory.
+
 ## Planned work
 
 - Add authenticated live host key observations, temporary credential delivery and multi-Relay scheduling.
