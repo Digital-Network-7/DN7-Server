@@ -84,7 +84,14 @@ impl Drop for Rig {
 
 impl Rig {
     async fn launch() -> Self {
+        Self::build(false).await.0
+    }
+
+    async fn build(managed: bool) -> (Self, Option<Router>) {
         let data = Data::new();
+        if managed {
+            super::admin::provision(&data, "lead", "administrator").await;
+        }
         let app = data.router();
         let alice = register(&app, "owner@example.invalid").await;
         let owner = empty(&app, alice.request("GET", "auth/me"), 200)
@@ -111,15 +118,23 @@ impl Rig {
         let (app, controller) = dn7_server::control_plane(&data.0, ORIGIN, Some(&relay.dir.0))
             .await
             .unwrap();
+        let admin = if managed {
+            Some(super::admin::management(&controller).await)
+        } else {
+            None
+        };
         let service = tokio::spawn(controller.run());
-        Self {
-            data,
-            relay,
-            app,
-            service,
-            alice,
-            request,
-        }
+        (
+            Self {
+                data,
+                relay,
+                app,
+                service,
+                alice,
+                request,
+            },
+            admin,
+        )
     }
 
     async fn capabilities(&self, browser: &Browser) -> Vec<Value> {
@@ -705,4 +720,35 @@ async fn invalid_or_shared_mapping_never_activates_authorization() {
         Err(dn7_server::StartupError::Relay)
     ));
     assert!(!data.0.exists());
+}
+
+#[tokio::test]
+async fn admin_suspension_revokes_ready_and_pending_access_before_reactivation() {
+    let (rig, admin) = Rig::build(true).await;
+    let admin = admin.unwrap();
+    let operator = super::admin::Operator::login(&admin, "lead").await;
+    let info = empty(&rig.app, rig.alice.request("GET", "auth/me"), 200).await;
+    let owner = info.value["user"]["id"].as_str().unwrap();
+    let mut peer = rig.online().await;
+    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
+    let pending = rig.issue(Uuid::new_v4()).await;
+    let overview = operator.overview(&admin).await;
+    assert_eq!(
+        overview["relay"],
+        json!({"configured":true,"connected":true,"ready":1,"pending":1,"closing":0})
+    );
+    operator.state(&admin, owner, 1, true, 204).await;
+    revoked(&mut peer, &grant).await;
+    denied(&mut peer, redeem(&pending)).await;
+    operator.state(&admin, owner, 2, false, 204).await;
+    denied(&mut peer, renewal(&grant, 1)).await;
+    json_req(
+        &rig.app,
+        rig.post("sessions", Uuid::new_v4()),
+        rig.request.clone(),
+        401,
+    )
+    .await
+    .error("unauthorized");
+    assert_eq!(operator.overview(&admin).await["relay"]["ready"], 0);
 }

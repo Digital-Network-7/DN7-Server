@@ -25,6 +25,20 @@ pub(crate) fn one<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a H
 
 fn check_request(origin: &HeaderValue, req: &Request) -> Result<()> {
     let headers = req.headers();
+    if req
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|p| p.as_str().starts_with("/admin/"))
+    {
+        let authority = origin
+            .to_str()
+            .ok()
+            .and_then(|v| v.strip_prefix("https://"))
+            .ok_or(Error::OriginDenied)?;
+        if one(headers, "host")?.map(HeaderValue::as_bytes) != Some(authority.as_bytes()) {
+            return Err(Error::OriginDenied);
+        }
+    }
     let supplied = one(headers, "origin")?;
     if supplied.is_some_and(|value| value != origin)
         || (supplied.is_none() && !matches!(*req.method(), Method::GET | Method::HEAD))
@@ -37,7 +51,16 @@ fn check_request(origin: &HeaderValue, req: &Request) -> Result<()> {
     if req.uri().query().is_some() {
         let path = req.extensions().get::<MatchedPath>().map(|p| p.as_str());
         if req.method() != Method::GET
-            || !matches!(path, Some("/api/v1/devices" | "/api/v1/identities"))
+            || !matches!(
+                path,
+                Some(
+                    "/api/v1/devices"
+                        | "/api/v1/identities"
+                        | "/admin/v1/accounts"
+                        | "/admin/v1/operators"
+                        | "/admin/v1/audit"
+                )
+            )
         {
             return Err(Error::InvalidInput);
         }

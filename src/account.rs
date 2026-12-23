@@ -1,84 +1,23 @@
-//! Passwords are handled outside SQLite transactions. A browser holds an
-//! opaque random session value. Its hash alone is stored in the database.
-
+//! Same-origin user sessions. The account is resolved inside each transaction.
+pub(crate) use crate::session::Session;
 use crate::{
     State,
     error::{Error, Result},
     validation,
-    web::{Payload, one},
+    web::Payload,
 };
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json,
-    extract::{FromRequestParts, State as App},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
+    extract::State as App,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::{
-    digest::{self, SHA256},
-    hmac,
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::digest::{self, SHA256};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 use zeroize::Zeroizing;
-
-const COOKIE: &str = "__Host-dn7_session";
 const TTL: i64 = 24 * 60 * 60;
-const CSRF_CONTEXT: &[u8] = b"dn7-server/browser-csrf/v1";
-
-fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| Error::Unavailable)?;
-    Ok(bytes)
-}
-
-fn password_hash(password: &[u8]) -> Result<String> {
-    let salt = SaltString::encode_b64(&random::<16>()?).map_err(|_| Error::Unavailable)?;
-    Argon2::default()
-        .hash_password(password, &salt)
-        .map(|phc| phc.to_string())
-        .map_err(|_| Error::Unavailable)
-}
-
-#[derive(Clone)]
-pub(crate) struct Passwords {
-    slots: Arc<Semaphore>,
-    dummy: Arc<String>,
-}
-
-impl Passwords {
-    pub(crate) fn new() -> Result<Self> {
-        Ok(Self {
-            slots: Arc::new(Semaphore::new(2)),
-            dummy: Arc::new(password_hash(&random::<32>()?)?),
-        })
-    }
-
-    async fn compute<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::RateLimited)?;
-        tokio::task::spawn_blocking(move || {
-            // A cancelled HTTP request cannot release the slot while the hash runs.
-            let _slot = permit;
-            work()
-        })
-        .await
-        .map_err(|_| Error::Unavailable)?
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,59 +39,7 @@ pub(crate) struct Account {
     csrf_token: String,
 }
 
-pub(crate) struct Session(Zeroizing<[u8; 32]>);
-
 impl Session {
-    fn read(headers: &HeaderMap) -> Result<Option<Self>> {
-        let mut found = None;
-        for header in headers.get_all(header::COOKIE) {
-            let cookies = header.to_str().map_err(|_| Error::InvalidInput)?;
-            for cookie in cookies.split(';') {
-                let Some((name, value)) = cookie.trim().split_once('=') else {
-                    continue;
-                };
-                if name != COOKIE {
-                    continue;
-                }
-                if found.is_some() {
-                    return Err(Error::InvalidInput);
-                }
-                found = Some(value);
-            }
-        }
-        let Some(value) = found else { return Ok(None) };
-        let mut token = Zeroizing::new([0_u8; 32]);
-        if URL_SAFE_NO_PAD.decode_slice(value, token.as_mut()).ok() != Some(32) {
-            return Err(Error::Unauthorized);
-        }
-        Ok(Some(Self(token)))
-    }
-
-    fn digest(&self) -> digest::Digest {
-        digest::digest(&SHA256, self.0.as_ref())
-    }
-
-    fn csrf_key(&self) -> hmac::Key {
-        hmac::Key::new(hmac::HMAC_SHA256, self.0.as_ref())
-    }
-
-    fn csrf(&self) -> String {
-        URL_SAFE_NO_PAD.encode(hmac::sign(&self.csrf_key(), CSRF_CONTEXT))
-    }
-
-    fn check_csrf(&self, headers: &HeaderMap) -> Result<()> {
-        let token = one(headers, "x-csrf-token")?.ok_or(Error::CsrfInvalid)?;
-        let mut bytes = [0_u8; 32];
-        if URL_SAFE_NO_PAD
-            .decode_slice(token.as_bytes(), &mut bytes)
-            .ok()
-            != Some(32)
-        {
-            return Err(Error::CsrfInvalid);
-        }
-        hmac::verify(&self.csrf_key(), CSRF_CONTEXT, &bytes).map_err(|_| Error::CsrfInvalid)
-    }
-
     /// Resolve the owner inside the same transaction as the requested action.
     /// No owner identifier supplied by the caller participates in this query.
     pub(crate) async fn access<T, F>(&self, state: &State, action: F) -> Result<T>
@@ -185,7 +72,7 @@ impl Session {
                     .query_row(
                         "SELECT a.id, a.email, a.plan FROM browser_sessions s
                  JOIN accounts a ON a.id = s.owner_id
-                 WHERE s.token_hash = ? AND s.issued_at <= ? AND s.expires_at > ?",
+                 WHERE s.token_hash = ? AND s.issued_at <= ? AND s.expires_at > ? AND a.suspended=0",
                         params![hash.as_ref(), now, now],
                         |row| {
                             Ok(User {
@@ -203,30 +90,12 @@ impl Session {
     }
 }
 
-impl FromRequestParts<State> for Session {
-    type Rejection = Error;
-    async fn from_request_parts(parts: &mut Parts, _: &State) -> Result<Self> {
-        let session = Self::read(&parts.headers)?.ok_or(Error::Unauthorized)?;
-        if !matches!(parts.method, Method::GET | Method::HEAD) {
-            session.check_csrf(&parts.headers)?;
-        }
-        Ok(session)
-    }
-}
-
 pub(crate) async fn me(App(state): App<State>, session: Session) -> Result<Json<Account>> {
     let user = session.access(&state, |_, user| Ok(user)).await?;
     Ok(Json(Account {
         user,
         csrf_token: session.csrf(),
     }))
-}
-
-fn cookie(value: &str, ttl: i64) -> Result<HeaderValue> {
-    let raw = format!("{COOKIE}={value}; Path=/; Max-Age={ttl}; HttpOnly; Secure; SameSite=Strict");
-    let mut header = HeaderValue::from_str(&raw).map_err(|_| Error::Unavailable)?;
-    header.set_sensitive(true);
-    Ok(header)
 }
 
 pub(crate) async fn logout(App(state): App<State>, session: Session) -> Result<Response> {
@@ -242,7 +111,7 @@ pub(crate) async fn logout(App(state): App<State>, session: Session) -> Result<R
         .await?;
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, cookie("", 0)?)],
+        [(header::SET_COOKIE, session.header(0)?)],
     )
         .into_response())
 }
@@ -302,59 +171,37 @@ async fn authenticate(
     input: Credentials,
     flow: Flow,
 ) -> Result<Response> {
-    // A single malformed HttpOnly cookie cannot be cleared from JavaScript.
-    // Fresh credentials may replace it. Multiple cookie values stay ambiguous.
-    let previous = match Session::read(&headers) {
-        Ok(Some(session)) => Some(session.digest()),
-        Ok(None) | Err(Error::Unauthorized) => None,
-        Err(error) => return Err(error),
-    };
+    let previous = Session::previous(&headers)?;
     let email = validation::email(&input.email)?;
     let password = input.password;
     if !(12..=128).contains(&password.len()) {
         return Err(Error::InvalidInput);
     }
     reserve(&state, &email).await?;
-    let (id, phc, status) = match flow {
+    let (id, revision, phc, status) = match flow {
         Flow::Register => {
-            let phc = state
-                .passwords
-                .compute(move || password_hash(password.as_bytes()))
-                .await?;
-            (Uuid::new_v4().to_string(), phc, StatusCode::CREATED)
+            let phc = state.passwords.hash(password).await?;
+            (Uuid::new_v4().to_string(), 1, phc, StatusCode::CREATED)
         }
         Flow::Login => {
             let lookup = email.clone();
-            let record: Option<(String, String)> = state
+            let record: Option<((String, i64), String)> = state
                 .db
                 .transaction(move |tx, _| {
                     Ok(tx
                         .query_row(
-                            "SELECT id, password_hash FROM accounts WHERE email=?",
+                            "SELECT id, management_version, password_hash FROM accounts WHERE email=? AND suspended=0",
                             [lookup],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)),
                         )
                         .optional()?)
                 })
                 .await?;
-            let dummy = state.passwords.dummy.clone();
-            let (id, phc) = state
-                .passwords
-                .compute(move || {
-                    let encoded = record
-                        .as_ref()
-                        .map_or(dummy.as_str(), |(_, phc)| phc.as_str());
-                    let hash = PasswordHash::new(encoded).map_err(|_| Error::Unavailable)?;
-                    Argon2::default()
-                        .verify_password(password.as_bytes(), &hash)
-                        .map_err(|_| Error::InvalidCredentials)?;
-                    record.ok_or(Error::InvalidCredentials)
-                })
-                .await?;
-            (id, phc, StatusCode::OK)
+            let ((id, revision), phc) = state.passwords.verify(password, record).await?;
+            (id, revision, phc, StatusCode::OK)
         }
     };
-    let session = Session(Zeroizing::new(random()?));
+    let session = Session::generate()?;
     let digest = session.digest();
     let user = state
         .db
@@ -372,27 +219,21 @@ async fn authenticate(
             // never authorize a new session from an older in-flight login.
             let plan = tx
                 .query_row(
-                    "SELECT plan FROM accounts WHERE id=? AND email=? AND password_hash=?",
-                    params![id, email, phc],
+                    "SELECT plan FROM accounts WHERE id=? AND email=? AND password_hash=? AND management_version=? AND suspended=0",
+                    params![id, email, phc, revision],
                     |row| row.get(0),
                 )
                 .optional()?
                 .ok_or(Error::InvalidCredentials)?;
             tx.execute("DELETE FROM browser_sessions WHERE expires_at<=?", [now])?;
             if let Some(old) = previous {
-                tx.execute(
-                    "DELETE FROM browser_sessions WHERE token_hash=?",
-                    [old.as_ref()],
-                )?;
+                tx.execute("DELETE FROM browser_sessions WHERE token_hash=?", [old.as_ref()])?;
             }
-            tx.execute(
-                "INSERT INTO browser_sessions VALUES (?,?,?,?)",
-                params![digest.as_ref(), id, now, now + TTL],
-            )?;
+            tx.execute("INSERT INTO browser_sessions VALUES (?,?,?,?)", params![digest.as_ref(), id, now, now + TTL])?;
             Ok(User { id, email, plan })
         })
         .await?;
-    let header = cookie(&URL_SAFE_NO_PAD.encode(session.0.as_ref()), TTL)?;
+    let header = session.header(TTL)?;
     let account = Account {
         user,
         csrf_token: session.csrf(),

@@ -18,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_accounts.sql"),
     include_str!("../migrations/0002_terminals.sql"),
     include_str!("../migrations/0003_agents.sql"),
+    include_str!("../migrations/0004_administration.sql"),
 ];
 
 use crate::{agent, terminal};
@@ -59,6 +60,8 @@ impl Store {
         let mut db = connect(dir)?;
         migrate(&mut db)?;
         registry.terminals.reset(&db)?;
+        // No operator credential outlives this authority process.
+        db.execute("DELETE FROM admin_sessions", [])?;
         let (send, mut jobs) = mpsc::channel::<Job>(64);
         std::thread::Builder::new()
             .name("dn7-sqlite".to_owned())

@@ -15,6 +15,7 @@ use tokio::{
 /// Per-process control service. Call [Controller::run] alongside the HTTP server.
 pub struct Controller {
     db: Store,
+    browser: String,
     relay: Option<(TcpListener, terminal::Transport)>,
     agents: Option<(TcpListener, agent::Transport)>,
 }
@@ -57,9 +58,17 @@ impl Controller {
             agents: agent::Registry::new(policy),
         };
         let db = Store::with_registry(dir, registry).map_err(|_| StartupError::Storage)?;
-        Ok(Self { db, relay, agents })
+        Ok(Self {
+            db,
+            relay,
+            agents,
+            browser: origin.to_string(),
+        })
     }
 
+    pub(crate) fn browser_origin(&self) -> &str {
+        &self.browser
+    }
     pub(crate) fn store(&self) -> Store {
         self.db.clone()
     }

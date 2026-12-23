@@ -78,6 +78,12 @@ impl Registry {
         })
     }
 
+    pub(crate) fn connection_status(&self) -> (bool, bool) {
+        (
+            self.policy.is_some(),
+            !self.failed && self.link.as_ref().is_some_and(|l| !l.events.is_closed()),
+        )
+    }
     pub(crate) fn dormant() -> Result<Self> {
         Self::new(None)
     }

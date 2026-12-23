@@ -99,21 +99,36 @@ impl Drop for Rig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::build(false).await.0
+    }
+
+    async fn build(managed: bool) -> (Self, Option<Router>) {
         let data = Data::new();
+        if managed {
+            super::admin::provision(&data, "lead", "administrator").await;
+        }
         let config = Config::new();
         let (app, server) =
             dn7_server::control_plane_with_agents(&data.0, ORIGIN, None, Some(&config.path.0))
                 .await
                 .unwrap();
+        let admin = if managed {
+            Some(super::admin::management(&server).await)
+        } else {
+            None
+        };
         let service = tokio::spawn(server.run());
         let owner = register(&app, OWNER).await;
-        Self {
-            data,
-            config,
-            app,
-            service,
-            owner,
-        }
+        (
+            Self {
+                data,
+                config,
+                app,
+                service,
+                owner,
+            },
+            admin,
+        )
     }
 
     async fn restart(&mut self, enabled: bool) {
@@ -772,4 +787,38 @@ async fn duplicate_or_reassigned_credentials_do_not_restore_access() {
         .await["payload"]["code"],
         "denied"
     );
+}
+
+#[tokio::test]
+async fn admin_suspension_retires_agent_and_resuming_needs_a_new_credential() {
+    let (rig, admin) = Rig::build(true).await;
+    let admin = admin.unwrap();
+    let operator = super::admin::Operator::login(&admin, "lead").await;
+    let info = empty(&rig.app, rig.owner.request("GET", "auth/me"), 200).await;
+    let owner = info.value["user"]["id"].as_str().unwrap();
+    let binding = rig.bind(0, None).await;
+    let (mut socket, control) = rig.connect(0, &binding, true).await;
+    let before = operator.overview(&admin).await;
+    assert_eq!(
+        before["agents"],
+        json!({"configured":true,"bound":1,"online":1})
+    );
+    operator.state(&admin, owner, 1, true, 204).await;
+    let terminal = read(&mut socket, Direction::ControlReply).await;
+    assert_eq!(terminal["type"], "agent.revoked");
+    assert_eq!(terminal["payload"], control);
+    assert_eq!(operator.overview(&admin).await["agents"]["bound"], 0);
+    for resume in [false, true] {
+        if resume {
+            operator.state(&admin, owner, 2, false, 204).await
+        }
+        let mut stale = rig.config.open(0, false).await;
+        assert_eq!(
+            rpc(&mut stale, "agent.register", registration(&binding, false)).await["payload"]["code"],
+            "denied"
+        );
+        empty(&rig.app, rig.owner.request("GET", "agent/devices"), 401)
+            .await
+            .error("unauthorized");
+    }
 }

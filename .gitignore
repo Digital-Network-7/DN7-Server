@@ -30,3 +30,5 @@ Thumbs.db
 /.deps/
 relay.json
 agent.json
+
+admin.json

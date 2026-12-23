@@ -1,13 +1,23 @@
 //! Run the HTTP upstream on a local interface behind the WebApp proxy.
-use std::{env, ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    io::{IsTerminal, Read},
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    time::Duration,
+};
 use tokio::{net::TcpListener, signal, time::timeout};
+use zeroize::Zeroizing;
 
-const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR]";
+const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--admin-dir DIR]\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
 
 struct Config {
     data: PathBuf,
     relay: Option<PathBuf>,
     agent: Option<PathBuf>,
+    admin: Option<PathBuf>,
     origin: String,
     listen: SocketAddr,
 }
@@ -15,6 +25,7 @@ struct Config {
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
     let (mut data, mut origin, mut listen, mut relay) = (None, None, None, None);
     let mut agent = None;
+    let mut admin = None;
     while let Some(key) = args.next() {
         let value = args.next()?;
         match key.to_str()? {
@@ -26,6 +37,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
             }
             "--agent-dir" if agent.is_none() && !value.is_empty() => {
                 agent = Some(PathBuf::from(value))
+            }
+            "--admin-dir" if admin.is_none() && !value.is_empty() => {
+                admin = Some(PathBuf::from(value))
             }
             "--origin" if origin.is_none() => origin = Some(value.into_string().ok()?),
             "--listen" if listen.is_none() => {
@@ -39,6 +53,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
         data: data?,
         relay,
         agent,
+        admin,
         origin: origin.unwrap_or_else(|| "http://localhost:5173".into()),
         listen,
     })
@@ -59,6 +74,7 @@ async fn serve(cfg: Config) -> Result<(), &'static str> {
         dn7_server::StartupError::Agent => {
             "Check private Agent policy, listener and paired TLS identities"
         }
+        dn7_server::StartupError::Admin => "Check private admin configuration",
         dn7_server::StartupError::InvalidOrigin => "Invalid browser origin",
         dn7_server::StartupError::Storage => "Check the private data directory and schema version",
         dn7_server::StartupError::Passwords => "Could not initialize the password service",
@@ -71,25 +87,94 @@ async fn serve(cfg: Config) -> Result<(), &'static str> {
         .map_err(|_| "Cannot read listener address")?;
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|_| "Cannot listen for termination")?;
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = stopped.await;
-        })
-        .into_future();
+    let management = match cfg.admin {
+        Some(path) => {
+            let (address, router) = controller
+                .admin_application(&path)
+                .await
+                .map_err(|_| "Check private admin configuration and active administrator")?;
+            let admin = TcpListener::bind(address)
+                .await
+                .map_err(|_| "Cannot bind admin listener")?;
+            let admin_addr = admin
+                .local_addr()
+                .map_err(|_| "Cannot read admin listener")?;
+            println!("DN7 Admin upstream listening on {admin_addr}");
+            Some((admin, router))
+        }
+        None => None,
+    };
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let server = async move {
+        let public = http(listener, app, stopped.clone());
+        if let Some((admin, router)) = management {
+            tokio::try_join!(public, http(admin, router, stopped))?;
+            Ok(())
+        } else {
+            public.await
+        }
+    };
     tokio::pin!(server);
+    let control = controller.run();
+    tokio::pin!(control);
     println!("DN7 Server listening on {addr}");
     tokio::select! {
-        _ = controller.run() => return Err("Control service stopped unexpectedly"),
+        _ = &mut control => return Err("Control service stopped unexpectedly"),
         result = &mut server => return result.map_err(|_| "HTTP server stopped unexpectedly"),
         _ = signal::ctrl_c() => {},
         _ = terminate.recv() => {},
     }
     let _ = stop.send(());
-    timeout(Duration::from_secs(20), server)
+    tokio::select! {
+        _ = &mut control => Err("Control service stopped unexpectedly"),
+        result = timeout(Duration::from_secs(20), server) =>
+            result.map_err(|_| "Shutdown deadline elapsed")?.map_err(|_| "Unable to drain the HTTP server"),
+    }
+}
+
+async fn http(
+    listener: TcpListener,
+    app: axum::Router,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> std::io::Result<()> {
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = stop.changed().await;
+        })
         .await
-        .map_err(|_| "Shutdown deadline elapsed")?
-        .map_err(|_| "Unable to drain the HTTP server")
+}
+
+async fn provision(mut args: impl Iterator<Item = OsString>) -> Option<()> {
+    let (mut data, mut name, mut role) = (None, None, None);
+    while let Some(key) = args.next() {
+        let value = args.next()?;
+        match key.to_str()? {
+            "--data-dir" if data.is_none() && !value.is_empty() => {
+                data = Some(PathBuf::from(value))
+            }
+            "--username" if name.is_none() => name = Some(value.into_string().ok()?),
+            "--role" if role.is_none() => role = Some(value.into_string().ok()?),
+            _ => return None,
+        }
+    }
+    let (dir, name, role) = (data?, name?, role?);
+    // An operator password is never accepted in argv, an environment variable,
+    // or an interactive terminal that could echo it.
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return None;
+    }
+    let mut password = Zeroizing::new(String::new());
+    stdin.lock().take(131).read_to_string(&mut password).ok()?;
+    if password.ends_with('\n') {
+        password.pop();
+        if password.ends_with('\r') {
+            password.pop();
+        }
+    }
+    dn7_server::provision_operator(&dir, &name, &role, password)
+        .await
+        .ok()
 }
 
 #[tokio::main]
@@ -98,6 +183,16 @@ async fn main() -> ExitCode {
     if args.peek().is_some_and(|v| v == "--help") && args.len() == 1 {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if args.peek().is_some_and(|v| v == "provision-admin") {
+        args.next();
+        if provision(args).await.is_some() {
+            return ExitCode::SUCCESS;
+        }
+        eprintln!(
+            "Provisioning failed. Check exclusive storage, operator identity, role and private stdin."
+        );
+        return ExitCode::FAILURE;
     }
     let Some(cfg) = arguments(args) else {
         eprintln!("{USAGE}");

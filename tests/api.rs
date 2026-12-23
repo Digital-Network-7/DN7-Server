@@ -581,6 +581,7 @@ async fn valid_credentials_can_replace_one_bad_cookie_but_not_ambiguous_cookies(
     empty(&app, browser.request("GET", "auth/me"), 200).await;
 }
 
+mod admin;
 mod agent;
 mod terminal;
 mod transport;

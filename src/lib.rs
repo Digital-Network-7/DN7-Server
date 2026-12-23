@@ -4,10 +4,14 @@
 //! deployment boundaries in the README before starting an instance.
 
 mod account;
+mod admin;
+pub use admin::provision_operator;
 mod agent;
 mod control;
 mod error;
 mod inventory;
+mod passwords;
+mod session;
 mod store;
 mod terminal;
 pub use control::Controller;
@@ -15,7 +19,6 @@ mod transport;
 mod validation;
 mod web;
 
-use account::Passwords;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
@@ -23,6 +26,7 @@ use axum::{
     middleware,
     routing::{get, post},
 };
+use passwords::Passwords;
 use std::{path::Path, time::Duration};
 use store::Store;
 use tower_http::timeout::TimeoutLayer;
@@ -40,6 +44,8 @@ pub enum StartupError {
     Relay,
     /// Private Agent listener or its installation credentials were rejected.
     Agent,
+    /// Operator configuration, credentials or private endpoint are invalid.
+    Admin,
 }
 
 #[derive(Clone)]
@@ -88,7 +94,7 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
         db,
         passwords: Passwords::new().map_err(|_| StartupError::Passwords)?,
     };
-    Ok(Router::new()
+    let routes = Router::new()
         .merge(terminal::routes())
         .merge(agent::routes())
         .route("/api/v1/auth/register", post(account::register))
@@ -115,7 +121,12 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
             get(inventory::get::<inventory::Identity>)
                 .put(inventory::update::<inventory::Identity>)
                 .delete(inventory::delete::<inventory::Identity>),
-        )
+        );
+    Ok(upstream(state, routes))
+}
+
+fn upstream(state: State, routes: Router<State>) -> Router {
+    routes
         .fallback(|| async { error::Error::NotFound })
         .method_not_allowed_fallback(|| async { error::Error::MethodNotAllowed })
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -124,5 +135,5 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
             Duration::from_secs(15),
         ))
         .layer(middleware::from_fn_with_state(state.clone(), web::gate))
-        .with_state(state))
+        .with_state(state)
 }

@@ -70,7 +70,26 @@ impl Registry {
             events: Vec::new(),
         }
     }
-    pub(super) fn enabled(&self) -> bool {
+    pub(crate) fn online_count(&self) -> usize {
+        self.live.values().filter(|v| !v.event.is_closed()).count()
+    }
+
+    pub(crate) fn retire_owner(
+        &mut self,
+        tx: &Transaction<'_>,
+        owner: &str,
+        now: i64,
+    ) -> Result<()> {
+        let account = owner.parse().map_err(|_| Error::Unavailable)?;
+        for (binding, _) in storage::devices(tx, owner)? {
+            if !storage::revoke(tx, account, binding, now)? {
+                return Err(Error::Unavailable);
+            }
+            self.retire(binding);
+        }
+        Ok(())
+    }
+    pub(crate) fn enabled(&self) -> bool {
         let now = Instant::now();
         self.policy.values().any(|s| s.pairing_validity().live(now))
     }

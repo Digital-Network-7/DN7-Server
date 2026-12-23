@@ -1,0 +1,493 @@
+//! Exercise the separate operator router with real Argon2 and SQLite.
+use super::*;
+use std::os::unix::fs::DirBuilderExt;
+use zeroize::Zeroizing;
+
+const HOST: &str = "admin.localhost:5174";
+const ADMIN_ORIGIN: &str = "https://admin.localhost:5174";
+const PASSWORD: &str = "offline test credential";
+
+pub(super) async fn provision(data: &Data, username: &str, role: &str) {
+    dn7_server::provision_operator(&data.0, username, role, Zeroizing::new(PASSWORD.into()))
+        .await
+        .unwrap();
+}
+
+fn config(listen: &str, origin: &str) -> Data {
+    let dir = Data::new();
+    fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+    fs::write(
+        dir.0.join("admin.json"),
+        json!({"listen":listen,"origin":origin}).to_string(),
+    )
+    .unwrap();
+    dir
+}
+
+pub(super) async fn management(service: &dn7_server::Controller) -> Router {
+    let dir = config("127.0.0.1:0", ADMIN_ORIGIN);
+    service.admin_application(&dir.0).await.unwrap().1
+}
+
+fn admin_req(method: &str, path: &str) -> Builder {
+    Request::builder()
+        .method(method)
+        .uri(format!("/admin/v1/{path}"))
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ADMIN_ORIGIN)
+}
+
+fn signin(username: &str) -> Value {
+    json!({"username":username,"password":PASSWORD})
+}
+
+pub(super) struct Operator {
+    cookie: String,
+    csrf: String,
+    id: String,
+}
+
+impl Operator {
+    pub(super) async fn login(app: &Router, username: &str) -> Self {
+        let result = json_req(app, admin_req("POST", "auth/login"), signin(username), 200).await;
+        let set = result.headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(set.starts_with("__Host-dn7_admin="));
+        assert!(set.ends_with("; Path=/; Max-Age=1800; HttpOnly; Secure; SameSite=Strict"));
+        assert_eq!(result.value["operator"]["username"], username);
+        assert!(result.value["operator"].get("password_hash").is_none());
+        Self {
+            cookie: set.split(';').next().unwrap().to_string(),
+            csrf: result.value["csrf_token"].as_str().unwrap().to_string(),
+            id: result.value["operator"]["id"].as_str().unwrap().to_string(),
+        }
+    }
+    fn req(&self, method: &str, path: &str) -> Builder {
+        admin_req(method, path)
+            .header(header::COOKIE, &self.cookie)
+            .header("X-CSRF-Token", &self.csrf)
+    }
+    fn change(&self, path: &str, version: u64) -> Builder {
+        self.req("PUT", path)
+            .header(header::IF_MATCH, format!("\"{version}\""))
+    }
+    pub(super) async fn state(
+        &self,
+        app: &Router,
+        id: &str,
+        version: u64,
+        suspended: bool,
+        status: u16,
+    ) {
+        json_req(
+            app,
+            self.change(&format!("accounts/{id}/state"), version),
+            json!({"suspended":suspended,"reason":"security","confirm":true}),
+            status,
+        )
+        .await;
+    }
+    pub(super) async fn overview(&self, app: &Router) -> Value {
+        empty(app, self.req("GET", "overview"), 200).await.value
+    }
+}
+
+async fn setup(
+    others: &[(&str, &str)],
+) -> (Data, Router, Router, dn7_server::Controller, Operator) {
+    let data = Data::new();
+    provision(&data, "lead", "administrator").await;
+    for (name, role) in others {
+        provision(&data, name, role).await;
+    }
+    let (app, server) = dn7_server::control_plane(&data.0, ORIGIN, None)
+        .await
+        .unwrap();
+    let admin = management(&server).await;
+    let lead = Operator::login(&admin, "lead").await;
+    (data, app, admin, server, lead)
+}
+
+#[tokio::test]
+async fn no_default_operator_no_shared_origin_and_no_public_admin_listener() {
+    let data = Data::new();
+    let (app, server) = dn7_server::control_plane(&data.0, ORIGIN, None)
+        .await
+        .unwrap();
+    empty(&app, admin_req("GET", "auth/me"), 403)
+        .await
+        .error("origin_denied");
+    let dir = config("127.0.0.1:0", ADMIN_ORIGIN);
+    assert!(server.admin_application(&dir.0).await.is_err());
+    assert!(
+        dn7_server::provision_operator(
+            &data.0,
+            "busy",
+            "administrator",
+            Zeroizing::new(PASSWORD.into())
+        )
+        .await
+        .is_err()
+    );
+    drop((app, server));
+    provision(&data, "lead", "administrator").await;
+    let (app, server) = dn7_server::control_plane(&data.0, ORIGIN, None)
+        .await
+        .unwrap();
+    empty(&app, Request::builder().uri("/admin/v1/overview"), 404)
+        .await
+        .error("not_found");
+    for (listen, origin) in [
+        ("0.0.0.0:18701", ADMIN_ORIGIN),
+        ("127.0.0.1:18701", "https://localhost:5174"),
+        ("127.0.0.1:18701", "http://admin.localhost:5174"),
+        ("127.0.0.1:18701", "https://127.0.0.1:5174"),
+        ("127.0.0.1:18701", "https://admin.localhost:5174/"),
+    ] {
+        let policy = config(listen, origin);
+        assert!(server.admin_application(&policy.0).await.is_err());
+    }
+    let _ = management(&server).await;
+}
+
+#[tokio::test]
+async fn user_identity_and_ordinary_same_site_requests_have_no_admin_authority() {
+    let (_data, app, admin, _server, lead) = setup(&[]).await;
+    let user = register(&app, "lead@example.invalid").await;
+    let same_origin = admin_req("GET", "overview").header(header::COOKIE, &user.cookie);
+    empty(&admin, same_origin, 401).await.error("unauthorized");
+    empty(
+        &admin,
+        admin_req("GET", "overview").header(
+            header::COOKIE,
+            user.cookie
+                .replace("__Host-dn7_session", "__Host-dn7_admin"),
+        ),
+        401,
+    )
+    .await
+    .error("unauthorized");
+    empty(
+        &app,
+        request("GET", "auth/me").header(header::COOKIE, &lead.cookie),
+        401,
+    )
+    .await
+    .error("unauthorized");
+    empty(&admin, Request::builder().uri("/api/v1/auth/me"), 404)
+        .await
+        .error("not_found");
+    let failed = json!({"username":"lead","password":"local test fixture only"});
+    json_req(&admin, admin_req("POST", "auth/login"), failed, 401)
+        .await
+        .error("invalid_credentials");
+    for (origin, host) in [(ORIGIN, HOST), (ADMIN_ORIGIN, "example.invalid")] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/v1/auth/login")
+            .header(header::ORIGIN, origin)
+            .header(header::HOST, host);
+        json_req(&admin, req, signin("lead"), 403)
+            .await
+            .error("origin_denied");
+    }
+    empty(
+        &admin,
+        lead.req("GET", "overview")
+            .header("sec-fetch-site", "same-site"),
+        403,
+    )
+    .await
+    .error("origin_denied");
+    let req = admin_req("POST", "auth/logout")
+        .header(header::COOKIE, &lead.cookie)
+        .header("X-CSRF-Token", &user.csrf);
+    empty(&admin, req, 403).await.error("csrf_invalid");
+    let me = empty(&admin, lead.req("GET", "auth/me"), 200).await;
+    assert_eq!(me.value["csrf_token"], lead.csrf);
+    assert_eq!(me.value["operator"]["role"], "administrator");
+    empty(&admin, lead.req("POST", "auth/logout"), 204).await;
+    empty(&admin, lead.req("GET", "overview"), 401)
+        .await
+        .error("unauthorized");
+    empty(&app, user.request("GET", "auth/me"), 200).await;
+}
+
+#[tokio::test]
+async fn roles_restrict_views_and_audit_redacts_user_data() {
+    let (data, app, admin, _server, lead) = setup(&[
+        ("viewer", "observer"),
+        ("support", "support"),
+        ("audit", "auditor"),
+    ])
+    .await;
+    let user = register(&app, "private-user@example.invalid").await;
+    let me = empty(&app, user.request("GET", "auth/me"), 200).await;
+    let id = me.value["user"]["id"].as_str().unwrap();
+    let viewer = Operator::login(&admin, "viewer").await;
+    let support = Operator::login(&admin, "support").await;
+    let auditor = Operator::login(&admin, "audit").await;
+    for (operator, path) in [
+        (&viewer, "accounts"),
+        (&viewer, "operators"),
+        (&viewer, "audit"),
+        (&support, "operators"),
+        (&support, "audit"),
+        (&auditor, "accounts"),
+        (&auditor, "operators"),
+    ] {
+        empty(&admin, operator.req("GET", path), 403)
+            .await
+            .error("forbidden");
+    }
+    let overview = viewer.overview(&admin).await;
+    assert_eq!(overview["accounts"], json!({"active":1,"suspended":0}));
+    assert_eq!(
+        overview["relay"],
+        json!({"configured":false,"connected":false,"ready":0,"pending":0,"closing":0})
+    );
+    let list = empty(&admin, support.req("GET", "accounts"), 200).await;
+    assert_eq!(list.value["items"][0]["masked_email"], "p•••@e•••");
+    viewer.state(&admin, id, 1, true, 403).await;
+    support.state(&admin, id, 1, true, 204).await;
+    empty(&app, user.request("GET", "auth/me"), 401)
+        .await
+        .error("unauthorized");
+    let info = credentials("private-user@example.invalid");
+    json_req(&app, request("POST", "auth/login"), info.clone(), 401)
+        .await
+        .error("invalid_credentials");
+    lead.state(&admin, id, 1, false, 412).await;
+    lead.state(&admin, id, 2, false, 204).await;
+    empty(&app, user.request("GET", "auth/me"), 401)
+        .await
+        .error("unauthorized");
+    json_req(&app, request("POST", "auth/login"), info, 200).await;
+    let events = empty(&admin, auditor.req("GET", "audit"), 200).await;
+    let items = events.value["items"].as_array().unwrap();
+    for outcome in ["ok", "denied", "conflict"] {
+        assert!(items.iter().any(|e| e["action"] == "account.state"
+            && e["outcome"] == outcome
+            && e["subject_id"] == id));
+    }
+    for response in [&events.value, &list.value, &overview] {
+        let raw = response.to_string();
+        for secret in [
+            "private-user",
+            "example.invalid",
+            "password",
+            PASSWORD,
+            &user.csrf,
+            &lead.csrf,
+            &lead.cookie,
+        ] {
+            assert!(!raw.contains(secret));
+        }
+    }
+    let db = data.db();
+    assert!(db.execute("DELETE FROM admin_events", []).is_err());
+    assert!(
+        db.execute("UPDATE admin_events SET outcome='ok'", [])
+            .is_err()
+    );
+    empty(&admin, auditor.req("GET", "audit?before=01"), 400)
+        .await
+        .error("invalid_input");
+    empty(&admin, auditor.req("GET", "audit?raw=untrusted"), 400)
+        .await
+        .error("invalid_input");
+}
+
+fn access(role: &str, enabled: bool) -> Value {
+    json!({"role":role,"enabled":enabled,"reason":"review","confirm":true})
+}
+
+#[tokio::test]
+async fn concurrent_admin_changes_cannot_disable_every_administrator_or_edit_self() {
+    let (data, _app, admin, _server, lead) = setup(&[("second", "administrator")]).await;
+    let second = Operator::login(&admin, "second").await;
+    let path = |user: &Operator| format!("operators/{}/access", user.id);
+    json_req(
+        &admin,
+        lead.change(&path(&lead), 1),
+        access("support", false),
+        403,
+    )
+    .await
+    .error("forbidden");
+    let disable = |caller: &Operator, target: &Operator| {
+        let body = Body::from(access("administrator", false).to_string());
+        admin.clone().oneshot(
+            caller
+                .change(&path(target), 1)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap(),
+        )
+    };
+    let (left, right) = tokio::join!(disable(&lead, &second), disable(&second, &lead));
+    let result = (
+        left.unwrap().status().as_u16(),
+        right.unwrap().status().as_u16(),
+    );
+    assert!(matches!(result, (204, 401) | (401, 204)));
+    let (winner, loser) = if result.0 == 204 {
+        (&lead, &second)
+    } else {
+        (&second, &lead)
+    };
+    empty(&admin, loser.req("GET", "auth/me"), 401).await;
+    let operators = empty(&admin, winner.req("GET", "operators"), 200).await;
+    assert!(!operators.value.to_string().contains("password"));
+    assert_eq!(
+        data.db()
+            .query_row(
+                "SELECT COUNT(*) FROM admin_operators WHERE role='administrator' AND enabled=1",
+                [],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+        1
+    );
+    json_req(
+        &admin,
+        winner.change(&path(loser), 1),
+        access("support", true),
+        412,
+    )
+    .await
+    .error("version_conflict");
+    json_req(
+        &admin,
+        winner.change(&path(loser), 2),
+        access("support", true),
+        204,
+    )
+    .await;
+    empty(&admin, loser.req("GET", "auth/me"), 401).await;
+    let changed = Operator::login(&admin, if result.0 == 204 { "second" } else { "lead" }).await;
+    empty(&admin, changed.req("GET", "operators"), 403).await;
+    empty(&admin, changed.req("GET", "accounts"), 200).await;
+    json_req(
+        &admin,
+        winner.change(&path(loser), 3),
+        access("observer", true),
+        204,
+    )
+    .await;
+    empty(&admin, changed.req("GET", "accounts"), 401).await;
+}
+
+#[tokio::test]
+async fn an_audit_write_failure_rolls_back_account_operator_and_session_changes() {
+    let (data, app, admin, _server, lead) = setup(&[("support", "support")]).await;
+    let member = Operator::login(&admin, "support").await;
+    let user = register(&app, "rollback@example.invalid").await;
+    let info = empty(&app, user.request("GET", "auth/me"), 200).await;
+    let id = info.value["user"]["id"].as_str().unwrap();
+    let db = data.db();
+    db.execute_batch(
+        "CREATE TRIGGER unavailable_audit BEFORE INSERT ON admin_events
+       WHEN NEW.action IN ('account.state','operator.access','logout')
+       BEGIN SELECT RAISE(ABORT,'no audit'); END;",
+    )
+    .unwrap();
+    lead.state(&admin, id, 1, true, 503).await;
+    json_req(
+        &admin,
+        lead.change(&format!("operators/{}/access", member.id), 1),
+        access("observer", false),
+        503,
+    )
+    .await
+    .error("unavailable");
+    empty(&admin, member.req("POST", "auth/logout"), 503)
+        .await
+        .error("unavailable");
+    empty(&app, user.request("GET", "auth/me"), 200).await;
+    empty(&admin, member.req("GET", "accounts"), 200).await;
+    assert_eq!(
+        db.query_row(
+            "SELECT suspended,management_version FROM accounts WHERE id=?",
+            [id],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, usize>(1)?))
+        )
+        .unwrap(),
+        (false, 1)
+    );
+}
+
+#[tokio::test]
+async fn idle_and_expired_admin_sessions_do_not_survive_restarts() {
+    let (data, app, admin, server, lead) = setup(&[]).await;
+    let user = register(&app, "persistent@example.invalid").await;
+    let db = data.db();
+    db.execute("UPDATE admin_sessions SET issued_at=1,last_seen_at=1", [])
+        .unwrap();
+    empty(&admin, lead.req("GET", "auth/me"), 401).await;
+    let next = Operator::login(&admin, "lead").await;
+    db.execute(
+        "UPDATE admin_sessions SET issued_at=1,last_seen_at=1,expires_at=2",
+        [],
+    )
+    .unwrap();
+    empty(&admin, next.req("GET", "overview"), 401).await;
+    let fresh = Operator::login(&admin, "lead").await;
+    drop((app, admin, server, db));
+    let (app, server) = dn7_server::control_plane(&data.0, ORIGIN, None)
+        .await
+        .unwrap();
+    let admin = management(&server).await;
+    empty(&admin, fresh.req("GET", "overview"), 401).await;
+    empty(&app, user.request("GET", "auth/me"), 200).await;
+    for _ in 0..5 {
+        json_req(
+            &admin,
+            admin_req("POST", "auth/login"),
+            json!({"username":"lead","password":"wrong fixture password"}),
+            401,
+        )
+        .await;
+    }
+    json_req(&admin, admin_req("POST", "auth/login"), signin("lead"), 429)
+        .await
+        .error("rate_limited");
+}
+
+#[tokio::test]
+async fn bounded_account_and_audit_pages_have_stable_distinct_cursors() {
+    let (data, _app, admin, _server, lead) = setup(&[]).await;
+    let db = data.db();
+    for i in 0..43 {
+        db.execute(
+            "INSERT INTO accounts(id,email,password_hash,created_at) VALUES(?,?,'unused',0)",
+            params![
+                Uuid::new_v4().to_string(),
+                format!("redacted{i}@example.invalid")
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO admin_events(occurred_at,actor_id,action,outcome) VALUES(?,?, 'login','ok')",
+            params![i, lead.id],
+        )
+        .unwrap();
+    }
+    for (path, key, field) in [("accounts", "after", "id"), ("audit", "before", "sequence")] {
+        let first = empty(&admin, lead.req("GET", path), 200).await.value;
+        let items = first["items"].as_array().unwrap();
+        assert_eq!(items.len(), 40);
+        let cursor = first["next_cursor"].as_str().unwrap();
+        assert_eq!(items.last().unwrap()[field], cursor);
+        let second = empty(
+            &admin,
+            lead.req("GET", &format!("{path}?{key}={cursor}")),
+            200,
+        )
+        .await
+        .value;
+        assert_eq!(second["next_cursor"], Value::Null);
+        for record in second["items"].as_array().unwrap() {
+            assert!(items.iter().all(|first| first[field] != record[field]));
+        }
+    }
+}

@@ -97,6 +97,7 @@ pub(super) fn authenticated(
 ) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_bindings b
+    JOIN accounts a ON b.owner_id=a.id AND a.suspended=0
     JOIN agent_keys e ON e.installation_id=b.installation_id AND e.role='enrollment'
     JOIN agent_keys c ON c.installation_id=b.installation_id AND c.role='control'
     WHERE b.installation_id=? AND b.device_id=? AND b.agent_id=? AND b.revoked_at IS NULL
