@@ -68,6 +68,7 @@ impl Session {
         state
             .db
             .coordinated(move |tx, now, registry| {
+                crate::membership::observe(tx,now)?;
                 let user = tx
                     .query_row(
                         "SELECT a.id, a.email, a.plan FROM browser_sessions s
@@ -206,9 +207,10 @@ async fn authenticate(
     let user = state
         .db
         .transaction(move |tx, now| {
+            crate::membership::observe(tx,now)?;
             if matches!(flow, Flow::Register)
                 && tx.execute(
-                    "INSERT INTO accounts (id,email,password_hash,created_at) VALUES (?,?,?,?)
+                    "INSERT INTO accounts (id,email,password_hash,created_at,membership_started_at) VALUES (?1,?2,?3,?4,?4)
              ON CONFLICT(email) DO NOTHING",
                     params![id, email, phc, now],
                 )? == 0

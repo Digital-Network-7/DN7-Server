@@ -20,6 +20,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003_agents.sql"),
     include_str!("../migrations/0004_administration.sql"),
     include_str!("../migrations/0005_transfers.sql"),
+    include_str!("../migrations/0006_memberships.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -27,6 +28,7 @@ pub(crate) struct Registry {
     pub(crate) terminals: terminal::Registry,
     pub(crate) agents: agent::Registry,
     pub(crate) transfers: transfer::Registry,
+    pub(crate) plans: crate::membership::Catalog,
 }
 use std::time::Instant;
 impl Registry {
@@ -63,6 +65,7 @@ impl Store {
                 terminals: terminal::Registry::dormant()?,
                 agents: agent::Registry::new(Default::default()),
                 transfers: transfer::Registry::dormant()?,
+                plans: crate::membership::Catalog::load(dir)?,
             },
         )
     }
@@ -76,6 +79,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         registry.terminals.reset(&tx)?;
         registry.transfers.reset(&tx, wall()?)?;
+        crate::membership::observe(&tx, wall()?)?;
         // No operator credential outlives this authority process.
         tx.execute("DELETE FROM admin_sessions", [])?;
         tx.commit()?;
@@ -269,10 +273,10 @@ fn catalog(db: &Connection) -> Result<Vec<String>> {
 }
 
 // The history alone cannot detect a table dropped after a completed migration.
-fn verify_schema(tx: &Transaction<'_>) -> Result<()> {
+fn verify_schema(tx: &Transaction<'_>, applied: usize) -> Result<()> {
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(MIGRATION_LOG)?;
-    for migration in MIGRATIONS {
+    for migration in &MIGRATIONS[..applied] {
         reference.execute_batch(migration)?;
     }
     if catalog(&reference)? != catalog(tx)?
@@ -300,6 +304,11 @@ fn migrate(db: &mut Connection) -> Result<()> {
     if applied > MIGRATIONS.len() {
         return Err(Error::Unavailable);
     }
+    // Reject drift before a copy-and-replace migration can discard an
+    // unexpected column, trigger or constraint from the previous schema.
+    if applied < MIGRATIONS.len() {
+        verify_schema(&tx, applied)?;
+    }
     for (index, step) in MIGRATIONS.iter().enumerate() {
         let version = index + 1;
         let checksum = digest(&SHA256, step.as_bytes());
@@ -320,7 +329,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
             )?;
         }
     }
-    verify_schema(&tx)?;
+    verify_schema(&tx, MIGRATIONS.len())?;
     tx.commit()?;
     let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if mode != "wal" {
@@ -345,6 +354,84 @@ mod tests {
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn existing_accounts(root: &Temp) -> Connection {
+        let db = connect(&root.0).unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        db.execute_batch(MIGRATION_LOG).unwrap();
+        for (index, migration) in MIGRATIONS[..5].iter().enumerate() {
+            db.execute_batch(migration).unwrap();
+            let checksum = digest(&SHA256, migration.as_bytes());
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?,?)",
+                params![index + 1, checksum.as_ref()],
+            )
+            .unwrap();
+        }
+        db.execute_batch("INSERT INTO accounts(id,email,password_hash,created_at)
+            VALUES('old','old@example.invalid','test',123);
+            INSERT INTO admin_events(sequence,occurred_at,action,outcome,subject_id,previous,current)
+            VALUES(91,456,'account.state','ok','old','active','suspended');").unwrap();
+        db
+    }
+
+    #[test]
+    fn plan_upgrade_preserves_membership_defaults_audit_sequences_and_immutability() {
+        let root = Temp::new();
+        let mut db = existing_accounts(&root);
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        assert!(db.query_row("SELECT plan='free' AND membership_revision=1 AND
+            membership_started_at=created_at AND membership_ends_at IS NULL FROM accounts WHERE id='old'",[],|row|row.get::<_,bool>(0)).unwrap());
+        assert!(
+            db.query_row(
+                "SELECT occurred_at=456 AND action='account.state' AND outcome='ok'
+            AND subject_id='old' AND previous='active' AND current='suspended' FROM admin_events
+            WHERE sequence=91",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert!(db.execute("DELETE FROM admin_events", []).is_err());
+        assert!(
+            db.execute("UPDATE admin_events SET previous='changed'", [])
+                .is_err()
+        );
+        db.execute("INSERT INTO admin_events(occurred_at,action,outcome) VALUES(789,'membership.read','ok')",[]).unwrap();
+        assert_eq!(db.last_insert_rowid(), 92);
+    }
+
+    #[test]
+    fn preflight_refuses_to_erase_an_unexpected_column_or_invent_a_paid_expiry() {
+        for statement in [
+            "ALTER TABLE admin_events ADD COLUMN private_note TEXT DEFAULT 'original'",
+            "UPDATE accounts SET plan='ultra' WHERE id='old'",
+        ] {
+            let root = Temp::new();
+            let mut db = existing_accounts(&root);
+            db.execute(statement, []).unwrap();
+            let before = catalog(&db).unwrap();
+            assert!(migrate(&mut db).is_err());
+            assert_eq!(catalog(&db).unwrap(), before);
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                5
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT previous FROM admin_events WHERE sequence=91",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "active"
+            );
         }
     }
 

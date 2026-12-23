@@ -70,6 +70,7 @@ impl Controller {
             }
         };
         let registry = Registry {
+            plans: crate::membership::Catalog::load(dir).map_err(|_| StartupError::Membership)?,
             terminals,
             transfers,
             agents: agent::Registry::new(policy),

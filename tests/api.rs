@@ -583,6 +583,7 @@ async fn valid_credentials_can_replace_one_bad_cookie_but_not_ambiguous_cookies(
 
 mod admin;
 mod agent;
+mod membership;
 mod terminal;
 mod transfer;
 mod transport;

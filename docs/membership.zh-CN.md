@@ -1,0 +1,67 @@
+# 个人会员
+
+[English](membership.md) · **简体中文** · [浏览器接口](api.zh-CN.md) · [管理员权限](admin.zh-CN.md)
+
+新账户默认使用 Free。系统管理员可以为测试账户授予有明确期限的个人权益。未接入支付、订单、团队权益、终身方案或自动续费。付费档位不授予后台权限。
+
+| 档位 | 月费（元） | 年费（元） | 上下行合计高速上限 | 调度顺位 |
+| --- | --- | --- | --- | --- |
+| Free | 0 | 0 | 10 Mbps | 第三顺位 |
+| Pro | 0.99 | 9.90 | 30 Mbps | 第二顺位 |
+| Ultra | 9.90 | 99.00 | 30 Mbps | 第一顺位 |
+
+表中数值用于展示已确认的套餐。当前本机版本尚未接收可核验的 Relay 用量或进行跨节点执行。禁止根据终端状态或文件进度推算计费用量。
+
+## 浏览器接口
+
+`GET /api/v1/account/membership` 使用当前登录身份，不接受用户选择参数。响应为私有数据并禁止缓存。
+
+| 字段 | 含义 |
+| --- | --- |
+| `plan`、`revision` | 当前档位 `free`、`pro` 或 `ultra` 及单调递增的个人权益版本 |
+| `starts_at`、`ends_at` | Unix 秒，含起点、不含终点。Free 无期限。 |
+| `period` | UTC 自然月，结构为 `{starts_at,ends_at}`。时钟回拨时返回 null，直至恢复。 |
+| `usage` | 有已核验的计量快照之前始终为 null。不能据此认定用量为零或无限量。 |
+| `plans` | 每档一项。`monthly_fen`、`yearly_fen` 为整数人民币分。其余字段为 `plan`、`speed_mbps`、1 到 3 的 `priority`、`monthly_high_speed_bytes`、`overage_kbps`。 |
+
+私有数据目录可放置 `membership.json`，重启后生效。缺少配置文件时，月度高速额度及超额速率均未设置。文件存在时须列出三档，单个字段允许省略或为 null。月度额度使用规范无符号 64 位十进制字节字符串，`"0"` 表示不含高速流量。超额速率使用十进制千比特每秒，须为正整数且低于该档高速上限。
+
+```json
+{
+  "free": {"monthly_high_speed_bytes": null, "overage_kbps": null},
+  "pro": {"monthly_high_speed_bytes": null, "overage_kbps": null},
+  "ultra": {"monthly_high_speed_bytes": null, "overage_kbps": null}
+}
+```
+
+## 管理员操作
+
+系统管理员使用独立的[管理接口](admin.zh-CN.md)。`GET /admin/v1/accounts/{id}/membership` 仅返回当前权益及其版本。PUT 使用相同路径，携带新的规范 UUIDv4 `Idempotency-Key`、`X-CSRF-Token` 以及带双引号的 `If-Match` 权益版本。暂停账户使用另一套版本号。
+
+- `grant` 为当前 Free 账户授予 Pro 或 Ultra。
+- `replace` 明确结束现有付费档位，并立即切换到另一个付费档位。剩余时间不叠加。
+- `end` 立即回到 Free。下方是完整的结束请求。
+
+```json
+{
+  "command": "end",
+  "plan": "free",
+  "ends_at": null,
+  "reason": "review",
+  "confirm": true
+}
+```
+
+每次操作均需明确确认，原因限 `request`、`review` 或 `security`。授予付费权益须填写未来的 `ends_at`，最长一个 UTC 日历年，闰日周年截到 2 月 28 日。暂停账户不允许修改。权益、幂等记录和审计事件在同一事务中提交。旧版本返回 412，同键不同操作者、对象、版本或输入返回 409。原样重试返回首次成功的 200 结果并记录重放。请重新读取当前状态。
+
+启动、账户及管理访问时检查到期。结束时间以约定截止点记录，版本递增，账户回落至持续 Free。数据库保存已观察到的最新时间，防止回拨后恢复过期权益。时间回拨期间冻结新变更。旧版本按正常流程创建的 Free 账户保留原创建时间。若有手工写入且无到期时间的付费账户，迁移会停止并要求核查。排查时保留完整私有数据目录。
+
+## 后续计量契约
+
+- 流量按自然月独立统计，切换会员不清空已确认用量，迟到报告计回原账期。
+- 同一账户的上下行合计速率、突发与剩余高速字节在**全部进程和节点**间分配。文件与终端实例使用独立、有界份额并共享账户上限。速率份额到期后可重分，未经核实的高速额度冻结至对账完成。
+- 每份额度绑定账期、Relay、进程、控制代次及预算租约。仅按已确认用户载荷计一次，排除控制帧、协议封装及 Agent 重复链路。每 15 秒和任务结束时上报累计量。Server 同一事务内核对任务和序号，仅按差值入账，忽略旧报告及完全相同的重复报告，标记矛盾计数。
+- 后续快照使用十进制字符串 `uploaded_bytes`、`downloaded_bytes`、`high_speed_bytes`、`reserved_bytes` 和 Unix 秒 `as_of`。已分配但未确认消耗或归还的高速字节属于预留，不计入已用量。
+- 调度前独立核对供应商节点预算，先排除不可用、排空、不可达或额度不足的节点，再按会员顺位和已有 Agent 路由、可用容量及延迟分配。节点区域不作为会员权益。
+
+[套餐测试](../tests/membership/mod.rs) · [权限测试](../tests/admin/membership.rs) · [迁移脚本](../migrations/0006_memberships.sql)

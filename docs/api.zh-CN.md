@@ -77,3 +77,5 @@
 终端授权沿用相同的账户 Cookie 和 CSRF 校验，另需遵循[终端接口](terminals.zh-CN.md)中的操作键及版本检查。
 
 [Agent 配对与状态](agents.zh-CN.md)沿用同一套浏览器登录。只有发起预览的那次登录可以确认该配对。
+
+`GET /api/v1/account/membership` 返回当前[个人权益、套餐和 UTC 账期](membership.zh-CN.md)。注册、登录和登录状态查询通过 `user.plan` 返回有效档位。

@@ -56,6 +56,8 @@ Both PUTs require the listed version in a quoted `If-Match` header, `confirm: tr
 
 **Suspension ends every browser session, invalidates terminal and file access and permanently retires existing Agent bindings.** Restoring access preserves saved hosts but requires a new login and fresh Agent enrollment. Old installation credentials stay revoked.
 
-Account and access changes commit with their audit entries. Audit records include a server timestamp, actor and subject IDs, operation, outcome and bounded change metadata. Audit writes exclude credentials, emails, hosts, file names and terminal content. The local database rejects direct updates or deletions of audit rows. Protect the entire directory independently from privileged local writers. External audit retention, MFA, node draining, subscription changes, orders and network billing remain future work.
+Account and access changes commit with their audit entries. Audit records include a server timestamp, actor and subject IDs, operation, outcome and bounded change metadata. Audit writes exclude credentials, emails, hosts, file names and terminal content. The local database rejects direct updates or deletions of audit rows. Protect the entire directory independently from privileged local writers. External audit retention, MFA, node draining, payment processing, orders and network billing remain future work.
+
+Only an administrator can [review and change personal membership](membership.md). Each operation requires its own entitlement revision, reason, confirmation and idempotency key.
 
 Run `cargo test --frozen` for [operator isolation and rollback](../tests/admin/mod.rs), [process startup](../tests/process.rs), [terminal revocation](../tests/terminal/mod.rs) and [Agent retirement](../tests/agent/mod.rs).

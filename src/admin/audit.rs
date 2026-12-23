@@ -13,6 +13,9 @@ pub(super) enum Action {
     Overview,
     Accounts,
     AccountState,
+    MembershipRead,
+    MembershipChange,
+    MembershipReplay,
     Operators,
     OperatorAccess,
     Audit,
@@ -28,6 +31,9 @@ impl Action {
             Self::Overview => "overview",
             Self::Accounts => "accounts.list",
             Self::AccountState => "account.state",
+            Self::MembershipRead => "membership.read",
+            Self::MembershipChange => "membership.change",
+            Self::MembershipReplay => "membership.replay",
             Self::Operators => "operators.list",
             Self::OperatorAccess => "operator.access",
             Self::Audit => "audit.list",
@@ -40,22 +46,38 @@ impl Action {
             Self::Accounts | Self::AccountState => {
                 matches!(role, Role::Support | Role::Administrator)
             }
-            Self::Operators | Self::OperatorAccess => role == Role::Administrator,
+            Self::Operators
+            | Self::OperatorAccess
+            | Self::MembershipRead
+            | Self::MembershipChange
+            | Self::MembershipReplay => role == Role::Administrator,
             Self::Audit => matches!(role, Role::Auditor | Role::Administrator),
         }
     }
 }
 
 #[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String")]
 pub(super) enum Reason {
     Security,
     Request,
     Review,
 }
 
+impl TryFrom<String> for Reason {
+    type Error = &'static str;
+    fn try_from(raw: String) -> std::result::Result<Self, Self::Error> {
+        match raw.as_str() {
+            "security" => Ok(Self::Security),
+            "request" => Ok(Self::Request),
+            "review" => Ok(Self::Review),
+            _ => Err("invalid reason"),
+        }
+    }
+}
+
 impl Reason {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Security => "security",
             Self::Request => "request",

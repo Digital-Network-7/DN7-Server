@@ -84,6 +84,9 @@ async fn serve(cfg: Config) -> Result<(), &'static str> {
         dn7_server::StartupError::Transfer => {
             "Check private file policy, credentials, browser HTTPS origin and listener"
         }
+        dn7_server::StartupError::Membership => {
+            "Check membership.json in the private data directory"
+        }
         dn7_server::StartupError::Admin => "Check private admin configuration",
         dn7_server::StartupError::InvalidOrigin => "Invalid browser origin",
         dn7_server::StartupError::Storage => "Check the private data directory and schema version",

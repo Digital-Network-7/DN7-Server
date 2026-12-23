@@ -11,6 +11,7 @@ mod assignment;
 mod control;
 mod error;
 mod inventory;
+mod membership;
 mod passwords;
 mod session;
 mod store;
@@ -50,6 +51,8 @@ pub enum StartupError {
     Agent,
     /// Operator configuration, credentials or private endpoint are invalid.
     Admin,
+    /// An optional local catalog has invalid traffic limits.
+    Membership,
 }
 
 #[derive(Clone)]
@@ -114,6 +117,7 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
         .merge(terminal::routes())
         .merge(transfer::routes())
         .merge(agent::routes())
+        .route("/api/v1/account/membership", get(membership::overview))
         .route("/api/v1/auth/register", post(account::register))
         .route("/api/v1/auth/login", post(account::login))
         .route("/api/v1/auth/me", get(account::me))

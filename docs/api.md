@@ -77,3 +77,5 @@ The API tests cover [account isolation and concurrent edits](../tests/api.rs). T
 Terminal authorization uses the same account cookie and CSRF checks. See the [terminal API](terminals.md) for the additional operation key and version checks.
 
 [Agent pairing and status](agents.md) use the same browser login. Approval is bound to the particular login that viewed the preview.
+
+`GET /api/v1/account/membership` returns the current [personal entitlement, catalog and UTC period](membership.md). Registration, login and session reads return the effective tier in `user.plan`.

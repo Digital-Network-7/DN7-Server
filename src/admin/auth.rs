@@ -163,6 +163,7 @@ impl Admin {
                     )
                     .optional()?
                     .ok_or(Error::Unauthorized)?;
+                crate::membership::observe(tx,now)?;
                 let actor = operator.id.clone();
                 if !event.action.allowed(operator.role) {
                     event.record(tx, now, Some(&actor), "denied")?;

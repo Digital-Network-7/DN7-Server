@@ -2,6 +2,7 @@
 //! create an operator. No role can retrieve credentials or terminal data.
 mod audit;
 mod auth;
+mod membership;
 mod operations;
 
 use crate::{
@@ -187,6 +188,10 @@ impl Controller {
             .route(
                 "/admin/v1/accounts/{id}/state",
                 put(operations::account_state),
+            )
+            .route(
+                "/admin/v1/accounts/{id}/membership",
+                get(membership::current).put(membership::change),
             )
             .route("/admin/v1/operators", get(operations::operators))
             .route(
