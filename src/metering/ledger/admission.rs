@@ -307,7 +307,14 @@ impl Ledger<'_> {
                     "INSERT INTO traffic_tasks(allocation_id,kind,task_id,max_bytes) VALUES(?,?,?,?)",
                     params![id, kind(input.kind), input.task_id.to_string(),max_bytes.map(|n|n.get().to_be_bytes())],
                 )?;
-                Some(Pending::new(self.tx.last_insert_rowid(), grant.scope))
+                Some(Pending::new(
+                    self.tx.last_insert_rowid(),
+                    dn7_protocol::metering::v1::Task {
+                        scope: grant.scope,
+                        kind: input.kind,
+                        task_id: input.task_id,
+                    },
+                ))
             }
         };
         Ok((grant, pending))

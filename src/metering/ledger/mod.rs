@@ -56,7 +56,7 @@ fn decode<T: DeserializeOwned>(text: &str) -> Result<T> {
     serde_json::from_str(text).map_err(|_| Failure::Storage)
 }
 
-fn kind(value: Kind) -> &'static str {
+pub(super) fn kind(value: Kind) -> &'static str {
     match value {
         Kind::Terminal => "terminal",
         Kind::Upload => "upload",

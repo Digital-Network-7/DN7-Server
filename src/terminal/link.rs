@@ -54,7 +54,7 @@ async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
             biased;
             _ = owner.stopped.changed() => break,
             _ = sleep_until(deadline.min(expiry)) => break,
-            item = owner.revocations.recv() => (Down::Revoked(item.ok_or("channel ended")?),None),
+            item = owner.revocations.recv() => (Down::Revoked(item.ok_or("channel ended")?),crate::transport::Guards::default()),
             message = socket.next() => {
                 let msg = match message {
                     Some(Ok(Message::Text(body))) => control::decode_relay(body.as_bytes())?,
@@ -70,22 +70,30 @@ async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
                     _ => break
                 };
                 deadline=Instant::now()+IDLE;
-                db.coordinated(move |tx,wall,registry|registry.terminals.handle(tx,epoch,msg,wall))
+                db.coordinated(move |tx,wall,registry|registry.terminals.handle(tx,epoch,msg,wall,&registry.metering))
                     .await.map_err(store_error)?
             }
         };
         let frame = Message::text(String::from_utf8(control::encode_server(&result)?)?);
-        let Some(ready) = crate::transport::deliver(
+        gate.send(
             &mut owner.stopped,
             owner.validity,
-            gate,
-            timeout(TIMEOUT, socket.send(frame)),
+            &mut socket,
+            frame,
+            || {
+                let key = match &result {
+                    Down::Accepted(m) => m.request_id,
+                    Down::Progressed(m) => m.request_id,
+                    Down::Renewed(m) => m.request_id,
+                    _ => return Err("no live reply".into()),
+                };
+                let error = super::registry::reject(key);
+                Ok(Message::text(String::from_utf8(control::encode_server(
+                    &error,
+                )?)?))
+            },
         )
-        .await
-        else {
-            break;
-        };
-        ready??;
+        .await?;
     }
     Ok(())
 }

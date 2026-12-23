@@ -109,7 +109,13 @@ where
         Some(gate.share),
         authorized(gate.tasks, async {
             polled = true;
-            timeout(TIMEOUT, socket.send(encoded)).await
+            let result = timeout(TIMEOUT, socket.send(encoded)).await;
+            if matches!(result, Ok(Ok(())))
+                && let Some(proof) = &gate.pending
+            {
+                proof.delivered();
+            }
+            result
         }),
     )
     .await

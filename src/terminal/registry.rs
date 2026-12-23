@@ -43,6 +43,13 @@ pub(super) struct Bound {
     pub stopped: watch::Receiver<()>,
 }
 
+pub(super) fn reject(request_id: dn7_protocol::types::RequestId) -> Down {
+    Down::Error(Failure {
+        request_id: Some(request_id),
+        payload: ErrorPayload::new(ErrorCode::AuthInvalidGrant, false, false),
+    })
+}
+
 pub(crate) struct Caller {
     pub owner: String,
     pub login: digest::Digest,
@@ -461,7 +468,25 @@ impl Registry {
         epoch: Uuid,
         request: Up,
         wall: i64,
-    ) -> Result<(Down, Option<crate::transport::Gate>)> {
+        metering: &crate::metering::Registry,
+    ) -> Result<(Down, crate::transport::Guards)> {
+        use crate::metering::{Access, Proof};
+        use dn7_protocol::metering::v1::Kind;
+        let check = match &request {
+            Up::Progress(m) if m.payload.state == SessionState::Ready => {
+                Some((m.payload.session_id, m.request_id))
+            }
+            Up::Renew(m) => Some((m.payload.session_id, m.request_id)),
+            _ => None,
+        };
+        let traffic = if let Some((id, key)) = check {
+            match metering.business(tx, Kind::Terminal, id, Proof::Live)? {
+                Access::Allowed(traffic) => traffic,
+                Access::Denied => return Ok((reject(key), Default::default())),
+            }
+        } else {
+            None
+        };
         let reply = self.apply(tx, epoch, request, wall)?;
         let session = match &reply {
             Down::Accepted(m) => Some(m.payload.session_id),
@@ -485,7 +510,7 @@ impl Registry {
             ),
             None => None,
         };
-        Ok((reply, gate))
+        Ok((reply, crate::transport::Guards::new(gate, traffic)))
     }
 
     fn apply(&mut self, tx: &Transaction<'_>, epoch: Uuid, request: Up, wall: i64) -> Result<Down> {

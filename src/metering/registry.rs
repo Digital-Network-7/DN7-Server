@@ -1,6 +1,7 @@
 //! Volatile liveness and durable reservations share the same owner. Only the
 //! current metering generation can change its journal. Disconnecting the
 //! meter also withdraws the corresponding business connection.
+mod boundary;
 use super::{
     Service,
     ledger::{self, Failure, Ledger},
@@ -12,6 +13,7 @@ use crate::{
     store, terminal, transfer,
     transport::{Gate, Validity},
 };
+pub(crate) use boundary::{Access, Proof};
 use dn7_protocol::{
     metering::v1::{
         self as v1, Acquire, Allocation, AllocationId, Body, Control, Denial, Denied, Granted,
@@ -47,6 +49,7 @@ struct Live {
     stop: watch::Sender<()>,
     budget: String,
     expires_ms: i64,
+    tasks: HashMap<dn7_protocol::metering::v1::Task, boundary::Delivery>,
 }
 pub(super) struct Channel {
     pub control: Control,
@@ -108,8 +111,11 @@ impl Registry {
         tx: &Transaction<'_>,
         pending: ledger::Pending,
     ) -> Result<()> {
+        let task = pending.task;
         if let Some(scope) = pending.withdraw(tx, wall_ms()?)? {
             self.live.remove(&scope.allocation_id);
+        } else if let Some(live) = self.live.get_mut(&task.scope.allocation_id) {
+            live.tasks.remove(&task);
         }
         Ok(())
     }
@@ -390,6 +396,11 @@ impl Registry {
         let (grant, tasks, attached, pending) = match input {
             Body::Report(report) => {
                 book.report(report)?;
+                if report.final_report
+                    && let Some(live) = registry.live.get_mut(&report.task.scope.allocation_id)
+                {
+                    live.tasks.remove(&report.task);
+                }
                 return Ok((Body::Recorded(report), None));
             }
             Body::Return(receipt) => {
@@ -450,6 +461,7 @@ impl Registry {
             .or_insert_with(|| Live {
                 scope: grant.scope,
                 expires_ms: to,
+                tasks: HashMap::new(),
                 until,
                 validity,
                 stop: watch::channel(()).0,
@@ -457,6 +469,12 @@ impl Registry {
             });
         if live.scope != grant.scope || grant.budget_ref != live.budget {
             return Err(Failure::Storage);
+        }
+        if let Some(entry) = &pending {
+            let delivery = boundary::Delivery::new(entry);
+            if live.tasks.insert(entry.task, delivery).is_some() {
+                return Err(Failure::Storage);
+            }
         }
         // A replay of an older renewal may be shorter than the latest one.
         if to > live.expires_ms && until > live.until {

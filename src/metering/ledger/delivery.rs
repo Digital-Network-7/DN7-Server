@@ -2,15 +2,28 @@
 //! Consuming it is safe exclusively before polling a socket write. A dropped
 //! proof never refunds anything. A retry never holds a second proof.
 use super::{Failure, Ledger, Phase, Result, Scope};
+use dn7_protocol::metering::v1::Task;
 use rusqlite::{Transaction, params};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(in crate::metering) struct Pending {
     row: i64,
-    scope: Scope,
+    pub(in crate::metering) task: Task,
+    pub(in crate::metering) sent: Arc<AtomicBool>,
 }
 impl Pending {
-    pub(super) fn new(row: i64, scope: Scope) -> Self {
-        Self { row, scope }
+    pub(super) fn new(row: i64, task: Task) -> Self {
+        Self {
+            row,
+            task,
+            sent: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    pub(in crate::metering) fn delivered(&self) {
+        self.sent.store(true, Ordering::Release)
     }
 
     pub(in crate::metering) fn withdraw(
@@ -18,8 +31,11 @@ impl Pending {
         tx: &Transaction<'_>,
         ms: i64,
     ) -> Result<Option<Scope>> {
-        let book = Ledger::at(tx, self.scope.control(), ms)?;
-        let share = book.load(self.scope)?;
+        if self.sent.load(Ordering::Acquire) {
+            return Err(Failure::Storage);
+        }
+        let book = Ledger::at(tx, self.task.scope.control(), ms)?;
+        let share = book.load(self.task.scope)?;
         if !matches!(
             share.phase,
             Phase::Active | Phase::Draining | Phase::Orphaned
@@ -62,6 +78,6 @@ impl Pending {
             return Err(Failure::Storage);
         }
         month.save(tx, share.owner, share.period)?;
-        Ok(Some(self.scope))
+        Ok(Some(self.task.scope))
     }
 }

@@ -56,7 +56,7 @@ async fn serve(db: &Store, mut channel: Channel, mut socket: Socket) -> Result<(
             _=channel.stopped.changed()=>break,
             _=sleep_until(deadline.min(expiry))=>break,
             event=channel.events.recv()=>Reply{
-                message:Message{request_id:None,body:Body::Revoked(event.ok_or("channel ended")?)},gate:None,
+                message:Message{request_id:None,body:Body::Revoked(event.ok_or("channel ended")?)},guards:Default::default(),
             },
             next=socket.next()=>{
                 let msg=match next{
@@ -70,22 +70,36 @@ async fn serve(db: &Store, mut channel: Channel, mut socket: Socket) -> Result<(
                     _=>break,
                 };
                 deadline=Instant::now()+IDLE;
-                db.coordinated(move |tx,wall,registry|registry.transfers.handle(tx,wall,epoch,msg))
+                db.coordinated(move |tx,wall,registry|registry.transfers.handle(tx,wall,epoch,msg,&registry.metering))
                     .await.map_err(store_error)?
             }
         };
         let text = String::from_utf8(v1::encode_control(Direction::Down, &reply.message)?)?;
-        let Some(result) = crate::transport::deliver(
-            &mut channel.stopped,
-            channel.validity,
-            reply.gate,
-            timeout(TIMEOUT, socket.send(Frame::text(text))),
-        )
-        .await
-        else {
-            break;
-        };
-        result??;
+        reply
+            .guards
+            .send(
+                &mut channel.stopped,
+                channel.validity,
+                &mut socket,
+                Frame::text(text),
+                || {
+                    let transfer_id = match reply.message.body {
+                        Body::Granted(g) => g.transfer_id,
+                        Body::Recorded(report) => report.transfer_id,
+                        Body::Renewed(item) => item.transfer_id,
+                        _ => return Err("no live reply".into()),
+                    };
+                    let error = Message {
+                        request_id: reply.message.request_id,
+                        body: Body::Denied(v1::Denied { transfer_id }),
+                    };
+                    Ok(Frame::text(String::from_utf8(v1::encode_control(
+                        Direction::Down,
+                        &error,
+                    )?)?))
+                },
+            )
+            .await?;
     }
     Ok(())
 }

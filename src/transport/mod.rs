@@ -1,7 +1,9 @@
 //! Shared transport checks. Each listener has an independent CA and a
 //! finite set of authorized leaf certificates, each bound to one exact URI.
 mod gate;
+mod reply;
 pub(crate) use gate::{Gate, deliver};
+pub(crate) use reply::Guards;
 mod upgrade;
 mod validity;
 pub(crate) use validity::Validity;

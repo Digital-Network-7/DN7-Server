@@ -170,8 +170,7 @@ async fn replacing_meter_control_closes_data_plane_and_freezes_old_reservations(
     let (rig, meter, _) = launch().await;
     let mut m = meter.open().await;
     let mut peer = rig.online().await;
-    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
-    let g = m.acquire(&m.task(grant.session_id, Kind::Terminal)).await;
+    let (_, g) = metered(&mut peer, &rig, &mut m).await;
     let mut new = meter.open().await;
     assert_ne!(m.control, new.control);
     ended(&mut m.socket).await;
@@ -180,10 +179,7 @@ async fn replacing_meter_control_closes_data_plane_and_freezes_old_reservations(
     assert_eq!(usage(&rig, &rig.alice).await["reserved_bytes"], "800");
     assert_eq!(history(&rig, &rig.alice).await["frozen_bytes"], "800");
     let mut current = rig.online().await;
-    let next = ready(&mut current, &rig, Uuid::new_v4()).await;
-    let another = new
-        .acquire(&new.task(next.session_id, Kind::Terminal))
-        .await;
+    let (_, another) = metered(&mut current, &rig, &mut new).await;
     assert_ne!(another.allocation.scope, g.allocation.scope);
     assert_eq!(another.allocation.high_bytes.get(), 200);
     let snapshot = history(&rig, &rig.alice).await;
@@ -209,8 +205,7 @@ async fn suspension_fences_the_share_but_preserves_late_final_receipts() {
         .clone();
     let mut m = meter.open().await;
     let mut peer = rig.online().await;
-    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
-    let g = m.acquire(&m.task(grant.session_id, Kind::Terminal)).await;
+    let (grant, g) = metered(&mut peer, &rig, &mut m).await;
     operator
         .state(&admin, owner.as_str().unwrap(), 1, true, 204)
         .await;
@@ -338,8 +333,7 @@ async fn independently_confirmed_zero_is_distinct_from_no_metering_history() {
     assert!(history(&rig, &rig.alice).await.is_null());
     let mut m = meter.open().await;
     let mut peer = rig.online().await;
-    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
-    let g = m.acquire(&m.task(grant.session_id, Kind::Terminal)).await;
+    let (_, g) = metered(&mut peer, &rig, &mut m).await;
     m.report(&g, 1, 0, 0, true).await;
     m.settle(&g, 1, 0, 0).await;
     let current = history(&rig, &rig.alice).await;
@@ -355,8 +349,7 @@ async fn authenticated_history_remains_available_during_account_only_maintenance
     let (mut rig, meter, _) = launch().await;
     let mut m = meter.open().await;
     let mut peer = rig.online().await;
-    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
-    let g = m.acquire(&m.task(grant.session_id, Kind::Terminal)).await;
+    let (_, g) = metered(&mut peer, &rig, &mut m).await;
     m.report(&g, 1, 9, 11, false).await;
     drop(m);
     ended(&mut peer).await;
@@ -384,4 +377,55 @@ async fn authenticated_history_remains_available_during_account_only_maintenance
     let response = empty(&app, request, 200).await.value;
     assert_eq!(response["metering_enabled"], false);
     assert_eq!(response["periods"][0]["usage"], expected);
+}
+
+async fn metered(
+    peer: &mut Socket,
+    rig: &Rig,
+    m: &mut metering::Channel,
+) -> (Accepted, v1::Granted) {
+    let session = accept(peer, &rig.issue(Uuid::new_v4()).await).await;
+    advance(peer, &session, SessionState::Connecting, 1).await;
+    let grant = m.acquire(&m.task(session.session_id, Kind::Terminal)).await;
+    advance(peer, &session, SessionState::Ready, 2).await;
+    (session, grant)
+}
+
+#[tokio::test]
+async fn business_cannot_skip_acquire_or_borrow_another_task_and_can_close_after_final() {
+    let (rig, meter, _) = launch().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let (one, a) = metered(&mut peer, &rig, &mut m).await;
+    let two = accept(&mut peer, &rig.issue(Uuid::new_v4()).await).await;
+    advance(&mut peer, &two, SessionState::Connecting, 1).await;
+    denied(
+        &mut peer,
+        Up::Progress(progress(&two, SessionState::Ready, 2)),
+    )
+    .await;
+    denied(&mut peer, renewal(&two, 1)).await;
+    let b = m.acquire(&m.task(two.session_id, Kind::Terminal)).await;
+    advance(&mut peer, &two, SessionState::Ready, 2).await;
+    assert!(matches!(
+        exchange(&mut peer, renewal(&one, 1)).await,
+        Down::Renewed(_)
+    ));
+    m.report(&b, 1, 5, 10, true).await;
+    denied(&mut peer, renewal(&two, 1)).await;
+    denied(
+        &mut peer,
+        Up::Progress(progress(&two, SessionState::Ready, 2)),
+    )
+    .await;
+    advance(&mut peer, &two, SessionState::Closing, 3).await;
+    advance(&mut peer, &two, SessionState::Closed, 4).await;
+    assert!(matches!(
+        exchange(&mut peer, renewal(&one, 2)).await,
+        Down::Renewed(_)
+    ));
+    advance(&mut peer, &one, SessionState::Closing, 3).await;
+    advance(&mut peer, &one, SessionState::Closed, 4).await;
+    m.report(&a, 1, 15, 8, true).await;
+    m.settle(&a, 2, 20, 18).await;
 }

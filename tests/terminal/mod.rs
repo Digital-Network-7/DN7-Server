@@ -29,15 +29,15 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 const WAIT: Duration = Duration::from_secs(3);
 
-struct Relay {
-    dir: Data,
+pub(super) struct Relay {
+    pub(super) dir: Data,
     control: SocketAddr,
     identity: TlsConnector,
     stranger: TlsConnector,
 }
 
 impl Relay {
-    fn new(binding: Value) -> Self {
+    pub(super) fn new(binding: Value) -> Self {
         let dir = Data::new();
         fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
         let ca = transport::authority(&dir, "control-ca.der", "control");

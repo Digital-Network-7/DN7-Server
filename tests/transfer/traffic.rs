@@ -2,8 +2,7 @@ use super::super::metering::Meter;
 use super::*;
 use dn7_protocol::metering::v1::{Body as Wire, Kind};
 
-#[tokio::test]
-async fn files_require_matching_streams_and_share_one_aggregate_allocation() {
+async fn launch() -> (Rig, Meter) {
     let data = Data::new();
     let app = data.router();
     let (alice, binding) = transport::asset(&app, "127.0.0.1").await;
@@ -32,6 +31,11 @@ async fn files_require_matching_streams_and_share_one_aggregate_allocation() {
         admin: None,
         service,
     };
+    (rig, meter)
+}
+#[tokio::test]
+async fn files_require_matching_streams_and_share_one_aggregate_allocation() {
+    let (rig, meter) = launch().await;
     let mut m = meter.open().await;
     let mut peer = rig.online().await;
     let up = accept(&mut peer, &rig.issue("upload").await).await;
@@ -69,4 +73,93 @@ async fn files_require_matching_streams_and_share_one_aggregate_allocation() {
     assert_eq!(state["usage"]["uploaded_bytes"], "15");
     assert_eq!(state["usage"]["downloaded_bytes"], "40");
     assert_eq!(state["usage"]["reserved_bytes"], "0");
+}
+
+#[tokio::test]
+async fn business_commit_and_progress_need_live_task_but_final_ack_can_cross_settlement() {
+    let (rig, meter) = launch().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let up = streaming(&mut peer, &rig, "upload").await;
+    deny(&mut peer, &progress(&up, 2, Phase::Streaming, 1)).await;
+    deny(&mut peer, &progress(&up, 2, Phase::Committing, 19)).await;
+    deny(&mut peer, &renewal(&up, 1)).await;
+    let granted = m.acquire(&m.task(up.transfer_id, Kind::Upload)).await;
+    ack(&mut peer, &progress(&up, 2, Phase::Streaming, 5)).await;
+    assert!(matches!(
+        exchange(&mut peer, &renewal(&up, 1)).await,
+        Control::Renewed(_)
+    ));
+    ack(&mut peer, &progress(&up, 3, Phase::Committing, 19)).await;
+    m.report(&granted, 1, 19, 0, true).await;
+    m.settle(&granted, 1, 19, 0).await;
+    deny(&mut peer, &renewal(&up, 2)).await;
+    let done = progress(&up, 4, Phase::Succeeded, 19);
+    ack(&mut peer, &done).await;
+    ack(&mut peer, &done).await;
+    assert_eq!(rig.get(up.transfer_id).await.phase, Phase::Succeeded);
+}
+
+#[tokio::test]
+async fn list_metadata_is_unmetered_and_rejected_data_tasks_allow_zero_byte_cleanup() {
+    let (rig, meter) = launch().await;
+    let _m = meter.open().await;
+    let mut peer = rig.online().await;
+    let list = streaming(&mut peer, &rig, "list").await;
+    ack(&mut peer, &progress(&list, 2, Phase::Succeeded, 0)).await;
+    let down = streaming(&mut peer, &rig, "download").await;
+    deny(&mut peer, &progress(&down, 2, Phase::Succeeded, 0)).await;
+    deny(&mut peer, &progress(&down, 2, Phase::Succeeded, 58)).await;
+    deny(&mut peer, &progress(&down, 2, Phase::Failed, 54)).await;
+    ack(&mut peer, &progress(&down, 2, Phase::Failed, 0)).await;
+    assert_eq!(rig.get(down.transfer_id).await.phase, Phase::Failed);
+    assert_eq!(
+        rig.data
+            .db()
+            .query_row("SELECT count(*) FROM traffic_allocations", [], |r| r
+                .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn zero_length_upload_grant_cannot_create_billed_bytes() {
+    use dn7_protocol::metering::v1::{Report as Evidence, Task};
+    let (rig, meter) = launch().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let mut request = rig.request("upload");
+    request["upload_bytes"] = json!("0");
+    let issued = rig.create(Uuid::new_v4(), request).await;
+    let up = accept(&mut peer, &issued).await;
+    ack(&mut peer, &progress(&up, 1, Phase::Streaming, 0)).await;
+    deny(&mut peer, &progress(&up, 2, Phase::Committing, 0)).await;
+    let granted = m.acquire(&m.task(up.transfer_id, Kind::Upload)).await;
+    let evidence = Evidence {
+        task: Task {
+            scope: granted.allocation.scope,
+            kind: granted.kind,
+            task_id: granted.task_id,
+        },
+        sequence: SequenceNumber::new(1),
+        final_report: true,
+        up: ByteCount::new(1),
+        down: ByteCount::new(0),
+        high: ByteCount::new(1),
+        unknown_up: ByteCount::new(0),
+        unknown_down: ByteCount::new(0),
+        unknown_high: ByteCount::new(0),
+    };
+    m.reject(Wire::Report(evidence)).await;
+    deny(&mut peer, &progress(&up, 2, Phase::Committing, 0)).await;
+    let history = empty(
+        &rig.app,
+        secure(rig.alice.request("GET", "account/usage?limit=1")),
+        200,
+    )
+    .await
+    .value;
+    assert_eq!(history["periods"][0]["usage"]["uploaded_bytes"], "0");
+    assert_eq!(history["periods"][0]["usage"]["frozen_bytes"], "800");
 }

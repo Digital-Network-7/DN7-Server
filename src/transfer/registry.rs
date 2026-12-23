@@ -50,7 +50,7 @@ pub(super) struct Channel {
 }
 pub(super) struct Reply {
     pub message: Message,
-    pub gate: Option<Gate>,
+    pub guards: crate::transport::Guards,
 }
 #[derive(Serialize)]
 pub(super) struct Capability {
@@ -326,12 +326,30 @@ impl Registry {
         wall: i64,
         epoch: Uuid,
         request: Message,
+        metering: &crate::metering::Registry,
     ) -> Result<Reply> {
         let now = Instant::now();
         if self.live(now).is_none_or(|(_, link)| link.epoch != epoch) {
             return Err(Error::RelayUnavailable);
         }
         let request_id = request.request_id.ok_or(Error::InvalidInput)?;
+        let traffic = match self.traffic(tx, metering, &request.body)? {
+            crate::metering::Access::Allowed(guard) => guard,
+            crate::metering::Access::Denied => {
+                let id = match request.body {
+                    Body::Renew(r) => r.transfer_id,
+                    Body::Report(r) => r.transfer_id,
+                    _ => return Err(Error::InvalidInput),
+                };
+                return Ok(Reply {
+                    message: Message {
+                        request_id: Some(request_id),
+                        body: Body::Denied(Denied { transfer_id: id }),
+                    },
+                    guards: Default::default(),
+                });
+            }
+        };
         let (id, result) = match request.body {
             Body::Redeem(r) => {
                 let id = r.transfer_id;
@@ -364,8 +382,49 @@ impl Registry {
                 request_id: Some(request_id),
                 body,
             },
-            gate,
+            guards: crate::transport::Guards::new(gate, traffic),
         })
+    }
+
+    fn traffic(
+        &self,
+        tx: &Transaction<'_>,
+        metering: &crate::metering::Registry,
+        request: &Body,
+    ) -> Result<crate::metering::Access> {
+        use crate::metering::{Access, Proof};
+        use dn7_protocol::{metering::v1::Kind, transfer::v1::Phase};
+        let (id, proof) = match request {
+            Body::Renew(r) => (r.transfer_id, Proof::Live),
+            Body::Report(r) => {
+                // The initial zero-byte transition precedes acquire. A
+                // rejected task must still be able to report its cleanup.
+                if r.confirmed_bytes.get() == 0
+                    && (r.phase == Phase::Streaming && r.sequence.get() == 1
+                        || matches!(r.phase, Phase::Failed | Phase::Cancelled))
+                {
+                    return Ok(Access::Allowed(None));
+                }
+                let proof = if r.phase.stopped() {
+                    Proof::Final
+                } else {
+                    Proof::Live
+                };
+                (r.transfer_id, proof)
+            }
+            _ => return Ok(Access::Allowed(None)),
+        };
+        let Some(task) = self.active.get(&id) else {
+            // Only the exact previous final ACK can be replayed without a
+            // live task. The receipt cache below validates the full report.
+            return Ok(Access::Allowed(None));
+        };
+        let kind = match task.grant.operation {
+            Operation::List => return Ok(Access::Allowed(None)),
+            Operation::Upload => Kind::Upload,
+            Operation::Download => Kind::Download,
+        };
+        metering.business(tx, kind, id, proof)
     }
 }
 type ReplyBody = (Body, Option<Gate>);
