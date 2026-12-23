@@ -142,6 +142,8 @@ async fn no_default_operator_no_shared_origin_and_no_public_admin_listener() {
         ("127.0.0.1:18701", "http://admin.localhost:5174"),
         ("127.0.0.1:18701", "https://127.0.0.1:5174"),
         ("127.0.0.1:18701", "https://admin.localhost:5174/"),
+        ("127.0.0.1:18701", "https://admin.localhost.:5174"),
+        ("127.0.0.1:18701", "https://service..invalid:5174"),
     ] {
         let policy = config(listen, origin);
         assert!(server.admin_application(&policy.0).await.is_err());

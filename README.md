@@ -25,7 +25,9 @@ cargo run --frozen -- --data-dir .local --origin http://localhost:5173
 - Set `--origin` to the exact browser origin without a path or trailing slash. HTTP is limited to `localhost`. If the browser restricts local Secure cookies, use trusted local HTTPS and update `--origin`. Keep this service off the public network.
 - Stop with Ctrl+C or SIGTERM. SQLite uses WAL. Take backups of the entire private directory, including journal files, after a complete shutdown. Rehearse upgrades on a separate copy.
 
-[Browser API and errors](docs/api.md) · [Terminal control](docs/terminals.md) · [Agent pairing](docs/agents.md) · [Database migrations](migrations/) · [Process tests](tests/process.rs)
+[Browser API and errors](docs/api.md) · [Terminal control](docs/terminals.md) · [Agent pairing](docs/agents.md) · [Operator access](docs/admin.md) · [Database migrations](migrations/) · [Process tests](tests/process.rs)
+
+The [Admin console](https://github.com/Digital-Network-7/DN7-Admin) uses a separately provisioned operator identity, a dedicated HTTPS origin and a separate listener. It is disabled unless `--admin-dir` is set. The public browser router has no operator actions.
 
 ## Verify
 

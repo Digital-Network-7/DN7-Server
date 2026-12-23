@@ -25,7 +25,9 @@ cargo run --frozen -- --data-dir .local --origin http://localhost:5173
 - `--origin` 是浏览器看到的精确来源，不带路径或末尾斜杠。HTTP 只接受 `localhost`。浏览器若限制本机 Secure Cookie，请使用受信任的本地 HTTPS，并对应修改 `--origin`。请勿把此服务直接开放到公网。
 - 停止服务可用 Ctrl+C 或 SIGTERM。数据库启用了 WAL，请在完整停止后备份整个私有目录，包含日志文件。先在独立副本上验证升级。
 
-[浏览器接口与错误码](docs/api.zh-CN.md) · [终端控制](docs/terminals.zh-CN.md) · [Agent 配对](docs/agents.zh-CN.md) · [数据库迁移](migrations/) · [独立进程测试](tests/process.rs)
+[浏览器接口与错误码](docs/api.zh-CN.md) · [终端控制](docs/terminals.zh-CN.md) · [Agent 配对](docs/agents.zh-CN.md) · [运维管理](docs/admin.zh-CN.md) · [数据库迁移](migrations/) · [独立进程测试](tests/process.rs)
+
+[管理后台](https://github.com/Digital-Network-7/DN7-Admin)使用单独预配的管理员身份、专用 HTTPS 来源与独立监听器。只有明确设置 `--admin-dir` 才启用。面向用户的浏览器路由不提供管理操作。
 
 ## 验证
 

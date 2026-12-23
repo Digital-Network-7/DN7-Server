@@ -149,14 +149,13 @@ impl Controller {
         let host = |s: &str| {
             url::Url::parse(s)
                 .ok()
-                .and_then(|u| u.domain().map(|d| d.trim_end_matches('.').to_string()))
+                .and_then(|u| u.domain().map(str::to_string))
         };
         let admin = host(&config.origin).ok_or(StartupError::Admin)?;
         if !config.listen.ip().is_loopback()
             || !config.origin.starts_with("https://")
-            || admin.is_empty()
-            || origin.as_bytes().ends_with(b".")
-            || host(self.browser_origin()).as_ref() == Some(&admin)
+            || !validation::host(&admin).is_ok_and(|canonical| canonical == admin)
+            || host(self.browser_origin()).is_some_and(|name| name.trim_end_matches('.') == admin)
         {
             return Err(StartupError::Admin);
         }
