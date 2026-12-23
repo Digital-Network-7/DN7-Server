@@ -54,7 +54,7 @@ Use paths relative to `/admin/v1`. UTF-8 JSON bodies are limited to 16 KiB. Logi
 
 Both PUTs require the listed version in a quoted `If-Match` header, `confirm: true` and a `reason` of `review`, `security` or `request`. Requesting operators cannot change their own roles or disable themselves. Refresh before retrying an interrupted action.
 
-**Suspension ends every browser session, invalidates terminal access and permanently retires existing Agent bindings.** Restoring access preserves saved hosts but requires a new login and fresh Agent enrollment. Old installation credentials stay revoked.
+**Suspension ends every browser session, invalidates terminal and file access and permanently retires existing Agent bindings.** Restoring access preserves saved hosts but requires a new login and fresh Agent enrollment. Old installation credentials stay revoked.
 
 Account and access changes commit with their audit entries. Audit records include a server timestamp, actor and subject IDs, operation, outcome and bounded change metadata. Audit writes exclude credentials, emails, hosts, file names and terminal content. The local database rejects direct updates or deletions of audit rows. Protect the entire directory independently from privileged local writers. External audit retention, MFA, node draining, subscription changes, orders and network billing remain future work.
 

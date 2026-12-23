@@ -157,6 +157,31 @@ pub(crate) fn load(
     ) {
         return Err(Error::InvalidInput);
     }
+    for approval in &bindings {
+        let target = &approval.target;
+        dn7_protocol::transfer::enrollment::Binding {
+            relay_id: config.relay_id,
+            instance_id: &config.instance_id,
+            data: config.data,
+            control: config.control,
+            origin,
+            device_id: target.device_id,
+            device_version: target.device_version as u64,
+            identity_id: target.identity_id,
+            identity_version: target.identity_version as u64,
+            host: &target.host,
+            port: target.port.get(),
+            username: &target.username,
+            kind: &target.kind,
+            algorithm: &target.algorithm,
+            fingerprint: &target.fingerprint,
+            budget_ref: &target.budget_ref,
+            operations: &approval.operations,
+            max_bytes: approval.max_bytes,
+        }
+        .verify_authority(&approval.root_ref)
+        .map_err(|_| Error::InvalidInput)?;
+    }
     let (transport, validity) = transport::relay(&files, config.control, keys, CONTROL_PATH)?;
     let policy = Policy {
         relay_id: config.relay_id,

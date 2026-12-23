@@ -76,6 +76,7 @@ async fn owner_and_budget_associations_are_one_to_one() {
     extra["owner_id"] = json!(Uuid::new_v4());
     extra["identity_id"] = json!(Uuid::new_v4());
     config["bindings"].as_array_mut().unwrap().push(extra);
+    approve(&mut config);
     write_config(&files, &config);
     assert!(matches!(
         files.launch(&unused).await,
@@ -83,6 +84,7 @@ async fn owner_and_budget_associations_are_one_to_one() {
     ));
     config["bindings"][1]["owner_id"] = config["bindings"][0]["owner_id"].clone();
     config["bindings"][1]["budget_ref"] = json!("other");
+    approve(&mut config);
     write_config(&files, &config);
     assert!(matches!(
         files.launch(&unused).await,
@@ -120,6 +122,7 @@ async fn same_logical_relay_requires_independent_process_and_material() {
     ] {
         let mut broken = files.config.clone();
         *broken.pointer_mut(path).unwrap() = value;
+        approve(&mut broken);
         write_config(&files, &broken);
         assert!(
             matches!(open().await, Err(StartupError::Transfer)),
@@ -141,4 +144,58 @@ async fn same_logical_relay_requires_independent_process_and_material() {
         fs::copy(terminal.dir.0.join(name), files.dir.0.join(name)).unwrap();
     }
     assert!(matches!(open().await, Err(StartupError::Transfer)));
+}
+
+#[tokio::test]
+async fn each_approved_endpoint_version_identity_and_permission_is_bound_to_the_root() {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    let data = Data::new();
+    let (_, target) = transport::asset(&data.router(), "127.0.0.1").await;
+    let files = Files::new(target, json!(["list", "download"]));
+    let pristine = Data::new();
+    for (path, value) in [
+        ("/control", json!("127.0.0.1:12345")),
+        ("/data", json!("127.0.0.1:17449")),
+        ("/instance_id", json!(Uuid::new_v4())),
+        ("/relay_id", json!(Uuid::new_v4())),
+        ("/bindings/0/port", json!(2222)),
+        ("/bindings/0/device_id", json!(Uuid::new_v4())),
+        ("/bindings/0/device_version", json!(2)),
+        ("/bindings/0/identity_id", json!(Uuid::new_v4())),
+        ("/bindings/0/identity_version", json!(2)),
+        ("/bindings/0/username", json!("other")),
+        (
+            "/bindings/0/fingerprint",
+            json!(format!("SHA256:{}", STANDARD_NO_PAD.encode([9; 32]))),
+        ),
+        ("/bindings/0/budget_ref", json!("other")),
+        ("/bindings/0/max_bytes", json!("0")),
+        ("/bindings/0/operations", json!(["upload"])),
+        ("/bindings/0/root_ref", json!("home")),
+    ] {
+        let mut broken = files.config.clone();
+        *broken.pointer_mut(path).unwrap() = value;
+        write_config(&files, &broken);
+        assert!(
+            matches!(files.launch(&pristine).await, Err(StartupError::Transfer)),
+            "field {path}"
+        );
+    }
+    write_config(&files, &files.config);
+    assert!(matches!(
+        control_plane_with_transfers(
+            &pristine.0,
+            "https://localhost:5178",
+            None,
+            None,
+            Some(&files.dir.0)
+        )
+        .await,
+        Err(StartupError::Transfer)
+    ));
+    assert!(!pristine.0.exists());
+    let mut same = files.config.clone();
+    same["bindings"][0]["operations"] = json!(["download", "list"]);
+    write_config(&files, &same);
+    let _ = files.launch(&data).await.unwrap();
 }

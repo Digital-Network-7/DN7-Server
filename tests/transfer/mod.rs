@@ -33,6 +33,40 @@ fn secure(mut builder: Builder) -> Builder {
     builder
 }
 
+/// Simulate the independent, trusted enrollment tool. Only the resulting
+/// reference reaches Server. The fixture has neither SSH keys nor real data.
+fn approve(config: &mut Value) {
+    let snapshot = config.clone();
+    for target in config["bindings"].as_array_mut().unwrap() {
+        let ops: Vec<Operation> = serde_json::from_value(target["operations"].clone()).unwrap();
+        let binding = dn7_protocol::transfer::enrollment::Binding {
+            relay_id: serde_json::from_value(snapshot["relay_id"].clone()).unwrap(),
+            instance_id: snapshot["instance_id"].as_str().unwrap(),
+            data: snapshot["data"].as_str().unwrap().parse().unwrap(),
+            control: snapshot["control"].as_str().unwrap().parse().unwrap(),
+            origin: HTTPS,
+            device_id: serde_json::from_value(target["device_id"].clone()).unwrap(),
+            device_version: target["device_version"].as_u64().unwrap(),
+            identity_id: serde_json::from_value(target["identity_id"].clone()).unwrap(),
+            identity_version: target["identity_version"].as_u64().unwrap(),
+            host: target["host"].as_str().unwrap(),
+            port: target["port"].as_u64().unwrap().try_into().unwrap(),
+            username: target["username"].as_str().unwrap(),
+            kind: target["kind"].as_str().unwrap(),
+            algorithm: target["algorithm"].as_str().unwrap(),
+            fingerprint: target["fingerprint"].as_str().unwrap(),
+            budget_ref: target["budget_ref"].as_str().unwrap(),
+            operations: &ops,
+            max_bytes: serde_json::from_value(target["max_bytes"].clone()).unwrap(),
+        };
+        target["root_ref"] = json!(
+            binding
+                .reference("/test-root", "ssh-ed25519 example")
+                .unwrap()
+        );
+    }
+}
+
 struct Files {
     dir: Data,
     identity: TlsConnector,
@@ -52,10 +86,10 @@ impl Files {
             .local_addr()
             .unwrap();
         binding["operations"] = operations;
-        binding["root_ref"] = json!("home");
         binding["max_bytes"] = json!("10485760");
-        let config = json!({"control":control,"data":"127.0.0.1:17445","relay_id":Uuid::new_v4(),
+        let mut config = json!({"control":control,"data":"127.0.0.1:17445","relay_id":Uuid::new_v4(),
             "instance_id":Uuid::new_v4(),"bindings":[binding]});
+        approve(&mut config);
         fs::write(dir.0.join("transfer.json"), config.to_string()).unwrap();
         Self {
             dir,
@@ -245,7 +279,7 @@ async fn accept(socket: &mut Socket, issued: &Issued) -> Grant {
     let Control::Granted(g) = exchange(socket, &redeem(issued)).await else {
         panic!("grant rejected")
     };
-    assert_eq!(g.root_ref, "home");
+    assert!(g.root_ref.starts_with("f1."));
     assert_eq!(g.budget_ref, "example-budget");
     assert_eq!(g.device_version.get(), 1);
     assert_eq!(g.identity_version.get(), 1);
@@ -371,6 +405,7 @@ async fn scoped_tls_admission_recovery_and_upload() {
     deny(&mut peer, &wrong).await;
     let grant = accept(&mut peer, &issued).await;
     deny(&mut peer, &redeem(&issued)).await;
+    assert_eq!(grant.root_ref, binding["root_ref"]);
     assert_eq!(grant.path.as_str(), "资料/report%20.log");
     assert_eq!(grant.max_bytes.get(), 19);
     deny(&mut peer, &progress(&grant, 1, Phase::Committing, 19)).await;
