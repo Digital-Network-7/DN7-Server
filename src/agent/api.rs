@@ -22,6 +22,7 @@ const REVOKE: &str = "/api/v1/agent/revoke";
 pub(crate) fn routes() -> Router<State> {
     Router::new()
         .route("/api/v1/agent/devices", get(devices))
+        .route("/api/v1/agent/routes", get(standby))
         .route(PREVIEW, post(owner))
         .route(CONFIRM, post(owner))
         .route(REVOKE, post(owner))
@@ -37,6 +38,25 @@ async fn devices(App(state): App<State>, session: Session) -> Result<Response> {
         })
         .await?;
     Ok(Json(serde_json::json!({"enabled":enabled,"items":items})).into_response())
+}
+
+async fn standby(App(state): App<State>, session: Session) -> Result<Response> {
+    let items = session
+        .coordinated(&state, |tx, user, _, _, registry| {
+            let bindings = super::storage::devices(tx, &user.id)?;
+            let mut items = Vec::with_capacity(bindings.len());
+            for (binding, _) in bindings {
+                let ready = registry.routes.ready(binding, &mut registry.agents);
+                items.push(serde_json::json!({
+                    "device_id": binding.device_id,
+                    "agent_id": binding.agent_id,
+                    "ready": ready
+                }));
+            }
+            Ok(items)
+        })
+        .await?;
+    Ok(Json(serde_json::json!({"items": items})).into_response())
 }
 
 struct Operation(Message);

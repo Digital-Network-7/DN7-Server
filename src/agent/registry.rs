@@ -31,6 +31,9 @@ struct Live {
     validity: Validity,
     control: Control,
     presence: Presence,
+    // Absolute upper bound for a queued standby response. Agent V1 expires
+    // after exactly three missed heartbeats, independently of standby traffic.
+    last_heartbeat: Instant,
     metrics: Option<Metrics>,
     event: oneshot::Sender<Body>,
 }
@@ -69,6 +72,44 @@ impl Registry {
             live: HashMap::new(),
             events: Vec::new(),
         }
+    }
+    pub(crate) fn control_validity(&self, slot: RequestId) -> Result<Validity> {
+        self.policy
+            .get(&slot)
+            .map(|p| p.control.validity)
+            .ok_or(Error::Unavailable)
+    }
+    pub(crate) fn authorized(
+        &mut self,
+        tx: &Transaction<'_>,
+        slot: RequestId,
+        control: Control,
+    ) -> Result<bool> {
+        let Some(installation) = self.policy.get(&slot).copied() else {
+            return Ok(false);
+        };
+        Ok(self.current(control)
+            && storage::authenticated(tx, slot, &installation, control.binding)?)
+    }
+    pub(crate) fn presence_deadline(&mut self, control: Control) -> Option<Instant> {
+        if !self.current(control) {
+            return None;
+        }
+        let live = self.live.get(&control.binding.agent_id)?;
+        live.last_heartbeat
+            .checked_add(std::time::Duration::from_millis(
+                3 * u64::from(INTERVAL.get()),
+            ))
+    }
+    pub(crate) fn current(&mut self, control: Control) -> bool {
+        self.live
+            .get_mut(&control.binding.agent_id)
+            .is_some_and(|live| {
+                live.control == control
+                    && !live.event.is_closed()
+                    && live.validity.live(Instant::now())
+                    && live.presence.is_online(self.origin.elapsed())
+            })
     }
     pub(crate) fn online_count(&self) -> usize {
         self.live.values().filter(|v| !v.event.is_closed()).count()
@@ -186,13 +227,20 @@ impl Registry {
             control,
             heartbeat_ms: INTERVAL,
         };
-        let presence = Presence::start(request.binding, &request, reply, self.origin.elapsed())
-            .map_err(|_| Error::Unavailable)?;
+        let observed = Instant::now();
+        let presence = Presence::start(
+            request.binding,
+            &request,
+            reply,
+            observed.duration_since(self.origin),
+        )
+        .map_err(|_| Error::Unavailable)?;
         // Drop the prior socket's sender without falsely reporting revocation.
         self.live.insert(
             request.binding.agent_id,
             Live {
                 validity: installation.control.validity,
+                last_heartbeat: observed,
                 control,
                 presence,
                 metrics: None,
@@ -214,9 +262,14 @@ impl Registry {
         {
             return denied();
         }
-        match live.presence.accept(&ping, self.origin.elapsed()) {
+        let observed = Instant::now();
+        match live
+            .presence
+            .accept(&ping, observed.duration_since(self.origin))
+        {
             Ok(received) => {
                 live.metrics = ping.metrics;
+                live.last_heartbeat = observed;
                 Body::Received(received)
             }
             Err(_) => Body::ControlError(failure(FailureCode::Conflict)),
@@ -272,6 +325,7 @@ mod tests {
             binding.agent_id,
             Live {
                 validity,
+                last_heartbeat: registry.origin,
                 control,
                 presence,
                 event,

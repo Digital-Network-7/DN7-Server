@@ -2,7 +2,7 @@
 
 **English** · [简体中文](agents.zh-CN.md) · [Browser API](api.md) · [Agent V1 and fixtures](https://github.com/Digital-Network-7/DN7-Core/blob/b3310a670f03ea0d3e3880190c32f097838a3177526867d751cb9a85af41bfd3/contracts/agent/v1/README.md)
 
-Start with a test account and test devices. Registration lets an owner see liveness and optional metrics. SSH host records, Relay routing, terminal grants and billing remain independent. This setup uses pre-provisioned local certificates. Remote enrollment, credential issuance and automatic routing still require separate work.
+Start with a test account and test devices. Registration lets an owner see liveness and optional metrics. SSH host records, Relay routing, terminal grants and billing remain independent. This setup uses pre-provisioned local certificates. The optional [standby listener](routes.md) can verify a local assignment. Remote enrollment, credential issuance and data transport still require separate work.
 
 ## Operator setup
 
@@ -37,6 +37,7 @@ All paths below are relative to `/api/v1/agent`. Use the [authenticated same-ori
 | Request | Behavior |
 | --- | --- |
 | `GET /devices` | Returns `enabled` and `items`. Each owned installation has `device_id`, `agent_id`, `device_name`, `online` and optional `metrics`. |
+| `GET /routes` | Returns [standby status](routes.md#browser-status) for the current owner’s bindings. |
 | `POST /pairing/preview` | Send `pairing.preview` with an eight-digit string. For replacement, include the current pair of device and installation IDs in `replace`. |
 | `POST /pairing/confirm` | Send `pairing.confirm` with both reviewed IDs and `confirm: true`. Consume the challenge once in the same browser login. |
 | `POST /revoke` | Send `agent.revoke` with the exact `device_id` and `agent_id`. Revocation stays available even if the Agent listener is disabled. |

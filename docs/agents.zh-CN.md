@@ -2,7 +2,7 @@
 
 [English](agents.md) · **简体中文** · [浏览器接口](api.zh-CN.md) · [Agent V1 与样例](https://github.com/Digital-Network-7/DN7-Core/blob/b3310a670f03ea0d3e3880190c32f097838a3177526867d751cb9a85af41bfd3/contracts/agent/v1/README.zh-CN.md)
 
-请使用测试账户和测试设备。注册后，所有者可以查看在线状态和可选的主机指标。SSH 主机记录、Relay 路由、终端授权和计费分别管理。本阶段使用预配的本机证书，远程注册、凭据签发和自动路由仍需独立开发。
+请使用测试账户和测试设备。注册后，所有者可以查看在线状态和可选的主机指标。SSH 主机记录、Relay 路由、终端授权和计费分别管理。本阶段使用预配的本机证书。可选的[待命接口](routes.zh-CN.md)可验证本机分配结果。远程注册、凭据签发和数据传输仍需独立开发。
 
 ## 运维设置
 
@@ -37,6 +37,7 @@ cargo run --frozen -- --data-dir .local --agent-dir /path/to/private/server
 | 请求 | 行为 |
 | --- | --- |
 | `GET /devices` | 返回 `enabled` 与 `items`。当前账户每个有效安装包含 `device_id`、`agent_id`、`device_name`、`online` 及可选的 `metrics`。 |
+| `GET /routes` | 返回当前账户已有绑定的[待命状态](routes.zh-CN.md#浏览器状态)。 |
 | `POST /pairing/preview` | 以 `pairing.preview` 发送八位数字字符串。替换安装时，用 `replace` 指明当前设备和安装的两个完整 ID。 |
 | `POST /pairing/confirm` | 以 `pairing.confirm` 发送已核对的配对和预览 ID，以及 `confirm: true`。挑战只能由发起预览的登录使用一次。 |
 | `POST /revoke` | 以 `agent.revoke` 发送准确的 `device_id` 与 `agent_id`。关闭 Agent 监听器后仍可撤销。 |

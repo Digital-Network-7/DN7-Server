@@ -8,7 +8,7 @@ mod storage;
 
 pub(crate) use api::routes;
 pub(crate) use link::run;
-pub(crate) use policy::{Transport, load};
+pub(crate) use policy::{Policy, Transport, load};
 pub(crate) use registry::Registry;
 
 use crate::error::{Error, Result};

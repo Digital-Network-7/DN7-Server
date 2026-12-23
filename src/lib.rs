@@ -11,8 +11,10 @@ mod assignment;
 mod control;
 mod error;
 mod inventory;
+mod json;
 mod membership;
 mod passwords;
+mod routes;
 mod session;
 mod store;
 mod terminal;
@@ -47,6 +49,8 @@ pub enum StartupError {
     Relay,
     /// Independent file listener, credentials or operator policy are invalid.
     Transfer,
+    /// Optional authenticated route listener or its Agent peer mappings are invalid.
+    Routes,
     /// Private Agent listener or its installation credentials were rejected.
     Agent,
     /// Operator configuration, credentials or private endpoint are invalid.
@@ -102,8 +106,21 @@ pub async fn control_plane_with_transfers(
     agents: Option<&Path>,
     files: Option<&Path>,
 ) -> Result<(Router, Controller), StartupError> {
+    control_plane_with_routes(data, origin, relay, agents, files, None).await
+}
+
+/// Enable a separate standby authority only with operator-provisioned Agents.
+/// A ready standby is a liveness proof and grants no data or SSH access.
+pub async fn control_plane_with_routes(
+    data: &Path,
+    origin: &str,
+    relay: Option<&Path>,
+    agents: Option<&Path>,
+    files: Option<&Path>,
+    routes: Option<&Path>,
+) -> Result<(Router, Controller), StartupError> {
     let browser = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
-    let service = Controller::open(data, origin, relay, agents, files).await?;
+    let service = Controller::open(data, origin, relay, agents, files, routes).await?;
     Ok((router(browser, service.store())?, service))
 }
 

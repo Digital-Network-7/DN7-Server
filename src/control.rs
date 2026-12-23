@@ -1,7 +1,7 @@
 //! Private listeners share durable authorization and a maintenance
 //! loop. They use distinct CAs, keys, peer identities and protocol codecs.
 use crate::{
-    StartupError, agent,
+    StartupError, agent, routes,
     store::{Registry, Store},
     terminal, transfer,
     transport::Keys,
@@ -19,6 +19,7 @@ pub struct Controller {
     relay: Option<(TcpListener, terminal::Transport)>,
     agents: Option<(TcpListener, agent::Transport)>,
     files: Option<(TcpListener, transfer::Transport)>,
+    routes: Option<(TcpListener, routes::Transport)>,
 }
 
 impl Controller {
@@ -28,6 +29,7 @@ impl Controller {
         relay: Option<&Path>,
         agents: Option<&Path>,
         files: Option<&Path>,
+        routes: Option<&Path>,
     ) -> Result<Self, StartupError> {
         let mut keys = Keys::default();
         let (terminals, relay) = match relay {
@@ -69,7 +71,27 @@ impl Controller {
                 (registry, Some((listener, endpoint)))
             }
         };
+        let (standby, routes) = match routes {
+            None => (routes::Registry::default(), None),
+            Some(dir) => {
+                let agent_address = agents.as_ref().ok_or(StartupError::Routes)?.1.address;
+                let (registry, endpoint) = routes::load(
+                    dir,
+                    &mut keys,
+                    &policy,
+                    agent_address,
+                    &terminals,
+                    &transfers,
+                )
+                .map_err(|_| StartupError::Routes)?;
+                let listener = TcpListener::bind(endpoint.address)
+                    .await
+                    .map_err(|_| StartupError::Routes)?;
+                (registry, Some((listener, endpoint)))
+            }
+        };
         let registry = Registry {
+            routes: standby,
             plans: crate::membership::Catalog::load(dir).map_err(|_| StartupError::Membership)?,
             terminals,
             transfers,
@@ -81,6 +103,7 @@ impl Controller {
             relay,
             agents,
             files,
+            routes,
             browser: origin.to_string(),
         })
     }
@@ -113,6 +136,12 @@ impl Controller {
             result=async{
                 match self.files{
                     Some((listener,transport))=>transfer::run(self.db.clone(),listener,transport).await,
+                    None=>std::future::pending().await,
+                }
+            }=>result,
+            result=async {
+                match self.routes {
+                    Some((listener,transport))=>routes::run(self.db.clone(),listener,transport).await,
                     None=>std::future::pending().await,
                 }
             }=>result,

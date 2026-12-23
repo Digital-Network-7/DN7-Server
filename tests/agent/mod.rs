@@ -18,6 +18,8 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
+mod routes;
+
 const ENROLL: &str = "/agent/v1/enrollment";
 const CONTROL: &str = "/agent/v1/control";
 const PREVIEW: &str = "agent/pairing/preview";
@@ -103,15 +105,28 @@ impl Rig {
     }
 
     async fn build(managed: bool) -> (Self, Option<Router>) {
+        Self::configured(managed, Config::new(), None).await
+    }
+
+    async fn configured(
+        managed: bool,
+        config: Config,
+        routes: Option<&Data>,
+    ) -> (Self, Option<Router>) {
         let data = Data::new();
         if managed {
             super::admin::provision(&data, "lead", "administrator").await;
         }
-        let config = Config::new();
-        let (app, server) =
-            dn7_server::control_plane_with_agents(&data.0, ORIGIN, None, Some(&config.path.0))
-                .await
-                .unwrap();
+        let (app, server) = dn7_server::control_plane_with_routes(
+            &data.0,
+            ORIGIN,
+            None,
+            Some(&config.path.0),
+            None,
+            routes.map(|d| d.0.as_path()),
+        )
+        .await
+        .unwrap();
         let admin = if managed {
             Some(super::admin::management(&server).await)
         } else {
@@ -132,13 +147,24 @@ impl Rig {
     }
 
     async fn restart(&mut self, enabled: bool) {
+        self.restart_with(enabled, None).await
+    }
+    async fn restart_with(&mut self, enabled: bool, routes: Option<&Data>) {
         self.service.abort();
         let _ = (&mut self.service).await;
         self.app = Router::new();
         let path = enabled.then_some(self.config.path.0.as_path());
         let (app, server) = timeout(WAIT, async {
             loop {
-                match dn7_server::control_plane_with_agents(&self.data.0, ORIGIN, None, path).await
+                match dn7_server::control_plane_with_routes(
+                    &self.data.0,
+                    ORIGIN,
+                    None,
+                    path,
+                    None,
+                    routes.map(|d| d.0.as_path()),
+                )
+                .await
                 {
                     Ok(pair) => break pair,
                     Err(dn7_server::StartupError::Storage) => sleep(Duration::from_millis(5)).await,

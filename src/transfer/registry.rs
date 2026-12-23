@@ -67,6 +67,12 @@ impl Registry {
     pub(crate) fn dormant() -> Result<Self> {
         Self::new(None)
     }
+    pub(crate) fn compatible(&self, instance: &str, addresses: &[std::net::SocketAddr]) -> bool {
+        self.policy.as_ref().is_none_or(|p| {
+            p.instance_id != instance && !p.addresses.iter().any(|a| addresses.contains(a))
+        })
+    }
+
     pub(super) fn new(policy: Option<Policy>) -> Result<Self> {
         Ok(Self {
             policy,

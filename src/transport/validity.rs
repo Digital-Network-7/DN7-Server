@@ -47,6 +47,15 @@ impl Validity {
         Ok(range)
     }
 
+    /// Bound positive replies to the issued independent UTC interval too.
+    pub(crate) fn window(self, from: SystemTime, until: SystemTime) -> Self {
+        Self {
+            from: self.from.max(from),
+            until: self.until.min(until),
+            deadline: self.deadline,
+        }
+    }
+
     pub(crate) fn intersect(self, other: Self) -> Self {
         Self {
             from: self.from.max(other.from),

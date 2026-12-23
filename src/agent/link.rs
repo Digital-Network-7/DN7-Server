@@ -5,10 +5,12 @@ use super::{
     policy::{Role, Transport},
 };
 use crate::{
+    routes,
     store::Store,
     transport::{LinkResult as Result, Socket},
 };
 use dn7_protocol::agent::v1::{Body, Direction, MAX_BYTES, Message, decode, encode};
+use dn7_protocol::route::v1::{self as route, ControlFrame};
 use futures_util::{SinkExt, StreamExt};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
@@ -50,8 +52,20 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
     };
     let request = timeout(TIMEOUT, next(&mut socket, direction)).await??;
     let request_id = request.request_id;
-    let opened = db
-        .coordinated(move |tx, _, registry| registry.agents.open(tx, peer, request.body))
+    let (opened, mut channel) = db
+        .coordinated(move |tx, _, registry| {
+            let opened = registry.agents.open(tx, peer, request.body)?;
+            let channel = match &opened.reply {
+                Body::Registered(r) => registry.routes.attach(
+                    tx,
+                    peer.slot,
+                    r.control,
+                    registry.agents.control_validity(peer.slot)?,
+                )?,
+                _ => None,
+            };
+            Ok((opened, channel))
+        })
         .await
         .map_err(|_| "owner unavailable")?;
     let expected = match &opened.reply {
@@ -70,39 +84,87 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
         return Ok(());
     };
     loop {
-        // The event receiver itself is the transport's liveness token. Closing
-        // the socket invalidates it even if the SQLite queue is saturated.
-        let response = tokio::select! {
+        // Keep the Agent revocation and heartbeat path independent of standby.
+        // Select only cancellation-safe input operations. Process the chosen
+        // request to completion even when another notification arrives.
+        let frame = tokio::select! {
             biased;
             pending = &mut event => {
                 if let Ok(body) = pending {
                     send(&mut socket, Message { request_id: None, body }).await?;
                 }
                 break
-            }
-            reply = heartbeat(&db, &mut socket, direction, expected) => reply?,
+            },
+            pending = async {
+                match channel.as_mut() {
+                    Some(c) => c.events.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(revoked) = pending else { break };
+                let message = route::Message {
+                    request_id: None,
+                    body: route::Body::Revoked(revoked),
+                };
+                let channel = channel.as_mut().ok_or("invalid standby")?;
+                let reply = routes::Reply { message, gate: None };
+                routes::send(&mut socket, channel, route::Direction::AgentDown, reply).await?;
+                continue
+            },
+            frame = socket.next() => frame,
         };
-        send(&mut socket, response).await?;
+        let raw = match frame {
+            Some(Ok(Frame::Text(text))) => text,
+            Some(Ok(Frame::Ping(_))) => {
+                timeout(TIMEOUT, socket.flush()).await??;
+                continue;
+            }
+            Some(Ok(Frame::Pong(_))) => continue,
+            _ => break,
+        };
+        let Some(control) = expected else {
+            return Err("invalid state".into());
+        };
+        let request = if channel.is_some() {
+            route::decode_control(route::Direction::AgentUp, raw.as_bytes())?
+        } else {
+            ControlFrame::Agent(decode(direction, raw.as_bytes())?)
+        };
+        match request {
+            ControlFrame::Agent(message) => {
+                let Body::Heartbeat(heartbeat) = message.body else {
+                    return Err("invalid state".into());
+                };
+                let body = db
+                    .coordinated(move |_, _, registry| {
+                        Ok(registry.agents.heartbeat(control, heartbeat))
+                    })
+                    .await
+                    .map_err(|_| "owner unavailable")?;
+                send(
+                    &mut socket,
+                    Message {
+                        request_id: message.request_id,
+                        body,
+                    },
+                )
+                .await?;
+            }
+            ControlFrame::Route(message) => {
+                let reply = db
+                    .coordinated(move |tx, _, registry| {
+                        registry
+                            .routes
+                            .agent(tx, &mut registry.agents, control, message)
+                    })
+                    .await
+                    .map_err(|_| "owner unavailable")?;
+                if let Some(reply) = reply {
+                    let channel = channel.as_mut().ok_or("invalid standby")?;
+                    routes::send(&mut socket, channel, route::Direction::AgentDown, reply).await?;
+                }
+            }
+        }
     }
     Ok(())
-}
-
-async fn heartbeat(
-    db: &Store,
-    socket: &mut Socket,
-    direction: Direction,
-    expected: Option<dn7_protocol::agent::v1::Control>,
-) -> Result<Message> {
-    let message = next(socket, direction).await?;
-    let (Some(control), Body::Heartbeat(heartbeat)) = (expected, message.body) else {
-        return Err("invalid state".into());
-    };
-    let body = db
-        .coordinated(move |_, _, registry| Ok(registry.agents.heartbeat(control, heartbeat)))
-        .await
-        .map_err(|_| "owner unavailable")?;
-    Ok(Message {
-        request_id: message.request_id,
-        body,
-    })
 }

@@ -1,0 +1,68 @@
+# 本机 Agent 待命
+
+[English](routes.md) · **简体中文** · [Agent 配对](agents.zh-CN.md) · [Route V1](https://github.com/Digital-Network-7/DN7-Core/blob/da2a7755dfe41e9ff8b3ecaaab4f2d6018ce80e47526023ae3501bd47d46d83e/contracts/route/v1/README.zh-CN.md)
+
+Server 可以核对已配对的 Agent 是否到达获准的本机 Relay。确认后的待命连接只承载存活检查，不授予 SSH 连接、端口转发、文件操作或数据转发权限。Agent 的普通在线状态独立于 Relay 的可用性。
+
+## 配置三端
+
+先完成[本机 Agent 配置](agents.zh-CN.md)。省略 `--routes-dir` 时维持原 Agent V1 解码流程。开启待命还需要 `--agent-dir`。每种角色使用仓库外独立的 `0700` 目录。Server 在自己的待命目录中读取以下文件。
+
+| 文件 | 内容 |
+| --- | --- |
+| `control-ca.der` | Relay 控制连接专用 CA |
+| `control.der` 与 `control.key` | 带 ServerAuth 和监听 IP SAN 的 Server 叶证书，以及权限为 `0600` 的 PKCS#8 DER 私钥 |
+| `instance.der` | 获准 Relay 实例的确切 ClientAuth 叶证书 |
+| `routes.json` | 本机端点、UUIDv4 标识与批准的一对一安装映射 |
+
+Agent 注册、Relay 控制和待命分别预配独立的信任根、密钥对和端点。Relay 端登记待命客户端证书与对应的 `peer_id`，Server 仅持有引用。签发私钥及其他角色的私钥不应放入运行目录。即使多个角色共用逻辑 Relay ID，也要为待命实例分配独立的新 ID。所有获准的安装都必须已在 `agent.json` 中列出。
+
+```json
+{
+  "control": "127.0.0.1:18446",
+  "standby": "127.0.0.1:17446",
+  "relay_id": "7bb9f7c1-6032-4947-9ed7-000000000101",
+  "instance_id": "7bb9f7c1-6032-4947-9ed7-000000000102",
+  "peers": [
+    {
+      "installation_id": "7bb9f7c1-6032-4947-9ed7-000000000015",
+      "peer_id": "7bb9f7c1-6032-4947-9ed7-000000000104"
+    }
+  ]
+}
+```
+
+```sh
+cargo run --frozen -- --data-dir .local \
+  --agent-dir /path/to/private/server \
+  --routes-dir /path/to/private/server-routes
+```
+
+Relay 在 `/relay/v1/routes` 认证。下发的待命地址使用 WSS、回环 IP 字面量、明确端口和精确的 `/agent/v1/standby` 路径。HTTP/1.1 升级不得携带浏览器凭据、Origin、扩展、子协议或查询参数。控制消息仅允许不超过 16 KiB 的 UTF-8 文本。Relay 控制连接应在 30 秒空闲期限内主动发送 ping。禁止记录票据、挑战或原始帧。
+
+## 浏览器状态
+
+使用当前[同源登录](api.zh-CN.md#账户)请求 `GET /api/v1/agent/routes`。成功时返回 HTTP 200，列出当前账户尚未撤销的绑定。
+
+```json
+{
+  "items": [
+    {
+      "device_id": "7bb9f7c1-6032-4947-9ed7-000000000010",
+      "agent_id": "7bb9f7c1-6032-4947-9ed7-000000000011",
+      "ready": true
+    }
+  ]
+}
+```
+
+用两个标识共同匹配 `GET /api/v1/agent/devices` 的记录。只有在线信息和匹配的待命信息都有效时才显示已待命。离线、缺失、获取失败或过期一律视作不可用。未开启待命时，已有绑定均返回 `ready: false`。替换安装只会沿用设备 ID。操作后应同步刷新两个视图，登录切换时清空旧快照。浏览器无法选择 Relay 或兑换票据。
+
+## 授权与异常处理
+
+1. Agent 每次启动都先向 Server 注册，再通过已认证的原控制连接申请分配。Server 核对当前在线绑定、账户、运维映射和 Relay 控制连接代次。同一安装同时最多保留一项待命分配。拒绝时通知 Agent 等待五秒。
+2. 唯一的 SQLite 写入进程先提交新路由 ID 和该安装严格递增的 64 位无符号代次。Relay 核验待命对端后，只能兑换一次十秒有效的匹配票据。Agent 必须在原注册连接上确认随后生成的十秒挑战，Server 才会报告待命就绪。
+3. 两侧独立续租，租期各自最长 60 秒，序号各自从 1 开始。续租无法延长另一侧的期限，也不能替代 Agent 心跳。Server 同时约束两端证书期限、单调计时和 UTC 时间范围。尚未开始写入的成功回复失效时，仅拒绝该项请求。写入中途失效则关闭连接。
+4. 断连、替换、到期、所有者撤销和账户暂停均会终止受影响的待命。主动释放或丢失通知也会停止对应代次。新 Relay 控制连接会终止上一代全部分配。重启后所有路由关闭，保留各安装最后签发的代次。事务失败将关闭活动授权。持久化记录不含票据、挑战或可恢复凭据。
+
+完成 [Core 准备步骤](../README.zh-CN.md#启动)后，运行 `cargo test --frozen routes` 验证身份隔离、重放、过期、回滚、重连和阻塞写入。测试端点均在本机。

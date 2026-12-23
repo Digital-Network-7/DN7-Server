@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_administration.sql"),
     include_str!("../migrations/0005_transfers.sql"),
     include_str!("../migrations/0006_memberships.sql"),
+    include_str!("../migrations/0007_routes.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -28,17 +29,21 @@ pub(crate) struct Registry {
     pub(crate) terminals: terminal::Registry,
     pub(crate) agents: agent::Registry,
     pub(crate) transfers: transfer::Registry,
+    pub(crate) routes: crate::routes::Registry,
     pub(crate) plans: crate::membership::Catalog,
 }
 use std::time::Instant;
 impl Registry {
     fn needs_maintenance(&self) -> bool {
-        self.terminals.needs_maintenance() || self.transfers.needs_maintenance()
+        self.terminals.needs_maintenance()
+            || self.transfers.needs_maintenance()
+            || self.routes.needs_maintenance()
     }
     fn maintain(&mut self, tx: &Transaction<'_>) -> Result<()> {
         let wall = wall()?;
         self.terminals.maintain(tx, wall, Instant::now())?;
-        self.transfers.maintain(tx, wall, Instant::now())
+        self.transfers.maintain(tx, wall, Instant::now())?;
+        self.routes.maintain(tx, &mut self.agents)
     }
 }
 
@@ -65,6 +70,7 @@ impl Store {
                 terminals: terminal::Registry::dormant()?,
                 agents: agent::Registry::new(Default::default()),
                 transfers: transfer::Registry::dormant()?,
+                routes: crate::routes::Registry::default(),
                 plans: crate::membership::Catalog::load(dir)?,
             },
         )
@@ -79,6 +85,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         registry.terminals.reset(&tx)?;
         registry.transfers.reset(&tx, wall()?)?;
+        registry.routes.reset(&tx)?;
         crate::membership::observe(&tx, wall()?)?;
         // No operator credential outlives this authority process.
         tx.execute("DELETE FROM admin_sessions", [])?;
@@ -143,6 +150,7 @@ impl Store {
                     tx.commit()?;
                     registry.terminals.committed();
                     registry.transfers.committed();
+                    registry.routes.committed();
                     if registry.terminals.failed() || registry.transfers.failed() {
                         // Each overflow closes only the affected channel.
                         // Recover it before this operation runs.
@@ -165,6 +173,7 @@ impl Store {
                 }
                 tx.commit()?;
                 registry.agents.committed();
+                registry.routes.committed();
                 registry.terminals.committed();
                 registry.transfers.committed();
                 Ok(result)
@@ -175,6 +184,7 @@ impl Store {
                 registry.terminals.fence();
                 registry.agents.fence();
                 registry.transfers.fence();
+                registry.routes.fence();
             }
             drop(authority);
             let _ = done.send(outcome);

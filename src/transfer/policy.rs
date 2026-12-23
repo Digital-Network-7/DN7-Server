@@ -56,6 +56,7 @@ pub(super) struct Approval {
 pub(super) struct Policy {
     pub relay_id: RelayId,
     pub instance_id: String,
+    pub addresses: [SocketAddr; 2],
     pub origin: String,
     pub bindings: Vec<Approval>,
     pub validity: Validity,
@@ -186,6 +187,7 @@ pub(crate) fn load(
     let policy = Policy {
         relay_id: config.relay_id,
         instance_id: config.instance_id,
+        addresses,
         origin: format!("https://{}", config.data),
         bindings,
         validity,
