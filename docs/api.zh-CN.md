@@ -75,3 +75,5 @@
 [接口测试](../tests/api.rs)覆盖账户隔离及并发编辑。[进程重启测试](../tests/process.rs)使用独立进程与临时数据。
 
 终端授权沿用相同的账户 Cookie 和 CSRF 校验，另需遵循[终端接口](terminals.zh-CN.md)中的操作键及版本检查。
+
+[Agent 配对与状态](agents.zh-CN.md)沿用同一套浏览器登录。只有发起预览的那次登录可以确认该配对。

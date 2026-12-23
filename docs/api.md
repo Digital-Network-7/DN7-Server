@@ -75,3 +75,5 @@ The application returns `{"error":{"code":"invalid_input"}}` for validation fail
 The API tests cover [account isolation and concurrent edits](../tests/api.rs). The [restart test](../tests/process.rs) uses a standalone process with temporary state.
 
 Terminal authorization uses the same account cookie and CSRF checks. See the [terminal API](terminals.md) for the additional operation key and version checks.
+
+[Agent pairing and status](agents.md) use the same browser login. Approval is bound to the particular login that viewed the preview.

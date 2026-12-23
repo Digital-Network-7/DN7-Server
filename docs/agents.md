@@ -1,0 +1,54 @@
+# Agent control for a local test environment
+
+**English** · [简体中文](agents.zh-CN.md) · [Browser API](api.md) · [Agent V1 and fixtures](https://github.com/Digital-Network-7/DN7-Core/blob/b3310a670f03ea0d3e3880190c32f097838a3177526867d751cb9a85af41bfd3/contracts/agent/v1/README.md)
+
+Start with a test account and test devices. Registration lets an owner see liveness and optional metrics. SSH host records, Relay routing, terminal grants and billing remain independent. This setup uses pre-provisioned local certificates. Remote enrollment, credential issuance and automatic routing still require separate work.
+
+## Operator setup
+
+Agent control is off by default. Create a dedicated directory with mode `0700` outside the repository. Keep browser, Server, Relay and Agent secrets in separate locations. Each slot identifies one installation, with a fresh canonical UUIDv4. A control listener accepts 1–128 distinct slots. Example `agent.json` follows.
+
+```json
+{
+  "listen": "127.0.0.1:18444",
+  "installations": ["7bb9f7c1-6032-4947-9ed7-000000000015"]
+}
+```
+
+| File | Purpose |
+| --- | --- |
+| `agent-ca.der` | Dedicated trust root for Agent clients |
+| `server.der`, `server.key` | Server certificate with a loopback IP SAN and the matching PKCS#8 DER private key, mode `0600` |
+| `<slot>.enrollment.der` | Public client leaf for the enrollment socket |
+| `<slot>.control.der` | Public client leaf for the control socket |
+
+Issue distinct keys for every role, slot and listener. Use independent trust roots for Relay and Agent. Only the Agent holds the two client private keys. Keep the issuer private key out of both runtime directories. Run the [setup commands](../README.md#run) first, then start Server with its own directory.
+
+```sh
+cargo run --frozen -- --data-dir .local --agent-dir /path/to/private/server
+```
+
+Both endpoints use mTLS and an exact HTTP/1.1 WebSocket upgrade on the configured loopback authority. Use `/agent/v1/enrollment` and `/agent/v1/control` with their respective pinned leaf certificates. Omit browser credentials, Origin, query strings, extensions and subprotocols. The handshake and first request each have five seconds. Use UTF-8 text messages up to 16 KiB including reassembled fragments.
+
+## Browser API
+
+All paths below are relative to `/api/v1/agent`. Use the [authenticated same-origin session](api.md#account), including its CSRF header for POST. POST bodies and responses use complete [Agent V1 owner envelopes](https://github.com/Digital-Network-7/DN7-Core/blob/b3310a670f03ea0d3e3880190c32f097838a3177526867d751cb9a85af41bfd3/contracts/agent/v1/README.md) with a fresh request ID and the expected response type. Keep pairing codes, preview IDs and payloads out of logs.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /devices` | Returns `enabled` and `items`. Each owned installation has `device_id`, `agent_id`, `device_name`, `online` and optional `metrics`. |
+| `POST /pairing/preview` | Send `pairing.preview` with an eight-digit string. For replacement, include the current pair of device and installation IDs in `replace`. |
+| `POST /pairing/confirm` | Send `pairing.confirm` with both reviewed IDs and `confirm: true`. Consume the challenge once in the same browser login. |
+| `POST /revoke` | Send `agent.revoke` with the exact `device_id` and `agent_id`. Revocation stays available even if the Agent listener is disabled. |
+
+On the device, send `pairing.start` and keep that socket open. A code lasts at most five minutes and a preview at most 90 seconds. Each minute allows eight lookups per account and 120 globally. Compare the full pairing ID and displayed device name on both screens. Show any existing installation that will be replaced and require a separate confirmation.
+
+HTTP 200 indicates success. An owner denial, conflict or rate limit returns `owner.error` with 403, 409 or 429. Honor `retry_after_ms` on busy responses. Malformed or mismatched envelopes, authentication failures, CSRF failures and service errors use the [ordinary HTTP error body](api.md). After an interrupted confirmation, refresh the device list before taking another action.
+
+## Guarantees and recovery
+
+- Confirmation, replacement and revocation share the authorization transaction. Server sends `pairing.bound` and `agent.revoked` after commit. Replacement retains the logical device ID and creates a new Agent ID. A retired slot and either of its keys cannot enroll again.
+- Send `agent.register` on a fresh control connection for each boot or reconnect. A new registration supersedes the old connection. Only fresh, increasing heartbeat sequences on the current channel extend presence. A disconnect or three missed 30-second intervals makes the device offline. Server also caps the connection by the client, Server and CA certificate lifetimes using wall and monotonic clocks. A restart clears all online state and metrics.
+- Server stores only durable binding records, credential fingerprints, internal login generations and rate counters for this feature. Codes, previews and samples expire in memory. If the device misses the committed binding notice, revoke the abandoned installation and provision a fresh slot. Production recovery automation remains open.
+
+Run `cargo test --frozen --test api -- agent::` for [real local mTLS, recovery and rollback tests](../tests/agent/mod.rs).
