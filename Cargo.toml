@@ -22,6 +22,7 @@ tokio-tungstenite = "0.28"
 argon2 = { version = "0.5.3", features = ["zeroize"] }
 axum = "0.8"
 base64 = "0.22"
+icu_properties = "2.4"
 idna = "1"
 libc = "0.2"
 ring = "0.17"

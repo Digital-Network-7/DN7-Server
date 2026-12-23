@@ -6,9 +6,9 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-DN7 Server is the DN7 control plane. You can register locally, sign in, and manage SSH hosts and identity metadata from the same-origin [Web App](https://github.com/Digital-Network-7/DN7-WebApp). Accounts, browser sessions and saved records survive restarts.
+DN7 Server is the DN7 control plane. You can register locally, sign in, and manage SSH hosts, identity metadata and [personal snippets](docs/api.md#personal-snippets) from the same-origin [Web App](https://github.com/Digital-Network-7/DN7-WebApp). Accounts, browser sessions and saved records survive restarts.
 
-**Local integration stage.** Sign-up treats an email address as an account name. Email ownership verification is pending, so use test accounts. Identities contain a label, username and authentication type. The service rejects SSH passwords and keys. An operator can enable [Core V1 terminal grants](docs/terminals.md) for explicitly approved devices on one local Relay. A separate [Agent control listener](docs/agents.md) supports pairing, replacement, liveness and revocation for explicitly provisioned local installations. The [standby listener](docs/routes.md) verifies that an Agent reached its assigned Relay. The optional [file listener](docs/transfers.md) authorizes individual list, download and upload tasks on an independently approved local Relay. The Server only handles control messages.
+**Local integration stage.** Sign-up treats an email address as an account name. Email ownership verification is pending, so use test accounts. Identities contain a label, username and authentication type. Identity records reject SSH passwords and keys. Keep all secrets out of snippets. An operator can enable [Core V1 terminal grants](docs/terminals.md) for explicitly approved devices on one local Relay. A separate [Agent control listener](docs/agents.md) supports pairing, replacement, liveness and revocation for explicitly provisioned local installations. The [standby listener](docs/routes.md) verifies that an Agent reached its assigned Relay. The optional [file listener](docs/transfers.md) authorizes individual list, download and upload tasks on an independently approved local Relay. The Server only handles control messages.
 
 ## Run
 

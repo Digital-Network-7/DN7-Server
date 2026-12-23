@@ -57,6 +57,21 @@ Both `/identities` and `/devices` require sign-in. Use these request shapes for 
 
 Replace `devices` with `identities` for the same operations. The server adds `id` and a numeric `version`, starting at 1. Omit them from input. PUT and DELETE require the exact current tag, such as `If-Match: "1"`. On 412, reload and resolve the conflict before resubmitting. Cursors do not establish a snapshot across requests.
 
+## Personal snippets
+
+Use `/snippets` with the same five inventory operations, account isolation, pagination and ETags. The server supports up to 500 snippets per account. Only new records can return HTTP 409 with `snippet_limit`. Existing entries can still be edited or removed at capacity.
+
+```json
+{
+  "name": "Working directory",
+  "command": "pwd"
+}
+```
+
+A trimmed name contains 1–80 Unicode characters. The command is a single line of up to 2,048 UTF-8 bytes with at least one non-whitespace character. Its original spacing and spelling are preserved. Both fields reject Unicode control and format characters, line and paragraph separators, and default ignorable code points.
+
+Server stores the text as readable account data. Keep passwords, keys and tokens out of snippets, logs and analytics. Saving or retrieving never runs or expands the text. There is no execution endpoint. A client must let the user review the exact text and destination before sending anything to a terminal.
+
 ## Errors
 
 The application returns `{"error":{"code":"invalid_input"}}` for validation failures. A timeout or proxy error may have no JSON body. Reconcile state before repeating a write with an unknown outcome.
@@ -67,7 +82,7 @@ The application returns `{"error":{"code":"invalid_input"}}` for validation fail
 | 401 | `unauthorized`, `invalid_credentials` |
 | 403 | `origin_denied`, `csrf_invalid` |
 | 404, 405 | `not_found`, `method_not_allowed` |
-| 409 | `email_taken`, `invalid_identity`, `identity_in_use` |
+| 409 | `email_taken`, `invalid_identity`, `identity_in_use`, `snippet_limit` |
 | 412, 428 | `version_conflict`, `precondition_required` |
 | 413, 415 | `payload_too_large`, `unsupported_media_type` |
 | 429, 503 | `rate_limited`, `unavailable` |

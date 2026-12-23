@@ -16,6 +16,7 @@ mod membership;
 mod passwords;
 mod routes;
 mod session;
+mod snippets;
 mod store;
 mod terminal;
 mod transfer;
@@ -139,6 +140,16 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
         .route("/api/v1/auth/login", post(account::login))
         .route("/api/v1/auth/me", get(account::me))
         .route("/api/v1/auth/logout", post(account::logout))
+        .route(
+            "/api/v1/snippets",
+            get(inventory::list::<snippets::Snippet>).post(inventory::create::<snippets::Snippet>),
+        )
+        .route(
+            "/api/v1/snippets/{id}",
+            get(inventory::get::<snippets::Snippet>)
+                .put(inventory::update::<snippets::Snippet>)
+                .delete(inventory::delete::<snippets::Snippet>),
+        )
         .route(
             "/api/v1/devices",
             get(inventory::list::<inventory::Device>).post(inventory::create::<inventory::Device>),

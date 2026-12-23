@@ -57,6 +57,21 @@
 
 将 `devices` 替换为 `identities` 即可对身份执行相同操作。响应会增加 `id` 和从 1 开始的数值型 `version`，提交时省略这两个字段。PUT 和 DELETE 需要提供当前标签，例如 `If-Match: "1"`。收到 412 后重新加载，在解决冲突后再提交。分页游标不保证跨请求的快照一致性。
 
+## 个人快捷指令
+
+`/snippets` 沿用资产接口的五种操作、账户隔离、分页与 ETag。每个账户最多保存 500 条快捷指令。只有新增时可能收到 HTTP 409 与 `snippet_limit`。达到上限后仍可编辑和删除已有记录。
+
+```json
+{
+  "name": "Working directory",
+  "command": "pwd"
+}
+```
+
+名称去除首尾空白后为 1 至 80 个 Unicode 字符。指令限单行，最多 2,048 个 UTF-8 字节，必须包含非空白字符。服务端原样保留空格和拼写。两个字段均拒绝 Unicode 控制字符与格式字符、行或段落分隔符、默认可忽略码点。
+
+Server 以可读文本存储这些账户数据。请勿在快捷指令、日志或统计系统中保存密码、密钥或令牌。保存和读取不会执行指令或展开变量，也没有执行接口。客户端必须允许用户在发送到终端之前核对完整文本与目标。
+
 ## 错误
 
 参数错误返回 `{"error":{"code":"invalid_input"}}`。超时或代理错误时可能没有 JSON 响应。写入结果未知时先核对现状。
@@ -67,7 +82,7 @@
 | 401 | `unauthorized`, `invalid_credentials` |
 | 403 | `origin_denied`, `csrf_invalid` |
 | 404, 405 | `not_found`, `method_not_allowed` |
-| 409 | `email_taken`, `invalid_identity`, `identity_in_use` |
+| 409 | `email_taken`, `invalid_identity`, `identity_in_use`, `snippet_limit` |
 | 412, 428 | `version_conflict`, `precondition_required` |
 | 413, 415 | `payload_too_large`, `unsupported_media_type` |
 | 429, 503 | `rate_limited`, `unavailable` |

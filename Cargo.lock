@@ -367,6 +367,7 @@ dependencies = [
  "base64",
  "dn7-protocol",
  "futures-util",
+ "icu_properties",
  "idna",
  "libc",
  "rcgen",
