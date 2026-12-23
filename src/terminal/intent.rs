@@ -318,7 +318,7 @@ mod tests {
 
     fn start(now: Instant) -> (Live, Issued, hmac::Key) {
         let request = http::decode_request(include_bytes!(
-            "../../.deps/DN7-Core/contracts/v1/fixtures/valid/request/create.json"
+            "../../.deps/DN7-Core-agent-v1/contracts/v1/fixtures/valid/request/create.json"
         ))
         .unwrap();
         let account = AccountId::try_from(Uuid::new_v4()).unwrap();
