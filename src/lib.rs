@@ -7,6 +7,7 @@ mod account;
 mod admin;
 pub use admin::provision_operator;
 mod agent;
+mod assignment;
 mod control;
 mod error;
 mod inventory;
@@ -14,6 +15,7 @@ mod passwords;
 mod session;
 mod store;
 mod terminal;
+mod transfer;
 pub use control::Controller;
 mod transport;
 mod validation;
@@ -42,6 +44,8 @@ pub enum StartupError {
     Passwords,
     /// Relay mappings, trust material or the dedicated listener failed validation.
     Relay,
+    /// Independent file listener, credentials or operator policy are invalid.
+    Transfer,
     /// Private Agent listener or its installation credentials were rejected.
     Agent,
     /// Operator configuration, credentials or private endpoint are invalid.
@@ -83,8 +87,20 @@ pub async fn control_plane_with_agents(
     relay: Option<&Path>,
     agents: Option<&Path>,
 ) -> Result<(Router, Controller), StartupError> {
+    control_plane_with_transfers(data, origin, relay, agents, None).await
+}
+
+/// Open the local authority with independently enabled terminal, Agent and
+/// file listeners. Enabling a terminal does not authorize any file access.
+pub async fn control_plane_with_transfers(
+    data: &Path,
+    origin: &str,
+    relay: Option<&Path>,
+    agents: Option<&Path>,
+    files: Option<&Path>,
+) -> Result<(Router, Controller), StartupError> {
     let browser = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
-    let service = Controller::open(data, origin, relay, agents).await?;
+    let service = Controller::open(data, origin, relay, agents, files).await?;
     Ok((router(browser, service.store())?, service))
 }
 
@@ -96,6 +112,7 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
     };
     let routes = Router::new()
         .merge(terminal::routes())
+        .merge(transfer::routes())
         .merge(agent::routes())
         .route("/api/v1/auth/register", post(account::register))
         .route("/api/v1/auth/login", post(account::login))

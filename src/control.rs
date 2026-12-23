@@ -1,9 +1,9 @@
-//! The two private listeners share durable authorization and a maintenance
+//! Private listeners share durable authorization and a maintenance
 //! loop. They use distinct CAs, keys, peer identities and protocol codecs.
 use crate::{
     StartupError, agent,
     store::{Registry, Store},
-    terminal,
+    terminal, transfer,
     transport::Keys,
 };
 use std::{io, path::Path, time::Duration};
@@ -18,6 +18,7 @@ pub struct Controller {
     browser: String,
     relay: Option<(TcpListener, terminal::Transport)>,
     agents: Option<(TcpListener, agent::Transport)>,
+    files: Option<(TcpListener, transfer::Transport)>,
 }
 
 impl Controller {
@@ -26,6 +27,7 @@ impl Controller {
         origin: &str,
         relay: Option<&Path>,
         agents: Option<&Path>,
+        files: Option<&Path>,
     ) -> Result<Self, StartupError> {
         let mut keys = Keys::default();
         let (terminals, relay) = match relay {
@@ -53,8 +55,23 @@ impl Controller {
                 (policy, Some((bind, endpoint)))
             }
         };
+        let (transfers, files) = match files {
+            None => (
+                transfer::Registry::dormant().map_err(|_| StartupError::Transfer)?,
+                None,
+            ),
+            Some(path) => {
+                let (registry, endpoint) = transfer::load(path, origin, &terminals, &mut keys)
+                    .map_err(|_| StartupError::Transfer)?;
+                let listener = TcpListener::bind(endpoint.address)
+                    .await
+                    .map_err(|_| StartupError::Transfer)?;
+                (registry, Some((listener, endpoint)))
+            }
+        };
         let registry = Registry {
             terminals,
+            transfers,
             agents: agent::Registry::new(policy),
         };
         let db = Store::with_registry(dir, registry).map_err(|_| StartupError::Storage)?;
@@ -62,6 +79,7 @@ impl Controller {
             db,
             relay,
             agents,
+            files,
             browser: origin.to_string(),
         })
     }
@@ -73,9 +91,9 @@ impl Controller {
         self.db.clone()
     }
 
-    /// Stop the HTTP listener if either configured service or maintenance fails.
+    /// Stop the HTTP listener if any configured service or maintenance fails.
     pub async fn run(self) -> io::Result<()> {
-        if self.relay.is_none() && self.agents.is_none() {
+        if self.relay.is_none() && self.agents.is_none() && self.files.is_none() {
             return std::future::pending().await;
         }
         tokio::select! {
@@ -91,6 +109,12 @@ impl Controller {
                     None => std::future::pending().await,
                 }
             } => result,
+            result=async{
+                match self.files{
+                    Some((listener,transport))=>transfer::run(self.db.clone(),listener,transport).await,
+                    None=>std::future::pending().await,
+                }
+            }=>result,
             result = maintain(&self.db) => result,
         }
     }

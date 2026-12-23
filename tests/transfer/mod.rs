@@ -1,0 +1,400 @@
+//! Independent loopback mTLS WebSocket peers, real account and inventory
+//! transactions, native Core requests and the durable file task journal.
+use super::transport::{self, Socket};
+use super::*;
+use dn7_protocol::{
+    transfer::v1::{
+        self, Body as Control, Direction, Grant, Issued, Message, Operation, Phase, Redeem, Renew,
+        Report, Status, TransferId,
+    },
+    types::{ByteCount, SequenceNumber},
+};
+use futures_util::{SinkExt, StreamExt};
+use std::{
+    net::{SocketAddr, TcpListener},
+    os::unix::fs::DirBuilderExt,
+    time::Duration,
+};
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::Message as Frame;
+
+const WAIT: Duration = Duration::from_secs(3);
+const HTTPS: &str = "https://localhost:5173";
+
+fn secure(mut builder: Builder) -> Builder {
+    builder
+        .headers_mut()
+        .unwrap()
+        .insert(header::ORIGIN, HTTPS.parse().unwrap());
+    builder
+}
+
+struct Files {
+    dir: Data,
+    identity: TlsConnector,
+    stranger: TlsConnector,
+    control: SocketAddr,
+    config: Value,
+}
+impl Files {
+    fn new(mut binding: Value, operations: Value) -> Self {
+        let dir = Data::new();
+        fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+        let ca = transport::authority(&dir, "control-ca.der", "control");
+        let identity = transport::client(&ca, Some(dir.0.join("instance.der")));
+        let stranger = transport::client(&ca, None);
+        let control = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        binding["operations"] = operations;
+        binding["root_ref"] = json!("home");
+        binding["max_bytes"] = json!("10485760");
+        let config = json!({"control":control,"data":"127.0.0.1:17445","relay_id":Uuid::new_v4(),
+            "instance_id":Uuid::new_v4(),"bindings":[binding]});
+        fs::write(dir.0.join("transfer.json"), config.to_string()).unwrap();
+        Self {
+            dir,
+            identity,
+            stranger,
+            control,
+            config,
+        }
+    }
+    async fn launch(
+        &self,
+        data: &Data,
+    ) -> Result<(Router, dn7_server::Controller), dn7_server::StartupError> {
+        dn7_server::control_plane_with_transfers(&data.0, HTTPS, None, None, Some(&self.dir.0))
+            .await
+    }
+    async fn open(&self) -> Socket {
+        timeout(
+            WAIT,
+            transport::dial(self.control, &self.identity, v1::CONTROL_PATH),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+}
+
+struct Rig {
+    data: Data,
+    files: Files,
+    alice: Browser,
+    other: Browser,
+    app: Router,
+    admin: Option<Router>,
+    service: JoinHandle<std::io::Result<()>>,
+}
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.service.abort()
+    }
+}
+
+impl Rig {
+    async fn new() -> Self {
+        Self::build(json!(["list", "download", "upload"]), false).await
+    }
+    async fn build(operations: Value, managed: bool) -> Self {
+        let data = Data::new();
+        if managed {
+            super::admin::provision(&data, "lead", "administrator").await;
+        }
+        let app = data.router();
+        let (alice, binding) = transport::asset(&app, "127.0.0.1").await;
+        let other = register(&app, "other@example.invalid").await;
+        drop(app);
+        let files = Files::new(binding, operations);
+        let (app, controller) = files.launch(&data).await.unwrap();
+        let admin = if managed {
+            Some(super::admin::management(&controller).await)
+        } else {
+            None
+        };
+        let service = tokio::spawn(controller.run());
+        Self {
+            data,
+            files,
+            alice,
+            other,
+            app,
+            admin,
+            service,
+        }
+    }
+    fn binding(&self) -> &Value {
+        &self.files.config["bindings"][0]
+    }
+    fn request(&self, op: &str) -> Value {
+        let binding = self.binding();
+        let mut body = json!({"device_id":binding["device_id"],"identity_id":binding["identity_id"],
+            "operation":op,"path":"资料/report%20.log"});
+        if op == "list" {
+            body["path"] = json!("");
+        }
+        if op == "upload" {
+            body["upload_bytes"] = json!("19");
+        }
+        body
+    }
+    async fn capabilities(&self, user: &Browser) -> Value {
+        empty(
+            &self.app,
+            secure(user.request("GET", "transfers/capabilities")),
+            200,
+        )
+        .await
+        .value["items"]
+            .clone()
+    }
+    async fn online(&self) -> Socket {
+        let socket = self.files.open().await;
+        timeout(WAIT, async {
+            while self.capabilities(&self.alice).await == json!([]) {
+                sleep(Duration::from_millis(5)).await
+            }
+        })
+        .await
+        .unwrap();
+        socket
+    }
+    fn post(&self, user: &Browser, path: &str, key: Uuid) -> Builder {
+        secure(user.request("POST", path)).header("idempotency-key", key.to_string())
+    }
+    async fn create(&self, key: Uuid, request: Value) -> Issued {
+        let result = json_req(
+            &self.app,
+            self.post(&self.alice, "transfers", key),
+            request,
+            201,
+        )
+        .await;
+        v1::decode(&serde_json::to_vec(&result.value).unwrap()).unwrap()
+    }
+    async fn issue(&self, op: &str) -> Issued {
+        self.create(Uuid::new_v4(), self.request(op)).await
+    }
+    async fn status(&self, id: TransferId, method: &str) -> Status {
+        let reply = empty(
+            &self.app,
+            secure(self.alice.request(method, &format!("transfers/{id}"))),
+            200,
+        )
+        .await;
+        v1::decode(&serde_json::to_vec(&reply.value).unwrap()).unwrap()
+    }
+    async fn get(&self, id: TransferId) -> Status {
+        self.status(id, "GET").await
+    }
+    async fn cancel(&self, id: TransferId) -> Status {
+        self.status(id, "DELETE").await
+    }
+}
+
+fn packet(body: Control) -> Message {
+    Message {
+        request_id: Some(Uuid::new_v4().try_into().unwrap()),
+        body,
+    }
+}
+fn redeem(issued: &Issued) -> Message {
+    packet(Control::Redeem(Redeem {
+        transfer_id: issued.transfer_id,
+        operation: issued.operation,
+        ticket: issued.ticket.expose().parse().unwrap(),
+    }))
+}
+async fn write(socket: &mut Socket, message: &Message) {
+    let data = v1::encode_control(Direction::Up, message).unwrap();
+    socket
+        .send(Frame::text(String::from_utf8(data).unwrap()))
+        .await
+        .unwrap();
+}
+async fn read(socket: &mut Socket) -> Message {
+    let frame = timeout(WAIT, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Frame::Text(bytes) = frame else {
+        panic!("unexpected frame")
+    };
+    v1::decode_control(Direction::Down, bytes.as_bytes()).unwrap()
+}
+async fn exchange(socket: &mut Socket, request: &Message) -> Control {
+    write(socket, request).await;
+    let reply = read(socket).await;
+    assert!(reply.is_reply_to(request));
+    reply.body
+}
+async fn deny(socket: &mut Socket, request: &Message) {
+    assert!(matches!(
+        exchange(socket, request).await,
+        Control::Denied(_)
+    ))
+}
+async fn accept(socket: &mut Socket, issued: &Issued) -> Grant {
+    let Control::Granted(g) = exchange(socket, &redeem(issued)).await else {
+        panic!("grant rejected")
+    };
+    assert_eq!(g.root_ref, "home");
+    assert_eq!(g.budget_ref, "example-budget");
+    assert_eq!(g.device_version.get(), 1);
+    assert_eq!(g.identity_version.get(), 1);
+    assert_eq!(g.lease_ttl_ms.get(), 60_000);
+    g
+}
+fn progress(g: &Grant, sequence: u64, phase: Phase, bytes: u64) -> Message {
+    packet(Control::Report(Report {
+        transfer_id: g.transfer_id,
+        lease_id: g.lease_id,
+        sequence: SequenceNumber::new(sequence),
+        phase,
+        confirmed_bytes: ByteCount::new(bytes),
+        cleanup_pending: false,
+    }))
+}
+fn renewal(g: &Grant, sequence: u64) -> Message {
+    packet(Control::Renew(Renew {
+        transfer_id: g.transfer_id,
+        lease_id: g.lease_id,
+        renewal_sequence: SequenceNumber::new(sequence),
+    }))
+}
+async fn ack(socket: &mut Socket, message: &Message) {
+    assert!(matches!(
+        exchange(socket, message).await,
+        Control::Recorded(_)
+    ))
+}
+async fn streaming(socket: &mut Socket, rig: &Rig, op: &str) -> Grant {
+    let g = accept(socket, &rig.issue(op).await).await;
+    ack(socket, &progress(&g, 1, Phase::Streaming, 0)).await;
+    g
+}
+async fn revoked(socket: &mut Socket, g: &Grant) {
+    let message = read(socket).await;
+    assert!(message.request_id.is_none());
+    let Control::Revoked(event) = message.body else {
+        panic!("expected revocation")
+    };
+    assert_eq!(event.transfer_id, g.transfer_id);
+    assert_eq!(event.lease_id, g.lease_id);
+}
+
+#[tokio::test]
+async fn scoped_tls_admission_recovery_and_upload() {
+    let rig = Rig::new().await;
+    assert_eq!(rig.capabilities(&rig.alice).await, json!([]));
+    json_req(
+        &rig.app,
+        rig.post(&rig.alice, "transfers", Uuid::new_v4()),
+        rig.request("upload"),
+        503,
+    )
+    .await
+    .error("relay_unavailable");
+    assert!(
+        transport::dial(rig.files.control, &rig.files.stranger, v1::CONTROL_PATH)
+            .await
+            .is_err()
+    );
+    assert!(
+        transport::dial(rig.files.control, &rig.files.identity, "/relay/v1/control")
+            .await
+            .is_err()
+    );
+    let mut peer = rig.online().await;
+    let binding = rig.binding();
+    assert_eq!(
+        rig.capabilities(&rig.alice).await,
+        json!([{
+            "device_id":binding["device_id"],"identity_id":binding["identity_id"],
+            "device_version":1,"identity_version":1,"relay_origin":"https://127.0.0.1:17445",
+            "operations":["list","download","upload"],"max_bytes":"10485760"
+        }])
+    );
+    assert_eq!(rig.capabilities(&rig.other).await, json!([]));
+
+    let key = Uuid::new_v4();
+    let upload = rig.request("upload");
+    let issued = rig.create(key, upload.clone()).await;
+    assert_eq!(issued.operation, Operation::Upload);
+    assert_eq!(
+        issued.relay_url,
+        format!(
+            "https://127.0.0.1:17445/transfer/v1/upload/{}",
+            issued.transfer_id
+        )
+    );
+    let status = json_req(
+        &rig.app,
+        rig.post(&rig.alice, "transfers/status", key),
+        upload.clone(),
+        200,
+    )
+    .await;
+    assert_eq!(
+        status.value,
+        serde_json::to_value(rig.get(issued.transfer_id).await).unwrap()
+    );
+    assert!(status.value.get("ticket").is_none());
+    json_req(
+        &rig.app,
+        rig.post(&rig.alice, "transfers", key),
+        upload,
+        409,
+    )
+    .await
+    .error("operation_conflict");
+    json_req(
+        &rig.app,
+        rig.post(&rig.alice, "transfers/status", key),
+        rig.request("list"),
+        409,
+    )
+    .await
+    .error("operation_conflict");
+
+    let mut wrong = redeem(&issued);
+    if let Control::Redeem(r) = &mut wrong.body {
+        r.operation = Operation::Download
+    }
+    deny(&mut peer, &wrong).await;
+    let grant = accept(&mut peer, &issued).await;
+    deny(&mut peer, &redeem(&issued)).await;
+    assert_eq!(grant.path.as_str(), "资料/report%20.log");
+    assert_eq!(grant.max_bytes.get(), 19);
+    deny(&mut peer, &progress(&grant, 1, Phase::Committing, 19)).await;
+    let first = progress(&grant, 1, Phase::Streaming, 0);
+    ack(&mut peer, &first).await;
+    ack(&mut peer, &first).await;
+    deny(&mut peer, &progress(&grant, 1, Phase::Streaming, 1)).await;
+    deny(&mut peer, &progress(&grant, 3, Phase::Streaming, 5)).await;
+    deny(&mut peer, &progress(&grant, 2, Phase::Committing, 18)).await;
+    deny(&mut peer, &progress(&grant, 2, Phase::Succeeded, 19)).await;
+    let commit = progress(&grant, 2, Phase::Committing, 19);
+    ack(&mut peer, &commit).await;
+    assert_eq!(rig.get(grant.transfer_id).await.phase, Phase::Committing);
+    let complete = progress(&grant, 3, Phase::Succeeded, 19);
+    ack(&mut peer, &complete).await;
+    ack(&mut peer, &complete).await;
+    deny(&mut peer, &commit).await;
+    let result = rig.cancel(grant.transfer_id).await;
+    assert_eq!(result.phase, Phase::Succeeded);
+    assert_eq!(result.confirmed_bytes.get(), 19);
+    assert_eq!(result.sequence.get(), 3);
+    assert!(!result.cleanup_pending);
+}
+
+mod authorization;
+mod lifecycle;
+mod policy;

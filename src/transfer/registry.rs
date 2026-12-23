@@ -1,0 +1,365 @@
+//! Serialized owner of the single file control generation. A new channel
+//! invalidates every task belonging to the old one, even on the same peer.
+use super::{
+    CAPACITY,
+    journal::{self, Admission, Caller, Intent},
+    policy::Policy,
+    task::Task,
+};
+use crate::error::{Error, Result};
+use crate::transport::{Gate, Validity};
+use dn7_protocol::{
+    transfer::v1::{
+        Body, Denied, Interruption, Issued, Lease, Message, Operation, Outcome, Report, Status,
+        TransferId,
+    },
+    types::{ByteCount, DeviceId, IdentityId},
+};
+use ring::{hmac, rand::SystemRandom};
+use rusqlite::Transaction;
+use serde::Serialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Instant,
+};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+pub(crate) struct Registry {
+    policy: Option<Policy>,
+    key: hmac::Key,
+    base: Instant,
+    link: Option<Link>,
+    active: HashMap<TransferId, Task>,
+    // Only final receipts can outlive the active allocation. None of these
+    // acknowledge streaming, renewal or a commit intention.
+    receipts: VecDeque<(Report, Instant)>,
+    outbox: Vec<Lease>,
+    failed: bool,
+}
+struct Link {
+    epoch: Uuid,
+    events: mpsc::Sender<Lease>,
+    _stop: watch::Sender<()>,
+}
+pub(super) struct Channel {
+    pub validity: Validity,
+    pub epoch: Uuid,
+    pub events: mpsc::Receiver<Lease>,
+    pub stopped: watch::Receiver<()>,
+}
+pub(super) struct Reply {
+    pub message: Message,
+    pub gate: Option<Gate>,
+}
+#[derive(Serialize)]
+pub(super) struct Capability {
+    device_id: DeviceId,
+    device_version: i64,
+    identity_id: IdentityId,
+    identity_version: i64,
+    relay_origin: String,
+    operations: Vec<Operation>,
+    max_bytes: ByteCount,
+}
+
+impl Registry {
+    pub(crate) fn dormant() -> Result<Self> {
+        Self::new(None)
+    }
+    pub(super) fn new(policy: Option<Policy>) -> Result<Self> {
+        Ok(Self {
+            policy,
+            base: Instant::now(),
+            key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
+                .map_err(|_| Error::Unavailable)?,
+            link: None,
+            active: HashMap::new(),
+            receipts: VecDeque::new(),
+            outbox: Vec::new(),
+            failed: false,
+        })
+    }
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+    pub(crate) fn fence(&mut self) {
+        self.link = None;
+        self.active.clear();
+        self.outbox.clear();
+        self.receipts.clear();
+        self.failed = true;
+    }
+    pub(crate) fn reset(&mut self, tx: &Transaction<'_>, wall: i64) -> Result<()> {
+        self.fence();
+        journal::recover(tx, wall)?;
+        self.failed = false;
+        Ok(())
+    }
+    pub(super) fn connect(&mut self, tx: &Transaction<'_>, wall: i64) -> Result<Channel> {
+        if !self
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.validity.live(Instant::now()))
+        {
+            return Err(Error::RelayUnavailable);
+        }
+        self.reset(tx, wall)?;
+        let epoch = Uuid::new_v4();
+        let (send, events) = mpsc::channel(CAPACITY);
+        let (stop, stopped) = watch::channel(());
+        self.link = Some(Link {
+            epoch,
+            events: send,
+            _stop: stop,
+        });
+        Ok(Channel {
+            validity: self.policy.as_ref().ok_or(Error::Unavailable)?.validity,
+            epoch,
+            events,
+            stopped,
+        })
+    }
+    pub(super) fn disconnect(
+        &mut self,
+        tx: &Transaction<'_>,
+        wall: i64,
+        epoch: Uuid,
+    ) -> Result<()> {
+        if self.link.as_ref().is_some_and(|l| l.epoch == epoch) {
+            self.reset(tx, wall)?
+        }
+        Ok(())
+    }
+    fn live(&self, now: Instant) -> Option<(&Policy, &Link)> {
+        let (policy, link) = (self.policy.as_ref()?, self.link.as_ref()?);
+        (!self.failed && policy.validity.live(now) && !link.events.is_closed())
+            .then_some((policy, link))
+    }
+    pub(crate) fn needs_maintenance(&self) -> bool {
+        self.failed
+            || !self.active.is_empty()
+            || (self.link.is_some() && self.live(Instant::now()).is_none())
+    }
+    pub(crate) fn maintain(&mut self, tx: &Transaction<'_>, wall: i64, now: Instant) -> Result<()> {
+        if self.failed || (self.link.is_some() && self.live(now).is_none()) {
+            return self.reset(tx, wall);
+        }
+        if self.active.is_empty() {
+            return Ok(());
+        }
+        for id in journal::revoked(tx, wall)? {
+            self.interrupt(tx, id, Interruption::Cancel, wall)?;
+        }
+        let expired: Vec<_> = self
+            .active
+            .iter_mut()
+            .filter_map(|(id, task)| task.expired(self.base, now).then_some(*id))
+            .collect();
+        for id in expired {
+            self.interrupt(tx, id, Interruption::Lost, wall)?;
+        }
+        Ok(())
+    }
+
+    fn interrupt(
+        &mut self,
+        tx: &Transaction<'_>,
+        id: TransferId,
+        why: Interruption,
+        wall: i64,
+    ) -> Result<Status> {
+        let task = self.active.remove(&id).ok_or(Error::Unavailable)?;
+        let (status, event) = task.interrupt(why);
+        journal::save(tx, status, wall)?;
+        if let Some(lease) = event {
+            self.outbox.push(lease)
+        }
+        Ok(status)
+    }
+    /// An undeliverable revocation requires closing the entire generation.
+    /// The next operation recovers all interrupted rows before serving reads.
+    pub(crate) fn committed(&mut self) {
+        for event in std::mem::take(&mut self.outbox) {
+            if self
+                .link
+                .as_ref()
+                .is_none_or(|l| l.events.try_send(event).is_err())
+            {
+                self.fence();
+                break;
+            }
+        }
+    }
+    pub(super) fn cancel(
+        &mut self,
+        tx: &Transaction<'_>,
+        owner: &str,
+        id: TransferId,
+        wall: i64,
+    ) -> Result<Status> {
+        let status = journal::read(tx, owner, id)?;
+        if status.phase.stopped() {
+            return Ok(status);
+        }
+        self.interrupt(tx, id, Interruption::Cancel, wall)
+    }
+    pub(super) fn capabilities(
+        &self,
+        tx: &Transaction<'_>,
+        owner: &str,
+    ) -> Result<Vec<Capability>> {
+        let mut items = Vec::new();
+        if let Some((policy, _)) = self.live(Instant::now()) {
+            for approval in &policy.bindings {
+                let target = &approval.target;
+                if target.owner_id.to_string() == owner && target.current(tx)? {
+                    items.push(Capability {
+                        device_id: target.device_id,
+                        device_version: target.device_version,
+                        identity_id: target.identity_id,
+                        identity_version: target.identity_version,
+                        relay_origin: policy.origin.clone(),
+                        operations: approval.operations.clone(),
+                        max_bytes: approval.max_bytes,
+                    })
+                }
+            }
+        }
+        Ok(items)
+    }
+    pub(super) fn create(
+        &mut self,
+        tx: &Transaction<'_>,
+        caller: &Caller,
+        intent: Intent,
+        wall: i64,
+    ) -> Result<Issued> {
+        journal::check_new(tx, caller, &intent)?;
+        let (policy, link) = self.live(Instant::now()).ok_or(Error::RelayUnavailable)?;
+        let binding = policy
+            .bindings
+            .iter()
+            .find(|b| {
+                let target = &b.target;
+                target.owner_id.to_string() == caller.owner
+                    && target.device_id == intent.request.device_id
+                    && target.identity_id == intent.request.identity_id
+                    && b.operations.contains(&intent.request.operation)
+            })
+            .ok_or(Error::TransferDenied)?;
+        if !binding.target.current(tx)? {
+            return Err(Error::TransferDenied);
+        }
+        if self.active.len() >= CAPACITY {
+            return Err(Error::RelayUnavailable);
+        }
+        let (task, issued) = Task::issue(
+            &self.key,
+            binding,
+            &intent.request,
+            &policy.origin,
+            crate::assignment::window(tx, &caller.owner, caller.login, policy.validity)?,
+            Instant::now(),
+        )?;
+        journal::create(
+            tx,
+            Admission {
+                caller,
+                intent: &intent,
+                policy,
+                channel: link.epoch,
+                allocation: &task.grant,
+                status: task.status(),
+                wall,
+            },
+        )?;
+        self.active.insert(issued.transfer_id, task);
+        Ok(issued)
+    }
+
+    fn report(
+        &mut self,
+        tx: &Transaction<'_>,
+        report: Report,
+        wall: i64,
+        now: Instant,
+    ) -> Result<Option<ReplyBody>> {
+        let id = report.transfer_id;
+        let Some(task) = self.active.get_mut(&id) else {
+            // A Relay may retry a lost final ACK on the same live connection.
+            // A stopped task can never produce an ACK that authorizes more I/O.
+            return Ok(self
+                .receipts
+                .iter()
+                .any(|(last, until)| *last == report && now < *until)
+                .then_some((Body::Recorded(report), None)));
+        };
+        let Some(outcome) = task.record(report, self.base, now) else {
+            return Ok(None);
+        };
+        let status = task.status();
+        if outcome == Outcome::Applied {
+            journal::save(tx, status, wall)?
+        }
+        let gate = task.gate(self.base)?;
+        if status.phase.stopped() {
+            self.active.remove(&id);
+            if self.receipts.len() >= CAPACITY * 2 {
+                self.receipts.pop_front();
+            }
+            self.receipts.push_back((report, gate.until));
+            return Ok(Some((Body::Recorded(report), None)));
+        }
+        Ok(Some((Body::Recorded(report), Some(gate))))
+    }
+
+    pub(super) fn handle(
+        &mut self,
+        tx: &Transaction<'_>,
+        wall: i64,
+        epoch: Uuid,
+        request: Message,
+    ) -> Result<Reply> {
+        let now = Instant::now();
+        if self.live(now).is_none_or(|(_, link)| link.epoch != epoch) {
+            return Err(Error::RelayUnavailable);
+        }
+        let request_id = request.request_id.ok_or(Error::InvalidInput)?;
+        let (id, result) = match request.body {
+            Body::Redeem(r) => {
+                let id = r.transfer_id;
+                let result = if let Some(task) = self.active.get_mut(&id)
+                    && let Some(grant) = task.redeem(&self.key, r, self.base, now)
+                {
+                    journal::redeem(tx, &grant, wall)?;
+                    Some((Body::Granted(grant), Some(task.gate(self.base)?)))
+                } else {
+                    None
+                };
+                (id, result)
+            }
+            Body::Renew(r) => {
+                let result = if let Some(task) = self.active.get_mut(&r.transfer_id)
+                    && let Some(renewed) = task.renew(request_id, r, self.base, now)
+                {
+                    Some((Body::Renewed(renewed), Some(task.gate(self.base)?)))
+                } else {
+                    None
+                };
+                (r.transfer_id, result)
+            }
+            Body::Report(r) => (r.transfer_id, self.report(tx, r, wall, now)?),
+            _ => return Err(Error::InvalidInput),
+        };
+        let (body, gate) = result.unwrap_or((Body::Denied(Denied { transfer_id: id }), None));
+        Ok(Reply {
+            message: Message {
+                request_id: Some(request_id),
+                body,
+            },
+            gate,
+        })
+    }
+}
+type ReplyBody = (Body, Option<Gate>);

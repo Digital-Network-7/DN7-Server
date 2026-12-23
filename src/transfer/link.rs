@@ -1,0 +1,88 @@
+//! A separately pinned bidirectional channel. Commit and renewal replies
+//! remain tied to the active task while waiting to write to the socket.
+use super::{
+    policy::Transport,
+    registry::{Channel, Reply},
+};
+use crate::{
+    error::Error,
+    store::Store,
+    transport::{LinkResult as Result, Socket},
+};
+use dn7_protocol::transfer::v1::{self, Body, Direction, Message};
+use futures_util::{SinkExt, StreamExt};
+use std::{io, sync::Arc, time::Duration};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::{Instant, sleep_until, timeout},
+};
+use tokio_tungstenite::tungstenite::Message as Frame;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(30);
+
+pub(crate) async fn run(db: Store, listener: TcpListener, transport: Transport) -> io::Result<()> {
+    transport.run(db, listener, 8, connection).await
+}
+
+fn store_error(_: Error) -> &'static str {
+    "file authorization channel closed"
+}
+
+async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
+    let (socket, ()) = timeout(TIMEOUT, transport.accept(io, v1::MAX_BYTES)).await??;
+    let channel = db
+        .coordinated(|tx, wall, registry| registry.transfers.connect(tx, wall))
+        .await
+        .map_err(store_error)?;
+    let epoch = channel.epoch;
+    let result = serve(&db, channel, socket).await;
+    db.coordinated(move |tx, wall, registry| registry.transfers.disconnect(tx, wall, epoch))
+        .await
+        .map_err(store_error)?;
+    result
+}
+
+async fn serve(db: &Store, mut channel: Channel, mut socket: Socket) -> Result<()> {
+    let epoch = channel.epoch;
+    let expiry = Instant::from_std(channel.validity.deadline);
+    let mut deadline = Instant::now() + IDLE;
+    loop {
+        let reply = tokio::select! {
+            biased;
+            _=channel.stopped.changed()=>break,
+            _=sleep_until(deadline.min(expiry))=>break,
+            event=channel.events.recv()=>Reply{
+                message:Message{request_id:None,body:Body::Revoked(event.ok_or("channel ended")?)},gate:None,
+            },
+            next=socket.next()=>{
+                let msg=match next{
+                    Some(Ok(Frame::Text(bytes)))=>v1::decode_control(Direction::Up,bytes.as_bytes())?,
+                    Some(Ok(Frame::Ping(_)))=>{
+                        timeout(TIMEOUT,socket.flush()).await??;
+                        deadline=Instant::now()+IDLE;
+                        continue;
+                    }
+                    Some(Ok(Frame::Pong(_)))=>{deadline=Instant::now()+IDLE;continue;}
+                    _=>break,
+                };
+                deadline=Instant::now()+IDLE;
+                db.coordinated(move |tx,wall,registry|registry.transfers.handle(tx,wall,epoch,msg))
+                    .await.map_err(store_error)?
+            }
+        };
+        let text = String::from_utf8(v1::encode_control(Direction::Down, &reply.message)?)?;
+        let Some(result) = crate::transport::deliver(
+            &mut channel.stopped,
+            channel.validity,
+            reply.gate,
+            timeout(TIMEOUT, socket.send(Frame::text(text))),
+        )
+        .await
+        else {
+            break;
+        };
+        result??;
+    }
+    Ok(())
+}

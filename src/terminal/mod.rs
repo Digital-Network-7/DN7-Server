@@ -18,6 +18,6 @@ pub(crate) fn load(
     origin: &str,
     keys: &mut crate::transport::Keys,
 ) -> crate::error::Result<(Registry, Transport)> {
-    let (policy, transport) = policy::load(path, origin, keys)?;
-    Ok((Registry::new(Some(policy))?, transport))
+    let (policy, transport, validity) = policy::load(path, origin, keys)?;
+    Ok((Registry::new(Some((policy, validity)))?, transport))
 }

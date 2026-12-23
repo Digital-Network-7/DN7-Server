@@ -78,3 +78,26 @@ pub(super) async fn dial(
     let (socket, _) = client_async(format!("wss://{addr}{path}"), tls).await?;
     Ok(socket)
 }
+
+/// Provision real browser-owned metadata to test both independent control roles.
+pub(super) async fn asset(app: &Router, hostname: &str) -> (Browser, Value) {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    let alice = register(app, "owner@example.invalid").await;
+    let owner = empty(app, alice.request("GET", "auth/me"), 200).await.value["user"]["id"].clone();
+    let name = json_req(app, alice.request("POST", "identities"), identity(), 201)
+        .await
+        .value;
+    let mut target = device(name["id"].as_str());
+    target["host"] = json!(hostname);
+    let host = json_req(app, alice.request("POST", "devices"), target, 201)
+        .await
+        .value;
+    let binding = json!({
+        "owner_id":owner,"device_id":host["id"],"device_version":1,"identity_id":name["id"],
+        "identity_version":1,"host":host["host"],"port":host["port"],"username":name["username"],
+        "kind":name["kind"],"algorithm":"ssh-ed25519","budget_ref":"example-budget",
+        "fingerprint":format!("SHA256:{}",STANDARD_NO_PAD.encode([3;32])),
+    });
+
+    (alice, binding)
+}

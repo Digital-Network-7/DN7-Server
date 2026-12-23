@@ -11,12 +11,13 @@ use std::{
 use tokio::{net::TcpListener, signal, time::timeout};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--admin-dir DIR]\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
+const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--admin-dir DIR]\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
 
 struct Config {
     data: PathBuf,
     relay: Option<PathBuf>,
     agent: Option<PathBuf>,
+    transfer: Option<PathBuf>,
     admin: Option<PathBuf>,
     origin: String,
     listen: SocketAddr,
@@ -25,6 +26,7 @@ struct Config {
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
     let (mut data, mut origin, mut listen, mut relay) = (None, None, None, None);
     let mut agent = None;
+    let mut transfer = None;
     let mut admin = None;
     while let Some(key) = args.next() {
         let value = args.next()?;
@@ -37,6 +39,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
             }
             "--agent-dir" if agent.is_none() && !value.is_empty() => {
                 agent = Some(PathBuf::from(value))
+            }
+            "--transfer-dir" if transfer.is_none() && !value.is_empty() => {
+                transfer = Some(PathBuf::from(value))
             }
             "--admin-dir" if admin.is_none() && !value.is_empty() => {
                 admin = Some(PathBuf::from(value))
@@ -53,6 +58,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
         data: data?,
         relay,
         agent,
+        transfer,
         admin,
         origin: origin.unwrap_or_else(|| "http://localhost:5173".into()),
         listen,
@@ -60,11 +66,12 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
 }
 
 async fn serve(cfg: Config) -> Result<(), &'static str> {
-    let (app, controller) = dn7_server::control_plane_with_agents(
+    let (app, controller) = dn7_server::control_plane_with_transfers(
         &cfg.data,
         &cfg.origin,
         cfg.relay.as_deref(),
         cfg.agent.as_deref(),
+        cfg.transfer.as_deref(),
     )
     .await
     .map_err(|e| match e {
@@ -73,6 +80,9 @@ async fn serve(cfg: Config) -> Result<(), &'static str> {
         }
         dn7_server::StartupError::Agent => {
             "Check private Agent policy, listener and paired TLS identities"
+        }
+        dn7_server::StartupError::Transfer => {
+            "Check private file policy, credentials, browser HTTPS origin and listener"
         }
         dn7_server::StartupError::Admin => "Check private admin configuration",
         dn7_server::StartupError::InvalidOrigin => "Invalid browser origin",

@@ -23,9 +23,11 @@ use uuid::Uuid;
 pub(crate) struct Registry {
     policy: Option<Policy>,
     link: Option<Link>,
+    validity: Option<crate::transport::Validity>,
     key: hmac::Key,
     active: HashMap<SessionId, Live>,
     failed: bool,
+    outbox: Vec<Revoked>,
 }
 
 struct Link {
@@ -35,6 +37,7 @@ struct Link {
 }
 
 pub(super) struct Bound {
+    pub validity: crate::transport::Validity,
     pub epoch: Uuid,
     pub revocations: mpsc::Receiver<Revoked>,
     pub stopped: watch::Receiver<()>,
@@ -67,15 +70,33 @@ pub(super) struct Capability {
 }
 
 impl Registry {
-    pub(super) fn new(policy: Option<Policy>) -> Result<Self> {
+    pub(super) fn new(config: Option<(Policy, crate::transport::Validity)>) -> Result<Self> {
+        let (policy, validity) = config.unzip();
         Ok(Self {
+            validity,
             policy,
             link: None,
             active: HashMap::new(),
             failed: false,
+            outbox: Vec::new(),
             key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
                 .map_err(|_| Error::Unavailable)?,
         })
+    }
+
+    pub(crate) fn compatible<'a>(
+        &self,
+        instance: &str,
+        addresses: &[std::net::SocketAddr],
+        mut approvals: impl Iterator<Item = &'a crate::assignment::Binding>,
+    ) -> bool {
+        let Some(policy) = &self.policy else {
+            return true;
+        };
+        instance != policy.instance_id
+            && !addresses.contains(&policy.terminal)
+            && !addresses.contains(&policy.control)
+            && approvals.all(|approval| policy.bindings.iter().all(|b| b.compatible(approval)))
     }
 
     pub(crate) fn connection_status(&self) -> (bool, bool) {
@@ -105,11 +126,12 @@ impl Registry {
     pub(crate) fn fence(&mut self) {
         self.link = None;
         self.active.clear();
+        self.outbox.clear();
         self.failed = true;
     }
 
     pub(super) fn connect(&mut self, tx: &Transaction<'_>) -> Result<Bound> {
-        if self.policy.is_none() {
+        if !self.validity.is_some_and(|v| v.live(Instant::now())) {
             return Err(Error::RelayUnavailable);
         }
         self.reset(tx)?;
@@ -122,6 +144,7 @@ impl Registry {
             _fence: fence,
         });
         Ok(Bound {
+            validity: self.validity.ok_or(Error::Unavailable)?,
             epoch,
             revocations,
             stopped,
@@ -138,7 +161,9 @@ impl Registry {
     pub(crate) fn needs_maintenance(&self) -> bool {
         self.failed
             || !self.active.is_empty()
-            || self.link.as_ref().is_some_and(|l| l.events.is_closed())
+            || self.link.as_ref().is_some_and(|l| {
+                l.events.is_closed() || !self.validity.is_some_and(|v| v.live(Instant::now()))
+            })
     }
 
     fn save(
@@ -155,22 +180,30 @@ impl Registry {
         Ok(())
     }
 
-    fn notify(&mut self, tx: &Transaction<'_>, event: Option<Revoked>) -> Result<()> {
-        if let Some(event) = event
-            && self
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+    pub(crate) fn committed(&mut self) {
+        for event in std::mem::take(&mut self.outbox) {
+            if self
                 .link
                 .as_ref()
-                .is_none_or(|l| l.events.try_send(event).is_err())
-        {
-            self.reset(tx)?;
+                .is_none_or(|link| link.events.try_send(event).is_err())
+            {
+                self.fence();
+                break;
+            }
         }
-        Ok(())
     }
 
     /// Called on every control tick and in the same transaction as any edit,
     /// logout or cookie rotation. Losing a push queue fences the entire epoch.
     pub(crate) fn maintain(&mut self, tx: &Transaction<'_>, wall: i64, now: Instant) -> Result<()> {
-        if self.failed || self.link.as_ref().is_some_and(|l| l.events.is_closed()) {
+        if self.failed
+            || self.link.as_ref().is_some_and(|l| {
+                l.events.is_closed() || !self.validity.is_some_and(|v| v.live(now))
+            })
+        {
             return self.reset(tx);
         }
         if self.active.is_empty() {
@@ -187,7 +220,7 @@ impl Registry {
             };
             let event = live.timeout(reason);
             self.save(tx, id, wall, false)?;
-            self.notify(tx, event)?;
+            self.outbox.extend(event);
         }
         if self.active.is_empty() {
             return Ok(());
@@ -225,7 +258,7 @@ impl Registry {
         {
             let event = live.cancel(now);
             self.save(tx, id, wall, false)?;
-            self.notify(tx, event)?;
+            self.outbox.extend(event);
         }
         Ok(())
     }
@@ -343,6 +376,12 @@ impl Registry {
             policy.relay_id,
             op.request,
             binding.clone(),
+            crate::assignment::window(
+                tx,
+                &caller.owner,
+                caller.login,
+                self.validity.ok_or(Error::RelayUnavailable)?,
+            )?,
             policy.url(),
             Instant::now(),
         )?;
@@ -422,7 +461,34 @@ impl Registry {
         epoch: Uuid,
         request: Up,
         wall: i64,
-    ) -> Result<Down> {
+    ) -> Result<(Down, Option<crate::transport::Gate>)> {
+        let reply = self.apply(tx, epoch, request, wall)?;
+        let session = match &reply {
+            Down::Accepted(m) => Some(m.payload.session_id),
+            Down::Renewed(m) => Some(m.payload.session_id),
+            Down::Progressed(m)
+                if matches!(
+                    m.payload.state,
+                    SessionState::Attaching | SessionState::Connecting | SessionState::Ready
+                ) =>
+            {
+                Some(m.payload.session_id)
+            }
+            _ => None,
+        };
+        let gate = match session {
+            Some(id) => Some(
+                self.active
+                    .get(&id)
+                    .and_then(Live::gate)
+                    .ok_or(Error::RelayUnavailable)?,
+            ),
+            None => None,
+        };
+        Ok((reply, gate))
+    }
+
+    fn apply(&mut self, tx: &Transaction<'_>, epoch: Uuid, request: Up, wall: i64) -> Result<Down> {
         if self
             .link
             .as_ref()

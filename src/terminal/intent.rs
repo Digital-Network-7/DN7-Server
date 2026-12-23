@@ -3,6 +3,7 @@
 
 use super::policy::Binding;
 use crate::error::{Error, Result};
+use crate::transport::{Gate, Validity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dn7_protocol::{
     types::{RelayId, SequenceNumber, SessionId, SessionLeaseId, TerminalSize, UtcTimestamp},
@@ -23,6 +24,7 @@ use std::{
     num::NonZeroU32,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const TICKET: Duration = Duration::from_secs(30);
@@ -40,7 +42,7 @@ struct Lease {
     until: Instant,
     phase_end: Instant,
     renew_seq: SequenceNumber,
-    revoked: bool,
+    stop: Option<watch::Sender<()>>,
 }
 
 enum Access {
@@ -50,6 +52,7 @@ enum Access {
 
 pub(super) struct Live {
     core: Issuance,
+    validity: Validity,
     id: SessionId,
     relay: RelayId,
     binding: Binding,
@@ -59,7 +62,13 @@ pub(super) struct Live {
     access: Access,
 }
 
-fn issue(key: &hmac::Key, id: SessionId, url: String, now: Instant) -> Result<(Issued, Pending)> {
+fn issue(
+    key: &hmac::Key,
+    id: SessionId,
+    url: String,
+    validity: Validity,
+    now: Instant,
+) -> Result<(Issued, Pending)> {
     let mut token = [0; 32];
     SystemRandom::new()
         .fill(&mut token)
@@ -72,7 +81,9 @@ fn issue(key: &hmac::Key, id: SessionId, url: String, now: Instant) -> Result<(I
         .checked_add(TICKET)
         .ok_or(Error::Unavailable)?;
     let expires_at = UtcTimestamp::from_unix_millis(
-        i64::try_from(expiry.as_millis()).map_err(|_| Error::Unavailable)?,
+        i64::try_from(expiry.as_millis())
+            .map_err(|_| Error::Unavailable)?
+            .min(validity.expires_at()?.unix_millis()),
     )
     .map_err(|_| Error::Unavailable)?;
     let issued = Issued {
@@ -86,7 +97,7 @@ fn issue(key: &hmac::Key, id: SessionId, url: String, now: Instant) -> Result<(I
         issued,
         Pending {
             digest,
-            until: now + TICKET,
+            until: (now + TICKET).min(validity.deadline),
         },
     ))
 }
@@ -97,11 +108,12 @@ impl Live {
         relay: RelayId,
         request: CreateSession,
         target: Binding,
+        validity: Validity,
         url: String,
         now: Instant,
     ) -> Result<(Self, Issued)> {
         let id = SessionId::try_from(Uuid::new_v4()).map_err(|_| Error::Unavailable)?;
-        let (issued, ticket) = issue(key, id, url, now)?;
+        let (issued, ticket) = issue(key, id, url, validity, now)?;
         let terminal = request.terminal;
         Ok((
             Self {
@@ -109,6 +121,7 @@ impl Live {
                 relay,
                 terminal,
                 binding: target,
+                validity,
                 core: Issuance::new(request, id, relay),
                 generation: SequenceNumber::new(1),
                 last_progress: None,
@@ -131,7 +144,7 @@ impl Live {
         {
             return Err(Error::OperationConflict);
         }
-        let (issued, ticket) = issue(key, self.id, url, now)?;
+        let (issued, ticket) = issue(key, self.id, url, self.validity, now)?;
         self.generation = self
             .core
             .replace_ticket(request, expected)
@@ -154,16 +167,19 @@ impl Live {
         {
             return None;
         }
+        let ttl = self
+            .validity
+            .ttl(now, NonZeroU32::new(LEASE.as_millis() as u32)?)?;
         let id = SessionLeaseId::try_from(Uuid::new_v4()).ok()?;
         self.core
             .redeem(redeem, self.generation, self.relay, id)
             .ok()?;
         self.access = Access::Active(Lease {
             id,
-            until: now + LEASE,
+            until: now + Duration::from_millis(u64::from(ttl.get())),
             phase_end: now + SETUP,
             renew_seq: SequenceNumber::new(0),
-            revoked: false,
+            stop: Some(watch::channel(()).0),
         });
         let target = &self.binding;
         Some(Accepted {
@@ -182,7 +198,7 @@ impl Live {
                 fingerprint: target.fingerprint.clone(),
             },
             session_lease_id: id,
-            lease_ttl_ms: NonZeroU32::new(LEASE.as_millis() as u32)?,
+            lease_ttl_ms: ttl,
             budget_ref: target.budget_ref.clone(),
         })
     }
@@ -207,7 +223,7 @@ impl Live {
             return None;
         };
         let seq = request.renew_seq;
-        if lease.revoked
+        if lease.stop.is_none()
             || lease.until <= now
             || !self.core.session().can_renew()
             || request.session_id != self.id
@@ -218,7 +234,10 @@ impl Live {
             return None;
         }
         if seq != lease.renew_seq {
-            lease.until = now + LEASE;
+            let ttl = self
+                .validity
+                .ttl(now, NonZeroU32::new(LEASE.as_millis() as u32)?)?;
+            lease.until = now + Duration::from_millis(u64::from(ttl.get()));
             lease.renew_seq = seq;
         }
         // A duplicate receives only the remainder of the original lease.
@@ -238,10 +257,7 @@ impl Live {
         let Access::Active(lease) = &mut self.access else {
             return None;
         };
-        if lease.revoked {
-            return None;
-        }
-        lease.revoked = true;
+        lease.stop.take()?;
         Some(Revoked {
             session_id: self.id,
             session_lease_id: lease.id,
@@ -249,8 +265,24 @@ impl Live {
         })
     }
 
+    pub fn gate(&self) -> Option<Gate> {
+        let Access::Active(lease) = &self.access else {
+            return None;
+        };
+        let until = match self.core.session().state() {
+            SessionState::Attaching | SessionState::Connecting => lease.until.min(lease.phase_end),
+            SessionState::Ready => lease.until,
+            _ => return None,
+        };
+        Some(Gate {
+            stopped: lease.stop.as_ref()?.subscribe(),
+            until: until.min(self.validity.deadline),
+            validity: self.validity,
+        })
+    }
+
     pub fn revoked(&self) -> bool {
-        matches!(&self.access,Access::Active(lease) if lease.revoked)
+        matches!(&self.access,Access::Active(lease) if lease.stop.is_none())
     }
 
     pub fn cancel(&mut self, now: Instant) -> Option<Revoked> {
@@ -335,6 +367,7 @@ mod tests {
             RelayId::try_from(Uuid::new_v4()).unwrap(),
             request,
             binding,
+            Validity::seconds(0, 4_102_444_800).unwrap(),
             "wss://127.0.0.1:17443/ws/v1/terminal".into(),
             now,
         )
@@ -359,6 +392,18 @@ mod tests {
             seq: SequenceNumber::new(seq),
             state,
         }
+    }
+
+    #[test]
+    fn cancellation_invalidates_a_queued_terminal_acceptance() {
+        let now = Instant::now();
+        let (mut live, _) = grant(now);
+        let gate = live.gate().unwrap();
+        assert_eq!(gate.until, now + SETUP);
+        assert!(!gate.stopped.has_changed().unwrap());
+        assert!(live.cancel(now).is_some());
+        assert!(gate.stopped.has_changed().is_err());
+        assert!(live.gate().is_none());
     }
 
     #[test]

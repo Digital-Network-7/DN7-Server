@@ -13,7 +13,6 @@ use futures_util::{SinkExt, StreamExt};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    task::JoinSet,
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -21,23 +20,9 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) async fn run(db: Store, listener: TcpListener, transport: Transport) -> io::Result<()> {
-    let endpoint = Arc::new(transport);
-    let mut workers = JoinSet::new();
-    loop {
-        tokio::select! {
-            Some(_) = workers.join_next(), if !workers.is_empty() => {}
-            accepted = listener.accept() => {
-                let (socket, _) = accepted?;
-                if workers.len() >= 2 * CAPACITY + 8 { continue }
-                let db = db.clone();
-                let transport = endpoint.clone();
-                workers.spawn(async move {
-                    // Decode errors may contain peer-supplied text.
-                    let _ = connection(db, transport, socket).await;
-                });
-            }
-        }
-    }
+    transport
+        .run(db, listener, 2 * CAPACITY + 8, connection)
+        .await
 }
 
 async fn send(socket: &mut Socket, message: Message) -> Result<()> {

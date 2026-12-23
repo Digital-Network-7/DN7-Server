@@ -1,13 +1,13 @@
 //! Operator-provisioned slots. Each local installation has two distinct
 //! client credentials. Only the public leaf certificates live on Server.
 use super::CAPACITY;
+pub(super) use crate::transport::Validity;
 use crate::{
     error::{Error, Result},
     transport::{self, Files, Fingerprint, Keys, fingerprint},
 };
-use dn7_protocol::types::{RequestId, UtcTimestamp};
+use dn7_protocol::types::RequestId;
 use serde::Deserialize;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{collections::HashMap, net::SocketAddr, path::Path};
 
 #[derive(Deserialize)]
@@ -27,72 +27,6 @@ pub(super) enum Role {
 pub(crate) struct Peer {
     pub(super) slot: RequestId,
     pub(super) role: Role,
-}
-
-// rustls authenticates the peer at the handshake. Bound an already-open
-// channel to the certificate dates on both wall and monotonic clocks.
-#[derive(Clone, Copy)]
-pub(super) struct Validity {
-    from: SystemTime,
-    until: SystemTime,
-    pub(super) deadline: Instant,
-}
-
-impl Validity {
-    pub(super) fn read(bytes: &[u8]) -> Result<Self> {
-        let (rest, cert) =
-            x509_parser::parse_x509_certificate(bytes).map_err(|_| Error::InvalidInput)?;
-        if !rest.is_empty() {
-            return Err(Error::InvalidInput);
-        }
-        let date = |timestamp: i64| {
-            UNIX_EPOCH
-                .checked_add(Duration::from_secs(timestamp.max(0) as u64))
-                .ok_or(Error::InvalidInput)
-        };
-        let from = date(cert.validity().not_before.timestamp())?;
-        let until = date(cert.validity().not_after.timestamp())?;
-        let now = Instant::now();
-        let remaining = until
-            .duration_since(SystemTime::now())
-            .map_err(|_| Error::InvalidInput)?;
-        let deadline = now.checked_add(remaining).ok_or(Error::InvalidInput)?;
-        let range = Self {
-            from,
-            until,
-            deadline,
-        };
-        if !range.live(now) {
-            return Err(Error::InvalidInput);
-        }
-        Ok(range)
-    }
-
-    fn intersect(self, other: Self) -> Self {
-        Self {
-            from: self.from.max(other.from),
-            until: self.until.min(other.until),
-            deadline: self.deadline.min(other.deadline),
-        }
-    }
-
-    pub(super) fn live(self, now: Instant) -> bool {
-        self.within(now, SystemTime::now())
-    }
-
-    fn within(self, now: Instant, wall: SystemTime) -> bool {
-        self.from <= wall && wall < self.until && now < self.deadline
-    }
-
-    pub(super) fn expires_at(self) -> Result<UtcTimestamp> {
-        let millis = self
-            .until
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::Unavailable)?
-            .as_millis();
-        UtcTimestamp::from_unix_millis(i64::try_from(millis).map_err(|_| Error::Unavailable)?)
-            .map_err(|_| Error::Unavailable)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -152,25 +86,4 @@ pub(crate) fn load(dir: &Path, keys: &mut Keys) -> Result<(Policy, Transport)> {
         }
     }
     Ok((slots, transport))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn changing_the_wall_clock_cannot_extend_a_credential() {
-        let now = Instant::now();
-        let wall = SystemTime::now();
-        let deadline = now + Duration::from_secs(20);
-        let until = wall + Duration::from_secs(20);
-        let range = Validity {
-            from: wall,
-            until,
-            deadline,
-        };
-        assert!(range.within(now, wall));
-        assert!(!range.within(now, until));
-        assert!(!range.within(deadline, wall));
-        assert!(!range.within(now, wall - Duration::from_secs(1)));
-    }
 }

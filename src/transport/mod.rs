@@ -1,6 +1,10 @@
 //! Shared transport checks. Each listener has an independent CA and a
 //! finite set of authorized leaf certificates, each bound to one exact URI.
+mod gate;
+pub(crate) use gate::{Gate, deliver};
 mod upgrade;
+mod validity;
+pub(crate) use validity::Validity;
 
 use crate::error::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -8,7 +12,7 @@ use ring::digest::{SHA256, digest};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read,
+    io::{self, Read},
     net::SocketAddr,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
@@ -19,6 +23,7 @@ use tokio_rustls::{
     TlsAcceptor,
     rustls::{
         RootCertStore, ServerConfig,
+        client::{WebPkiServerVerifier, danger::ServerCertVerifier},
         crypto::aws_lc_rs::default_provider,
         pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime},
         server::{ParsedCertificate, WebPkiClientVerifier, danger::ClientCertVerifier},
@@ -104,6 +109,71 @@ pub(crate) struct Transport<R> {
     pins: HashMap<Vec<u8>, (&'static str, R)>,
 }
 
+impl<R: Copy + Send + Sync + 'static> Transport<R> {
+    /// Bound pre-authentication workers as well as established channels.
+    /// Each protocol supplies its own handshake, size limit and message loop.
+    pub(crate) async fn run<F>(
+        self,
+        db: crate::store::Store,
+        listener: tokio::net::TcpListener,
+        limit: usize,
+        connect: fn(crate::store::Store, Arc<Self>, TcpStream) -> F,
+    ) -> io::Result<()>
+    where
+        F: Future<Output = LinkResult<()>> + Send + 'static,
+    {
+        let endpoint = Arc::new(self);
+        let mut workers = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_)=workers.join_next(), if !workers.is_empty()=>{}
+                next=listener.accept()=>{
+                    let (stream,_)=next?;
+                    if workers.len()>=limit{continue}
+                    let connection=connect(db.clone(),endpoint.clone(),stream);
+                    workers.spawn(async move{
+                        // Raw transport errors may include untrusted payloads.
+                        let _=connection.await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LeafRole {
+    Server,
+    Client,
+}
+
+fn verify_role(der: &[u8], role: LeafRole) -> Result<()> {
+    let (rest, cert) = x509_parser::parse_x509_certificate(der).map_err(|_| Error::InvalidInput)?;
+    let usage = cert
+        .extended_key_usage()
+        .map_err(|_| Error::InvalidInput)?
+        .ok_or(Error::InvalidInput)?
+        .value;
+    let exact = match role {
+        LeafRole::Server => usage.server_auth && !usage.client_auth,
+        LeafRole::Client => usage.client_auth && !usage.server_auth,
+    };
+    if rest.is_empty()
+        && !cert.is_ca()
+        && exact
+        && !usage.any
+        && !usage.code_signing
+        && !usage.email_protection
+        && !usage.time_stamping
+        && !usage.ocsp_signing
+        && usage.other.is_empty()
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput)
+    }
+}
+
 impl<R: Copy> Transport<R> {
     pub fn new(
         address: SocketAddr,
@@ -122,10 +192,18 @@ impl<R: Copy> Transport<R> {
         keys.reserve(&ca)?;
         keys.reserve(&leaf)?;
         roots.add(ca).map_err(|_| Error::InvalidInput)?;
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()
-                .map_err(|_| Error::InvalidInput)?;
+        verify_role(&leaf, LeafRole::Server)?;
+        let roots = Arc::new(roots);
+        // Refuse a wrong CA, IP SAN, purpose or lifetime at startup. Clients
+        // still authenticate this identity independently during TLS.
+        WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
+            .build()
+            .map_err(|_| Error::InvalidInput)?
+            .verify_server_cert(&leaf, &[], &address.ip().into(), &[], UnixTime::now())
+            .map_err(|_| Error::InvalidInput)?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+            .build()
+            .map_err(|_| Error::InvalidInput)?;
         let mut tls = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|_| Error::InvalidInput)?
@@ -148,6 +226,7 @@ impl<R: Copy> Transport<R> {
         path: &'static str,
         role: R,
     ) -> Result<Fingerprint> {
+        verify_role(&leaf, LeafRole::Client)?;
         let cert = CertificateDer::from(leaf.as_slice());
         self.verifier
             .verify_client_cert(&cert, &[], UnixTime::now())
@@ -191,6 +270,26 @@ impl<R: Copy> Transport<R> {
     }
 }
 
+/// A single authorized Relay process. Each listener reserves distinct
+/// credentials across all configured roles (CA, server and client keys are
+/// reserved here, with the server private key matched by rustls).
+pub(crate) fn relay(
+    files: &Files,
+    address: SocketAddr,
+    keys: &mut Keys,
+    path: &'static str,
+) -> Result<(Transport<()>, Validity)> {
+    let ca = files.read("control-ca.der")?;
+    let server = files.read("control.der")?;
+    let peer = files.read("instance.der")?;
+    let validity = Validity::read(&ca)?
+        .intersect(Validity::read(&server)?)
+        .intersect(Validity::read(&peer)?);
+    let mut transport = Transport::new(address, keys, ca, server, files.read("control.key")?)?;
+    transport.pin(keys, peer, path, ())?;
+    Ok((transport, validity))
+}
+
 fn valid(req: &Request, host: &str, path: &str) -> bool {
     let headers = req.headers();
     req.uri()
@@ -231,6 +330,24 @@ fn valid(req: &Request, host: &str, path: &str) -> bool {
 mod tests {
     use super::*;
     use rcgen::{CertificateParams, KeyPair};
+
+    #[test]
+    fn peer_roles_must_be_explicit_and_exclusive() {
+        use rcgen::ExtendedKeyUsagePurpose::{Any, ClientAuth, ServerAuth};
+        let key = KeyPair::generate().unwrap();
+        for usage in [
+            vec![],
+            vec![Any],
+            vec![ClientAuth, ServerAuth],
+            vec![ServerAuth, Any],
+        ] {
+            let mut cert = CertificateParams::new(vec![]).unwrap();
+            cert.extended_key_usages = usage;
+            let der = cert.self_signed(&key).unwrap();
+            assert!(verify_role(der.der(), LeafRole::Server).is_err());
+            assert!(verify_role(der.der(), LeafRole::Client).is_err());
+        }
+    }
 
     #[test]
     fn reissuing_the_same_key_does_not_create_an_independent_role() {

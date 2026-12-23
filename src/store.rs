@@ -19,14 +19,27 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_terminals.sql"),
     include_str!("../migrations/0003_agents.sql"),
     include_str!("../migrations/0004_administration.sql"),
+    include_str!("../migrations/0005_transfers.sql"),
 ];
 
-use crate::{agent, terminal};
+use crate::{agent, terminal, transfer};
 pub(crate) struct Registry {
     pub(crate) terminals: terminal::Registry,
     pub(crate) agents: agent::Registry,
+    pub(crate) transfers: transfer::Registry,
 }
 use std::time::Instant;
+impl Registry {
+    fn needs_maintenance(&self) -> bool {
+        self.terminals.needs_maintenance() || self.transfers.needs_maintenance()
+    }
+    fn maintain(&mut self, tx: &Transaction<'_>) -> Result<()> {
+        let wall = wall()?;
+        self.terminals.maintain(tx, wall, Instant::now())?;
+        self.transfers.maintain(tx, wall, Instant::now())
+    }
+}
+
 type Job = Box<dyn FnOnce(&mut Connection, &mut Registry) + Send>;
 
 #[derive(Clone)]
@@ -49,6 +62,7 @@ impl Store {
             Registry {
                 terminals: terminal::Registry::dormant()?,
                 agents: agent::Registry::new(Default::default()),
+                transfers: transfer::Registry::dormant()?,
             },
         )
     }
@@ -59,9 +73,12 @@ impl Store {
         let authority = Arc::new(authority(dir)?);
         let mut db = connect(dir)?;
         migrate(&mut db)?;
-        registry.terminals.reset(&db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        registry.terminals.reset(&tx)?;
+        registry.transfers.reset(&tx, wall()?)?;
         // No operator credential outlives this authority process.
-        db.execute("DELETE FROM admin_sessions", [])?;
+        tx.execute("DELETE FROM admin_sessions", [])?;
+        tx.commit()?;
         let (send, mut jobs) = mpsc::channel::<Job>(64);
         std::thread::Builder::new()
             .name("dn7-sqlite".to_owned())
@@ -115,20 +132,37 @@ impl Store {
             }
             let run = || {
                 registry.agents.expire(Instant::now());
-                if registry.terminals.needs_maintenance() {
+                if registry.needs_maintenance() {
                     // A rejected request must not undo an already due expiry.
                     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    registry.terminals.maintain(&tx, wall()?, Instant::now())?;
+                    registry.maintain(&tx)?;
                     tx.commit()?;
+                    registry.terminals.committed();
+                    registry.transfers.committed();
+                    if registry.terminals.failed() || registry.transfers.failed() {
+                        // Each overflow closes only the affected channel.
+                        // Recover it before this operation runs.
+                        let recovery =
+                            db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        if registry.terminals.failed() {
+                            registry.terminals.reset(&recovery)?;
+                        }
+                        if registry.transfers.failed() {
+                            registry.transfers.reset(&recovery, wall()?)?;
+                        }
+                        recovery.commit()?;
+                    }
                 }
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let before = tx.total_changes();
                 let result = operation(&tx, wall()?, registry)?;
-                if tx.total_changes() != before && registry.terminals.needs_maintenance() {
-                    registry.terminals.maintain(&tx, wall()?, Instant::now())?;
+                if tx.total_changes() != before && registry.needs_maintenance() {
+                    registry.maintain(&tx)?;
                 }
                 tx.commit()?;
                 registry.agents.committed();
+                registry.terminals.committed();
+                registry.transfers.committed();
                 Ok(result)
             };
             let outcome = run();
@@ -136,6 +170,7 @@ impl Store {
                 // Never keep a volatile grant after a failed durable commit.
                 registry.terminals.fence();
                 registry.agents.fence();
+                registry.transfers.fence();
             }
             drop(authority);
             let _ = done.send(outcome);

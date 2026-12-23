@@ -12,7 +12,6 @@ use futures_util::{SinkExt, StreamExt};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    task::JoinSet,
     time::{Instant, sleep_until, timeout},
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -20,23 +19,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(30);
 
 pub(crate) async fn run(db: Store, listener: TcpListener, transport: Transport) -> io::Result<()> {
-    let endpoint = Arc::new(transport);
-    let mut workers = JoinSet::new();
-    loop {
-        tokio::select! {
-            Some(_) = workers.join_next(), if !workers.is_empty() => {}
-            next = listener.accept() => {
-                let (io,_) = next?;
-                if workers.len() >= 8 { continue }
-                let endpoint=endpoint.clone();
-                let db=db.clone();
-                workers.spawn(async move{
-                    // Raw transport errors can contain peer-supplied messages.
-                    let _=connection(db,endpoint,io).await;
-                });
-            }
-        }
-    }
+    transport.run(db, listener, 8, connection).await
 }
 
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
@@ -59,13 +42,14 @@ fn store_error(_: Error) -> &'static str {
 
 async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
     let epoch = owner.epoch;
+    let expiry = Instant::from_std(owner.validity.deadline);
     let mut deadline = Instant::now() + IDLE;
     loop {
-        let result = tokio::select! {
+        let (result, gate) = tokio::select! {
             biased;
             _ = owner.stopped.changed() => break,
-            _ = sleep_until(deadline) => break,
-            item = owner.revocations.recv() => Down::Revoked(item.ok_or("channel ended")?),
+            _ = sleep_until(deadline.min(expiry)) => break,
+            item = owner.revocations.recv() => (Down::Revoked(item.ok_or("channel ended")?),None),
             message = socket.next() => {
                 let msg = match message {
                     Some(Ok(Message::Text(body))) => control::decode_relay(body.as_bytes())?,
@@ -86,11 +70,17 @@ async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
             }
         };
         let frame = Message::text(String::from_utf8(control::encode_server(&result)?)?);
-        tokio::select! {
-            biased;
-            _ = owner.stopped.changed() => break,
-            ready = timeout(TIMEOUT,socket.send(frame)) => ready??,
-        }
+        let Some(ready) = crate::transport::deliver(
+            &mut owner.stopped,
+            owner.validity,
+            gate,
+            timeout(TIMEOUT, socket.send(frame)),
+        )
+        .await
+        else {
+            break;
+        };
+        ready??;
     }
     Ok(())
 }
