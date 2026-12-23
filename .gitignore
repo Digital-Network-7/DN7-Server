@@ -25,3 +25,7 @@ Thumbs.db
 *.p12
 *.der
 *.token
+
+# Locked Core checkout and node identity
+/.deps/
+relay.json

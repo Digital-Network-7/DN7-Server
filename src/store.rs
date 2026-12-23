@@ -13,56 +13,129 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 const APPLICATION_ID: i64 = 0x444e3701;
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_accounts.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_accounts.sql"),
+    include_str!("../migrations/0002_terminals.sql"),
+];
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+use crate::terminal::Registry;
+use std::time::Instant;
+type Job = Box<dyn FnOnce(&mut Connection, &mut Registry) + Send>;
 
 #[derive(Clone)]
 pub(crate) struct Store(mpsc::Sender<Job>);
 
+fn wall() -> Result<i64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Unavailable)?;
+    i64::try_from(now.as_secs()).map_err(|_| Error::Unavailable)
+}
+
 impl Store {
     pub(crate) fn open(dir: &Path) -> Result<Self> {
+        Self::start(dir, Registry::dormant()?, false)
+    }
+
+    pub(crate) fn with_registry(dir: &Path, registry: Registry) -> Result<Self> {
+        Self::start(dir, registry, true)
+    }
+
+    fn start(dir: &Path, mut registry: Registry, owner: bool) -> Result<Self> {
         let mut db = connect(dir)?;
+        // A single process owns all live transport state in this local store.
+        let lock = if owner {
+            let file = fs::OpenOptions::new()
+                .mode(0o600)
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("authority.lock"))
+                .map_err(|_| Error::Unavailable)?;
+            file.try_lock().map_err(|_| Error::Unavailable)?;
+            Some(file)
+        } else {
+            None
+        };
         migrate(&mut db)?;
+        if owner {
+            registry.reset(&db)?
+        }
         let (send, mut jobs) = mpsc::channel::<Job>(64);
         std::thread::Builder::new()
             .name("dn7-sqlite".to_owned())
             .spawn(move || {
+                let _guard = lock;
                 while let Some(job) = jobs.blocking_recv() {
-                    job(&mut db);
+                    job(&mut db, &mut registry);
                 }
             })
             .map_err(|_| Error::Unavailable)?;
         Ok(Self(send))
     }
 
-    /// The authorization check and the protected operation must share this
-    /// transaction. Acquire the write slot before checking grants and versions.
     pub(crate) async fn transaction<T, F>(&self, operation: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>, i64) -> Result<T> + Send + 'static,
     {
+        self.coordinated(move |db, now, _| operation(db, now)).await
+    }
+
+    /// The sole owner linearizes login changes, asset versions and control
+    /// replies. The response is released only after the SQLite commit.
+    pub(crate) async fn coordinated<T, F>(&self, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
+    {
+        self.enqueue(operation, false).await
+    }
+
+    /// The timer occupies one bounded queue slot, even while the browser
+    /// API is saturated. Its deadline belongs to the control service.
+    pub(crate) async fn maintenance(&self) -> Result<()> {
+        self.enqueue(|_, _, _| Ok(()), true).await
+    }
+
+    async fn enqueue<T, F>(&self, operation: F, wait: bool) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
+    {
         let (done, result) = oneshot::channel();
-        self.0
-            .try_send(Box::new(move |db| {
-                if done.is_closed() {
-                    return;
-                }
-                let run = || {
+        let job: Job = Box::new(move |db, registry| {
+            if done.is_closed() {
+                return;
+            }
+            let run = || {
+                if registry.needs_maintenance() {
+                    // A rejected request must not undo an already due expiry.
                     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| Error::Unavailable)?
-                        .as_secs();
-                    let value =
-                        operation(&tx, i64::try_from(now).map_err(|_| Error::Unavailable)?)?;
+                    registry.maintain(&tx, wall()?, Instant::now())?;
                     tx.commit()?;
-                    Ok(value)
-                };
-                let _ = done.send(run());
-            }))
-            .map_err(|_| Error::Unavailable)?;
+                }
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let before = tx.total_changes();
+                let result = operation(&tx, wall()?, registry)?;
+                if tx.total_changes() != before && registry.needs_maintenance() {
+                    registry.maintain(&tx, wall()?, Instant::now())?;
+                }
+                tx.commit()?;
+                Ok(result)
+            };
+            let outcome = run();
+            if matches!(outcome, Err(Error::Unavailable)) {
+                // Never keep a volatile grant after a failed durable commit.
+                registry.fence();
+            }
+            let _ = done.send(outcome);
+        });
+        if wait {
+            self.0.send(job).await.map_err(|_| Error::Unavailable)?;
+        } else {
+            self.0.try_send(job).map_err(|_| Error::Unavailable)?;
+        }
         result.await.map_err(|_| Error::Unavailable)?
     }
 }

@@ -7,6 +7,8 @@ mod account;
 mod error;
 mod inventory;
 mod store;
+mod terminal;
+pub use terminal::Controller;
 mod validation;
 mod web;
 
@@ -31,6 +33,8 @@ pub enum StartupError {
     Storage,
     /// Password service initialization failed.
     Passwords,
+    /// Relay mappings, trust material or the dedicated listener failed validation.
+    Relay,
 }
 
 #[derive(Clone)]
@@ -44,12 +48,32 @@ struct State {
 /// Call this once at startup, outside the request handling path.
 pub fn application(data: &Path, origin: &str) -> Result<Router, StartupError> {
     let origin = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
+    router(
+        origin,
+        Store::open(data).map_err(|_| StartupError::Storage)?,
+    )
+}
+
+/// Open an exclusive control plane. Without a mapping terminal admission
+/// stays off and account and inventory APIs remain available.
+pub async fn control_plane(
+    data: &Path,
+    origin: &str,
+    relay: Option<&Path>,
+) -> Result<(Router, Controller), StartupError> {
+    let browser = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
+    let service = Controller::open(data, origin, relay).await?;
+    Ok((router(browser, service.store())?, service))
+}
+
+fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
     let state = State {
         origin,
-        db: Store::open(data).map_err(|_| StartupError::Storage)?,
+        db,
         passwords: Passwords::new().map_err(|_| StartupError::Passwords)?,
     };
     Ok(Router::new()
+        .merge(terminal::routes())
         .route("/api/v1/auth/register", post(account::register))
         .route("/api/v1/auth/login", post(account::login))
         .route("/api/v1/auth/me", get(account::me))

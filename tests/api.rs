@@ -351,7 +351,7 @@ async fn origin_csrf_cookie_and_method_guards_apply_before_changes() {
     empty(&app, alice.request("GET", "auth/me?token=bogus"), 400)
         .await
         .error("invalid_input");
-    empty(&app, alice.request("GET", "sessions"), 404)
+    empty(&app, alice.request("GET", "unrecognized"), 404)
         .await
         .error("not_found");
     let list = empty(&app, alice.request("GET", "devices"), 200).await;
@@ -580,3 +580,5 @@ async fn valid_credentials_can_replace_one_bad_cookie_but_not_ambiguous_cookies(
     .browser();
     empty(&app, browser.request("GET", "auth/me"), 200).await;
 }
+
+mod terminal;

@@ -160,10 +160,27 @@ impl Session {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>, User) -> Result<T> + Send + 'static,
     {
+        self.coordinated(state, move |tx, user, _, _, _| action(tx, user))
+            .await
+    }
+
+    pub(crate) async fn coordinated<T, F>(&self, state: &State, action: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &Transaction<'_>,
+                User,
+                digest::Digest,
+                i64,
+                &mut crate::terminal::Registry,
+            ) -> Result<T>
+            + Send
+            + 'static,
+    {
         let hash = self.digest();
         state
             .db
-            .transaction(move |tx, now| {
+            .coordinated(move |tx, now, registry| {
                 let user = tx
                     .query_row(
                         "SELECT a.id, a.email, a.plan FROM browser_sessions s
@@ -180,7 +197,7 @@ impl Session {
                     )
                     .optional()?
                     .ok_or(Error::Unauthorized)?;
-                action(tx, user)
+                action(tx, user, hash, now, registry)
             })
             .await
     }
