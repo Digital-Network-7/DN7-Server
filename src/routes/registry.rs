@@ -74,6 +74,7 @@ struct Relay {
 #[derive(Default)]
 pub(crate) struct Registry {
     policy: Option<Policy>,
+    node: crate::node::Window,
     clients: HashMap<AgentId, Client>,
     relay: Option<Relay>,
     active: HashMap<AgentId, Grant>,
@@ -107,6 +108,9 @@ pub(crate) struct StandbyGate {
 }
 
 impl Registry {
+    pub(crate) fn relay_id(&self) -> Option<dn7_protocol::types::RelayId> {
+        self.policy.as_ref().map(|p| p.relay_id)
+    }
     pub(super) fn new(policy: Policy) -> Self {
         Self {
             policy: Some(policy),
@@ -183,7 +187,9 @@ impl Registry {
         &mut self,
         tx: &Transaction<'_>,
         agents: &mut agent::Registry,
+        node: crate::node::Window,
     ) -> Result<()> {
+        self.node = node;
         if self.failed {
             return self.reset(tx);
         }
@@ -198,8 +204,12 @@ impl Registry {
         let mut expired = Vec::new();
         for (id, grant) in &mut self.active {
             let route = grant.route();
+            // A standby has no in-flight payload to complete. Evacuate even
+            // a proved route and require a fresh epoch on reassignment.
+            let eligible = node.admitting();
             let valid = if let Some(client) = self.clients.get(id) {
-                grant.valid()
+                eligible
+                    && grant.valid()
                     && self
                         .relay
                         .as_ref()
@@ -281,6 +291,9 @@ impl Registry {
         agents: &mut agent::Registry,
         control: Control,
     ) -> Result<Option<(Body, Gate)>> {
+        if !self.node.admitting() {
+            return Ok(None);
+        }
         let id = control.binding.agent_id;
         let (Some(client), Some(relay), Some(policy)) =
             (self.attached(control), &self.relay, &self.policy)
@@ -328,6 +341,9 @@ impl Registry {
         route: Route,
         body: Body,
     ) -> Result<Option<(Body, Gate)>> {
+        if matches!(body, Body::Redeem(_) | Body::Confirm(_)) && !self.node.admitting() {
+            return Ok(None);
+        }
         let id = route.control.binding.agent_id;
         let Some(client) = self.attached(route.control) else {
             return Ok(None);
@@ -452,7 +468,7 @@ impl Registry {
             Some((
                 body,
                 Some(StandbyGate {
-                    permission,
+                    permission: self.node.clip(permission),
                     departed: partner.departed.clone(),
                 }),
             ))

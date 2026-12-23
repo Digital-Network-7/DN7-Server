@@ -434,3 +434,54 @@ async fn scoped_tls_admission_recovery_and_upload() {
 mod authorization;
 mod lifecycle;
 mod policy;
+
+#[tokio::test]
+async fn budget_rejects_missing_role_or_mixed_relay_ids_and_survives_offline_tool_access() {
+    use dn7_server::{ControlDirectories, StartupError, control_plane_with_options};
+    let data = Data::new();
+    let app = data.router();
+    let (_, binding) = transport::asset(&app, "127.0.0.1").await;
+    drop(app);
+    let files = Files::new(binding.clone(), json!(["download"]));
+    let relay = crate::terminal::Relay::new(binding);
+    let policy = crate::admin::node::policy(&files.config, 15);
+    let mut options = ControlDirectories {
+        node_budget: Some(&policy.0),
+        ..Default::default()
+    };
+    assert!(matches!(
+        control_plane_with_options(&data.0, HTTPS, options).await,
+        Err(StartupError::NodeBudget)
+    ));
+    options.relay = Some(&relay.dir.0);
+    assert!(matches!(
+        control_plane_with_options(&data.0, HTTPS, options).await,
+        Err(StartupError::NodeBudget)
+    ));
+    options.files = Some(&files.dir.0);
+    assert!(matches!(
+        control_plane_with_options(&data.0, HTTPS, options).await,
+        Err(StartupError::NodeBudget)
+    ));
+    let path = relay.dir.0.join("relay.json");
+    let mut role: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    role["relay_id"] = files.config["relay_id"].clone();
+    fs::write(&path, role.to_string()).unwrap();
+    drop(
+        control_plane_with_options(&data.0, HTTPS, options)
+            .await
+            .unwrap(),
+    );
+    crate::admin::provision(&data, "lead", "administrator").await;
+    options.node_budget = None;
+    assert!(matches!(
+        control_plane_with_options(&data.0, HTTPS, options).await,
+        Err(StartupError::Storage)
+    ));
+    options.node_budget = Some(&policy.0);
+    let (_, controller) = control_plane_with_options(&data.0, HTTPS, options)
+        .await
+        .unwrap();
+    let lead = crate::admin::node::Lead::new(crate::admin::management(&controller).await).await;
+    assert_eq!(lead.current().await["version"], 2);
+}

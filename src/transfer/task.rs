@@ -188,14 +188,14 @@ impl Task {
         let Access::Redeemed(lease) = &mut self.access else {
             return None;
         };
-        lease
-            .renew(
-                id,
-                request,
-                now.duration_since(base),
-                self.validity.ttl(now, LEASE)?,
-            )
-            .ok()
+        let limit = self.validity.ttl(now, LEASE)?;
+        let mut reply = lease
+            .renew(id, request, now.duration_since(base), limit)
+            .ok()?;
+        // Core may return a previously issued TTL on a duplicate. A later
+        // operator drain is a stricter ceiling for that reply as well.
+        reply.lease_ttl_ms = reply.lease_ttl_ms.min(limit);
+        Some(reply)
     }
     pub fn record(&mut self, report: Report, base: Instant, now: Instant) -> Option<Outcome> {
         let Access::Redeemed(lease) = &mut self.access else {
@@ -206,6 +206,17 @@ impl Task {
         }
         lease.check(now.duration_since(base)).ok()?;
         self.state.record(report).ok()
+    }
+    pub fn drain(&mut self, base: Instant, cutoff: Validity, fence: bool) -> bool {
+        let Access::Redeemed(lease) = &self.access else {
+            return false;
+        };
+        if fence {
+            self.stop = watch::channel(()).0;
+        }
+        self.validity = self.validity.intersect(cutoff);
+        self.validity.deadline = self.validity.deadline.min(base + lease.expires());
+        self.validity.live(Instant::now())
     }
     pub fn interrupt(mut self, why: Interruption) -> (Status, Option<Lease>) {
         let event = match self.access {
@@ -321,6 +332,33 @@ mod tests {
         };
         pending.issued = utc().unwrap() + 10000;
         assert!(task.redeem(&key, request, base, base).is_none());
+    }
+
+    #[test]
+    fn a_later_drain_deadline_cannot_extend_a_file_lease_or_reuse_its_previous_gate() {
+        let base = Instant::now();
+        let (key, mut task, request) = issued(base);
+        let grant = task.redeem(&key, request, base, base).unwrap();
+        let stale = task.gate(base).unwrap();
+        let cutoff = Validity::seconds(0, 4_102_444_800).unwrap();
+        assert!(task.drain(base, cutoff, true));
+        assert!(stale.stopped.has_changed().is_err());
+        let renewal = Renew {
+            transfer_id: grant.transfer_id,
+            lease_id: grant.lease_id,
+            renewal_sequence: SequenceNumber::new(1),
+        };
+        let reply = task
+            .renew(
+                Uuid::new_v4().try_into().unwrap(),
+                renewal,
+                base,
+                base + Duration::from_secs(53),
+            )
+            .unwrap();
+        assert_eq!(reply.lease_ttl_ms.get(), 7000);
+        assert_eq!(task.gate(base).unwrap().until, stale.until);
+        assert!(task.expired(base, stale.until));
     }
 
     #[test]

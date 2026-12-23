@@ -233,10 +233,10 @@ impl Live {
         {
             return None;
         }
+        let ttl = self
+            .validity
+            .ttl(now, NonZeroU32::new(LEASE.as_millis() as u32)?)?;
         if seq != lease.renew_seq {
-            let ttl = self
-                .validity
-                .ttl(now, NonZeroU32::new(LEASE.as_millis() as u32)?)?;
             lease.until = now + Duration::from_millis(u64::from(ttl.get()));
             lease.renew_seq = seq;
         }
@@ -249,7 +249,7 @@ impl Live {
             session_id: self.id,
             session_lease_id: lease.id,
             renew_seq: seq,
-            lease_ttl_ms: NonZeroU32::new(u32::try_from(remaining).ok()?)?,
+            lease_ttl_ms: NonZeroU32::new(u32::try_from(remaining).ok()?)?.min(ttl),
         })
     }
 
@@ -279,6 +279,30 @@ impl Live {
             until: until.min(self.validity.deadline),
             validity: self.validity,
         })
+    }
+
+    /// Keep only a session that reached Ready before the drain. A renewal
+    /// during the drain may consume only this original remaining lifetime.
+    pub fn drain(&mut self, cutoff: Validity, fence: bool) -> bool {
+        let Access::Active(lease) = &mut self.access else {
+            return false;
+        };
+        // A normal close already forbids renewals. Preserve its cleanup ACKs.
+        if !matches!(
+            self.core.session().state(),
+            SessionState::Ready | SessionState::Closing
+        ) || lease.stop.is_none()
+        {
+            return false;
+        }
+        if fence {
+            // Reject even an earlier positive reply waiting to be written.
+            lease.stop = Some(watch::channel(()).0);
+        }
+        self.validity = self.validity.intersect(cutoff);
+        self.validity.deadline = self.validity.deadline.min(lease.until);
+        lease.until = self.validity.deadline;
+        self.validity.live(Instant::now())
     }
 
     pub fn revoked(&self) -> bool {
@@ -428,6 +452,64 @@ mod tests {
         assert!(setup.cancel(now + SETUP).is_none());
         assert!(!setup.progress(&progress(&approved, SessionState::Ready, 2), now + SETUP));
         assert_eq!(setup.core.session().state(), SessionState::Failed);
+    }
+
+    #[test]
+    fn drain_sample_refresh_only_retires_an_existing_guard_when_the_cutoff_moves_earlier() {
+        use crate::{
+            capacity::{Admission, Decision, now_ms},
+            node::Window,
+        };
+        let start = Instant::now();
+        let wall = now_ms().unwrap() - 1000;
+        let (mut live, grant) = grant(start);
+        assert!(live.progress(&progress(&grant, SessionState::Connecting, 1), start));
+        assert!(live.progress(&progress(&grant, SessionState::Ready, 2), start));
+        let relay_id = RelayId::try_from(Uuid::new_v4()).unwrap();
+        let mut previous = Window::Unmanaged;
+        let mut observe = |live: &mut Live, revision, deadline_ms, remaining| {
+            let decision = Decision {
+                relay_id,
+                revision,
+                admission: Admission::Drain { deadline_ms },
+                valid_until_ms: remaining,
+            };
+            previous = previous.next(Some(decision), wall, start).unwrap();
+            let Window::Draining { cutoff, fence, .. } = previous else {
+                panic!("drain not enforced")
+            };
+            assert!(live.drain(cutoff, fence));
+        };
+        observe(&mut live, 3, wall + 30000, wall + 30000);
+        let queued = live.gate().unwrap();
+        // Monotonic rounding on a newer healthy sample is not a policy change.
+        observe(&mut live, 4, wall + 30000, wall + 29999);
+        assert!(!queued.stopped.has_changed().unwrap());
+        observe(&mut live, 5, wall + 9000, wall + 9000);
+        assert!(queued.stopped.has_changed().is_err());
+        assert!(live.gate().unwrap().until <= start + Duration::from_secs(9));
+    }
+
+    #[test]
+    fn drain_rejects_a_delayed_reply_and_never_extends_the_original_lease() {
+        let now = Instant::now();
+        let (mut live, grant) = grant(now);
+        let cutoff = Validity::seconds(0, 4_102_444_800).unwrap();
+        assert!(!live.drain(cutoff, true));
+        assert!(live.progress(&progress(&grant, SessionState::Connecting, 1), now));
+        assert!(live.progress(&progress(&grant, SessionState::Ready, 2), now));
+        let stale = live.gate().unwrap();
+        assert!(live.drain(cutoff, true));
+        assert!(stale.stopped.has_changed().is_err());
+        let renew = Renew {
+            session_id: grant.session_id,
+            session_lease_id: grant.session_lease_id,
+            renew_seq: SequenceNumber::new(1),
+        };
+        let reply = live.renew(&renew, now + Duration::from_secs(57)).unwrap();
+        assert_eq!(reply.lease_ttl_ms.get(), 3000);
+        assert_eq!(live.gate().unwrap().until, now + LEASE);
+        assert!(live.renew(&renew, now + LEASE).is_none());
     }
 
     #[test]

@@ -85,13 +85,15 @@ async fn http(
 }
 
 #[tokio::test]
-async fn startup_rejects_public_listeners_and_unsafe_origins() {
+async fn startup_rejects_public_listeners_unsafe_origins_and_incomplete_budget_setup() {
     let dir = Data::new();
     for args in [
         ["--listen", "0.0.0.0:18700"],
         ["--listen", "[::]:18700"],
         ["--origin", "http://app.example.invalid"],
         ["--origin", "https://example.invalid/"],
+        ["--node-budget-dir", ""],
+        ["--node-budget-dir", "no-forwarding-role"],
     ] {
         let out = timeout(Duration::from_secs(3), command(&dir.0).args(args).output())
             .await

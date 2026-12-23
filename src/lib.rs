@@ -8,12 +8,14 @@ mod admin;
 pub use admin::provision_operator;
 mod agent;
 mod assignment;
+mod capacity;
 mod control;
 mod error;
 mod inventory;
 mod json;
 mod membership;
 mod metering;
+mod node;
 mod passwords;
 mod routes;
 mod session;
@@ -55,6 +57,8 @@ pub enum StartupError {
     Routes,
     /// The optional independent metering control or budget policy is invalid.
     Metering,
+    /// Invalid physical Relay budget, or inconsistent role ownership.
+    NodeBudget,
     /// Private Agent listener or its installation credentials were rejected.
     Agent,
     /// Operator configuration, credentials or private endpoint are invalid.
@@ -137,8 +141,47 @@ pub async fn control_plane_with_metering(
     routes: Option<&Path>,
     metering: Option<&Path>,
 ) -> Result<(Router, Controller), StartupError> {
+    control_plane_with_options(
+        data,
+        origin,
+        ControlDirectories {
+            relay,
+            agents,
+            files,
+            routes,
+            metering,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Each configured service reads a distinct operator-controlled private directory.
+#[derive(Clone, Copy, Default)]
+pub struct ControlDirectories<'a> {
+    /// Terminal control.
+    pub relay: Option<&'a Path>,
+    /// Device enrollment and presence.
+    pub agents: Option<&'a Path>,
+    /// File control.
+    pub files: Option<&'a Path>,
+    /// Device standby through an approved Relay.
+    pub routes: Option<&'a Path>,
+    /// Per-account traffic allocations.
+    pub metering: Option<&'a Path>,
+    /// Physical node admission for the same Relay across all forwarding roles.
+    pub node_budget: Option<&'a Path>,
+}
+
+/// Build the account router and its companion controller. Run the controller
+/// alongside the HTTP service and terminate both if either fails.
+pub async fn control_plane_with_options(
+    data: &Path,
+    origin: &str,
+    dirs: ControlDirectories<'_>,
+) -> Result<(Router, Controller), StartupError> {
     let browser = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
-    let service = Controller::open(data, origin, relay, agents, files, routes, metering).await?;
+    let service = Controller::open(data, origin, dirs).await?;
     Ok((router(browser, service.store())?, service))
 }
 

@@ -253,6 +253,32 @@ impl Registry {
         Ok(())
     }
 
+    pub(crate) fn enforce(
+        &mut self,
+        tx: &Transaction<'_>,
+        wall: i64,
+        node: crate::node::Window,
+    ) -> Result<()> {
+        use crate::node::Window;
+        let mode = node.current();
+        if matches!(mode, Window::Unmanaged | Window::Open(_)) {
+            return Ok(());
+        }
+        let mut stopped = Vec::new();
+        for (id, live) in &mut self.active {
+            if let Window::Draining { cutoff, fence, .. } = mode
+                && live.drain(cutoff, fence)
+            {
+                continue;
+            }
+            stopped.push(*id);
+        }
+        for id in stopped {
+            self.revoke(tx, id, wall, Instant::now())?;
+        }
+        Ok(())
+    }
+
     fn revoke(
         &mut self,
         tx: &Transaction<'_>,
@@ -469,7 +495,13 @@ impl Registry {
         request: Up,
         wall: i64,
         metering: &crate::metering::Registry,
+        node: crate::node::Window,
     ) -> Result<(Down, crate::transport::Guards)> {
+        if let Up::Redeem(m) = &request
+            && !node.admitting()
+        {
+            return Ok((reject(m.request_id), Default::default()));
+        }
         use crate::metering::{Access, Proof};
         use dn7_protocol::metering::v1::Kind;
         let check = match &request {
@@ -510,7 +542,10 @@ impl Registry {
             ),
             None => None,
         };
-        Ok((reply, crate::transport::Guards::new(gate, traffic)))
+        Ok((
+            reply,
+            crate::transport::Guards::new(gate.map(|g| node.clip(g)), traffic),
+        ))
     }
 
     fn apply(&mut self, tx: &Transaction<'_>, epoch: Uuid, request: Up, wall: i64) -> Result<Down> {

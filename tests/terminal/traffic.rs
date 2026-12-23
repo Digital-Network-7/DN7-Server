@@ -3,6 +3,9 @@ use super::*;
 use dn7_protocol::metering::v1::{self, Body as Wire, Kind};
 
 async fn launch() -> (Rig, Meter, Router) {
+    configured(None).await
+}
+async fn configured(drain: Option<u32>) -> (Rig, Meter, Router) {
     let data = Data::new();
     super::super::admin::provision(&data, "lead", "administrator").await;
     let app = data.router();
@@ -14,14 +17,16 @@ async fn launch() -> (Rig, Meter, Router) {
     let config =
         serde_json::from_slice(&fs::read(relay.dir.0.join("relay.json")).unwrap()).unwrap();
     let meter = Meter::new(&data, &config);
-    let (app, controller) = dn7_server::control_plane_with_metering(
+    let policy = drain.map(|duration| crate::admin::node::policy(&config, duration));
+    let (app, controller) = dn7_server::control_plane_with_options(
         &data.0,
         ORIGIN,
-        Some(&relay.dir.0),
-        None,
-        None,
-        None,
-        Some(&meter.dir.0),
+        dn7_server::ControlDirectories {
+            relay: Some(&relay.dir.0),
+            metering: Some(&meter.dir.0),
+            node_budget: policy.as_ref().map(|p| p.0.as_path()),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -428,4 +433,135 @@ async fn business_cannot_skip_acquire_or_borrow_another_task_and_can_close_after
     advance(&mut peer, &one, SessionState::Closed, 4).await;
     m.report(&a, 1, 15, 8, true).await;
     m.settle(&a, 2, 20, 18).await;
+}
+
+#[tokio::test]
+async fn budget_drain_clips_renewals_stops_pending_and_preserves_settlement() {
+    let (rig, meter, admin) = configured(Some(12)).await;
+    let lead = crate::admin::node::Lead::new(admin).await;
+    let mut m = meter.open().await;
+    let mut peer = rig.relay.open().await;
+    assert!(rig.capabilities(&rig.alice).await.is_empty());
+    json_req(
+        &rig.app,
+        rig.post("sessions", Uuid::new_v4()),
+        rig.request.clone(),
+        503,
+    )
+    .await
+    .error("relay_unavailable");
+    lead.open().await;
+    assert_eq!(rig.capabilities(&rig.alice).await.len(), 1);
+    let (active, grant) = metered(&mut peer, &rig, &mut m).await;
+    let key = Uuid::new_v4();
+    let ticket = rig.issue(key).await;
+    let unfinished = accept(&mut peer, &rig.issue(Uuid::new_v4()).await).await;
+    advance(&mut peer, &unfinished, SessionState::Connecting, 1).await;
+    let early = m
+        .acquire(&m.task(unfinished.session_id, Kind::Terminal))
+        .await;
+    assert!(early.allocation.same_share(&grant.allocation));
+    let state = lead.mode("drain").await;
+    assert_eq!(state["mode"], "drain");
+    revoked(&mut peer, &unfinished).await;
+    denied(&mut peer, redeem(&ticket)).await;
+    denied(
+        &mut peer,
+        Up::Progress(progress(&unfinished, SessionState::Ready, 2)),
+    )
+    .await;
+    assert!(rig.capabilities(&rig.alice).await.is_empty());
+    json_req(
+        &rig.app,
+        rig.post("sessions/replace", key)
+            .header("x-ticket-generation", "1"),
+        rig.request.clone(),
+        503,
+    )
+    .await
+    .error("relay_unavailable");
+    m.reject(Wire::Acquire(m.task(active.session_id, Kind::Terminal)))
+        .await;
+    let scope = grant.allocation.scope;
+    let Wire::Renewed(clipped) = m.call(Wire::Renew(scope)).await else {
+        panic!("draining share was lost")
+    };
+    assert!(clipped.ttl_ms.get() <= 12_000);
+    assert!(clipped.expires_at.unix_millis() <= state["drain_until_ms"].as_i64().unwrap());
+    for seq in [1, 1, 2] {
+        let Down::Renewed(reply) = exchange(&mut peer, renewal(&active, seq)).await else {
+            panic!("draining lease lost")
+        };
+        assert!(reply.payload.lease_ttl_ms.get() <= 12_000);
+    }
+    m.report(&early, 1, 0, 0, true).await;
+    assert_eq!(lead.mode("stop").await["mode"], "locked");
+    revoked(&mut peer, &active).await;
+    assert_eq!(metering::read(&mut m.socket).await.body, Wire::Stop(scope));
+    denied(&mut peer, renewal(&active, 3)).await;
+    m.reject(Wire::Renew(scope)).await;
+    m.report(&grant, 1, 18, 15, true).await;
+    m.settle(&grant, 2, 18, 15).await;
+    let usage = usage(&rig, &rig.alice).await;
+    assert_eq!(usage["high_speed_bytes"], "33");
+    assert_eq!(usage["reserved_bytes"], "0");
+    lead.open().await;
+    denied(&mut peer, redeem(&ticket)).await;
+    denied(&mut peer, renewal(&active, 4)).await;
+    assert_ne!(
+        rig.issue(Uuid::new_v4()).await.session_id,
+        active.session_id
+    );
+}
+
+#[tokio::test]
+async fn budget_low_water_drain_closes_ready_terminal_and_stops_shared_permission_on_deadline() {
+    let (rig, meter, admin) = configured(Some(1)).await;
+    let lead = crate::admin::node::Lead::new(admin).await;
+    lead.open().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let (session, grant) = metered(&mut peer, &rig, &mut m).await;
+    let low = lead.sample(796_500_000_000).await;
+    assert_eq!(low["mode"], "drain");
+    assert_eq!(low["reason"], "low");
+    // Only the real maintenance worker can deliver these unsolicited events.
+    let Down::Revoked(event) = read(&mut peer).await else {
+        panic!("no drain revocation")
+    };
+    assert_eq!(event.session_id, session.session_id);
+    assert_eq!(
+        metering::read(&mut m.socket).await.body,
+        Wire::Stop(grant.allocation.scope)
+    );
+    let state = lead.current().await;
+    assert_eq!(state["mode"], "locked");
+    assert_eq!(state["reason"], "deadline");
+    m.report(&grant, 1, 1, 0, true).await;
+    m.settle(&grant, 1, 1, 0).await;
+    assert!(rig.capabilities(&rig.alice).await.is_empty());
+}
+
+#[tokio::test]
+async fn budget_drain_permits_orderly_close_before_or_after_final_accounting() {
+    let (rig, meter, admin) = configured(Some(12)).await;
+    let lead = crate::admin::node::Lead::new(admin).await;
+    lead.open().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let (one, first) = metered(&mut peer, &rig, &mut m).await;
+    let (two, second) = metered(&mut peer, &rig, &mut m).await;
+    assert!(first.allocation.same_share(&second.allocation));
+    assert_eq!(lead.mode("drain").await["mode"], "drain");
+    m.report(&second, 1, 3, 7, true).await;
+    for task in [&two, &one] {
+        advance(&mut peer, task, SessionState::Closing, 3).await;
+        advance(&mut peer, task, SessionState::Closed, 4).await;
+    }
+    m.report(&first, 1, 6, 9, true).await;
+    m.settle(&first, 2, 9, 16).await;
+    let total = usage(&rig, &rig.alice).await;
+    assert_eq!(total["high_speed_bytes"], "25");
+    assert_eq!(total["reserved_bytes"], "0");
+    assert!(rig.capabilities(&rig.alice).await.is_empty());
 }

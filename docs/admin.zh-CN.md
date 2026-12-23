@@ -32,7 +32,7 @@ target/debug/dn7-server --data-dir .local --admin-dir /path/to/private/admin
 
 | 角色 | 权限 |
 | --- | --- |
-| `observer` | 账户统计、Relay 控制连接与终端数、Agent 数量 |
+| `observer` | 账户统计、Relay 控制连接与终端数、Agent 数量、[节点额度](node-budget.zh-CN.md) |
 | `support` | 概览、脱敏账户列表、暂停与恢复账户 |
 | `auditor` | 概览、审计日志 |
 | `administrator` | 全部视图、账户操作以及变更其他管理员的权限 |
@@ -48,15 +48,16 @@ target/debug/dn7-server --data-dir .local --admin-dir /path/to/private/admin
 | `POST /auth/login` 携带 `username` 和 `password` | 200，返回 `operator`、`csrf_token` 和 Unix 秒格式的 `expires_at` |
 | `GET /auth/me`、`POST /auth/logout` | 当前登录信息，退出成功后返回 204 |
 | `GET /overview` | 查询时的统计数量和控制连接状态 |
+| `GET /node-budget`、`PUT /node-budget/snapshot`、`PUT /node-budget/mode` | [供应商流量停用线和节点控制](node-budget.zh-CN.md)，仅管理员可写 |
 | `GET /accounts`、`GET /operators`、`GET /audit` | `items` 最多 40 条，`next_cursor` 为后续游标或 null。用户与管理员使用 `after`，审计序号倒序使用 `before`。 |
 | `PUT /accounts/{id}/state` | 204，发送布尔值 `suspended`。 |
 | `PUT /operators/{id}/access` | 204，发送 `role` 和布尔值 `enabled`。 |
 
-两个 PUT 均需把列表中的版本加双引号放入 `If-Match`，并发送 `confirm: true` 和取值为 `review`、`security` 或 `request` 的 `reason`。操作者不能修改自己的角色或停用自己。操作中断后请先刷新确认结果。
+账户状态和管理员权限的 PUT 均需把列表中的版本加双引号放入 `If-Match`，并发送 `confirm: true` 和取值为 `review`、`security` 或 `request` 的 `reason`。操作者不能修改自己的角色或停用自己。操作中断后请先刷新确认结果。
 
 **暂停账户会结束其全部浏览器登录、撤销终端和文件访问并永久退役当前 Agent 绑定。** 恢复后保留已保存的主机，用户需要重新登录并重新配对新安装。旧设备凭据继续失效。
 
-账户和权限变更与对应审计记录在同一事务中提交。日志包含服务端时间、操作者和对象 ID、操作、结果及有限的变更信息，不记录凭据、邮箱、主机、文件名或终端内容。数据库拒绝直接修改或删除审计行。仍需独立保护数据目录，防范本地特权写入。外部审计留存、多因素认证、节点排空、支付处理、订单和流量计费留待后续实现。
+账户和权限变更与对应审计记录在同一事务中提交。日志包含服务端时间、操作者和对象 ID、操作、结果及有限的变更信息，不记录凭据、邮箱、主机、文件名或终端内容。数据库拒绝直接修改或删除审计行。仍需独立保护数据目录，防范本地特权写入。外部审计留存、多因素认证、供应商自动对账、支付处理、订单和流量计费留待后续实现。
 
 运行 `cargo test --frozen` 验证[管理员隔离和回滚](../tests/admin/mod.rs)、[独立进程启动](../tests/process.rs)、[终端撤销](../tests/terminal/mod.rs)及 [Agent 退役](../tests/agent/mod.rs)。
 

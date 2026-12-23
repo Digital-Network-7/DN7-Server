@@ -168,6 +168,54 @@ impl Registry {
         Ok(())
     }
 
+    pub(crate) fn enforce(
+        &mut self,
+        tx: &Transaction<'_>,
+        wall: i64,
+        node: crate::node::Window,
+        metering: &crate::metering::Registry,
+    ) -> Result<()> {
+        use crate::{
+            metering::{Access, Proof},
+            node::Window,
+        };
+        use dn7_protocol::{metering::v1::Kind, transfer::v1::Phase};
+        let mode = node.current();
+        if matches!(mode, Window::Unmanaged | Window::Open(_)) {
+            return Ok(());
+        }
+        let mut stopped = Vec::new();
+        for (id, task) in &mut self.active {
+            if let Window::Draining { cutoff, fence, .. } = mode
+                && matches!(task.status().phase, Phase::Streaming | Phase::Committing)
+            {
+                // An initial Streaming ACK can precede the first allocation.
+                // Require evidence of delivery for a metered file, but allow
+                // its already completed traffic to be followed by the result.
+                let kind = match task.grant.operation {
+                    Operation::Upload => Some(Kind::Upload),
+                    Operation::Download => Some(Kind::Download),
+                    Operation::List => None,
+                };
+                let established = match kind {
+                    Some(kind) => matches!(
+                        metering.business(tx, kind, id, Proof::Final)?,
+                        Access::Allowed(_)
+                    ),
+                    None => true,
+                };
+                if established && task.drain(self.base, cutoff, fence) {
+                    continue;
+                }
+            }
+            stopped.push(*id);
+        }
+        for id in stopped {
+            self.interrupt(tx, id, Interruption::Lost, wall)?;
+        }
+        Ok(())
+    }
+
     fn interrupt(
         &mut self,
         tx: &Transaction<'_>,
@@ -327,6 +375,7 @@ impl Registry {
         epoch: Uuid,
         request: Message,
         metering: &crate::metering::Registry,
+        node: crate::node::Window,
     ) -> Result<Reply> {
         let now = Instant::now();
         if self.live(now).is_none_or(|(_, link)| link.epoch != epoch) {
@@ -353,7 +402,8 @@ impl Registry {
         let (id, result) = match request.body {
             Body::Redeem(r) => {
                 let id = r.transfer_id;
-                let result = if let Some(task) = self.active.get_mut(&id)
+                let result = if node.admitting()
+                    && let Some(task) = self.active.get_mut(&id)
                     && let Some(grant) = task.redeem(&self.key, r, self.base, now)
                 {
                     journal::redeem(tx, &grant, wall)?;
@@ -382,7 +432,7 @@ impl Registry {
                 request_id: Some(request_id),
                 body,
             },
-            guards: crate::transport::Guards::new(gate, traffic),
+            guards: crate::transport::Guards::new(gate.map(|g| node.clip(g)), traffic),
         })
     }
 

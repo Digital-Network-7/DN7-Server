@@ -70,7 +70,7 @@ async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
                     _ => break
                 };
                 deadline=Instant::now()+IDLE;
-                db.coordinated(move |tx,wall,registry|registry.terminals.handle(tx,epoch,msg,wall,&registry.metering))
+                db.coordinated(move |tx,wall,registry|registry.terminals.handle(tx,epoch,msg,wall,&registry.metering,registry.node))
                     .await.map_err(store_error)?
             }
         };

@@ -137,11 +137,23 @@ pub(super) async fn login(
 }
 
 impl Admin {
-    pub(super) async fn authorize<T, F>(
+    pub(super) async fn authorize<T, F>(&self, state: &State, event: Event, execute: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, &mut Registry, i64, Operator, &mut Event) -> Result<T>
+            + Send
+            + 'static,
+    {
+        self.authorize_projected(state, event, execute, |_, _, _| Ok(()))
+            .await
+    }
+
+    pub(super) async fn authorize_projected<T, F>(
         &self,
         state: &State,
         mut event: Event,
         execute: F,
+        project: crate::store::Projection<Result<T>>,
     ) -> Result<T>
     where
         T: Send + 'static,
@@ -152,7 +164,7 @@ impl Admin {
         let key = self.digest();
         state
             .db
-            .coordinated(move |tx, now, registry| {
+            .coordinated_projected(move |tx, now, registry| {
                 let operator = tx
                     .query_row(
                         "SELECT o.id,o.username,o.role,o.enabled,o.version FROM admin_sessions s
@@ -189,7 +201,7 @@ impl Admin {
                     event.record(tx, now, Some(&actor), outcome)?;
                 }
                 Ok(result)
-            })
+            },project)
             .await?
     }
 }

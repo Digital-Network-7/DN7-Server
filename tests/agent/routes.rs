@@ -578,3 +578,45 @@ async fn persistent_epoch_is_an_unsigned_decimal_and_never_wraps() {
     ask(&mut agent, "route.allocate", control, "route.unavailable").await;
     check(&rig, &binding, false).await;
 }
+
+#[tokio::test]
+async fn budget_drain_evicts_standby_without_losing_agent_control_or_reusing_an_epoch() {
+    let agents = Config::new();
+    let standby = Standby::new(&agents);
+    let budget = crate::admin::node::policy(&standby.config, 12);
+    let (rig, admin) = Rig::with_policy(true, agents, Some(&standby.path), Some(&budget)).await;
+    let lead = crate::admin::node::Lead::new(admin.unwrap()).await;
+    let binding = rig.bind(0, None).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let mut relay = standby.open().await;
+    ask(
+        &mut agent,
+        "route.allocate",
+        control.clone(),
+        "route.unavailable",
+    )
+    .await;
+    lead.open().await;
+    let route = establish(&mut agent, &mut relay, &control, 1).await;
+    check(&rig, &binding, true).await;
+    assert_eq!(lead.mode("drain").await["mode"], "drain");
+    expect_revoked(&mut agent, &route).await;
+    expect_stop(&mut relay, &route).await;
+    check(&rig, &binding, false).await;
+    ask(
+        &mut agent,
+        "route.allocate",
+        control.clone(),
+        "route.unavailable",
+    )
+    .await;
+    assert_eq!(lead.mode("stop").await["mode"], "locked");
+    lead.open().await;
+    let fresh = establish(&mut agent, &mut relay, &control, 2).await;
+    assert_ne!(fresh["route_id"], route["route_id"]);
+    check(&rig, &binding, true).await;
+    assert_eq!(lead.mode("stop").await["mode"], "locked");
+    expect_revoked(&mut agent, &fresh).await;
+    expect_stop(&mut relay, &fresh).await;
+    check(&rig, &binding, false).await;
+}

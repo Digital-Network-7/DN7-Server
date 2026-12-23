@@ -23,6 +23,25 @@ impl Validity {
         )
     }
 
+    pub(crate) fn milliseconds(start: i64, end: i64, mono: Instant) -> Result<Self> {
+        let absolute = |ms: i64| {
+            UNIX_EPOCH
+                .checked_add(Duration::from_millis(ms as u64))
+                .ok_or(Error::Unavailable)
+        };
+        if start <= 0 || end <= start {
+            return Err(Error::Unavailable);
+        }
+        let deadline = mono
+            .checked_add(Duration::from_millis((end - start) as u64))
+            .ok_or(Error::Unavailable)?;
+        Ok(Self {
+            from: absolute(start)?,
+            until: absolute(end)?,
+            deadline,
+        })
+    }
+
     pub(crate) fn seconds(start: i64, end: i64) -> Result<Self> {
         let date = |timestamp: i64| {
             UNIX_EPOCH

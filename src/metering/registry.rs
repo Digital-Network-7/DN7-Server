@@ -239,6 +239,7 @@ impl Registry {
         wall: i64,
         terminals: &mut terminal::Registry,
         transfers: &mut transfer::Registry,
+        node: crate::node::Window,
     ) -> Result<()> {
         if self.failed {
             ledger::recover(tx)?;
@@ -263,8 +264,41 @@ impl Registry {
             return Ok(());
         }
         ledger::advance(tx, wall_ms()?)?;
-        for item in self.live.values() {
-            if now >= item.until || !item.validity.live(now) {
+        for item in self.live.values_mut() {
+            use crate::node::Window;
+            let stopped = match node.current() {
+                Window::Locked => true,
+                Window::Draining { cutoff, fence, .. } => {
+                    if fence {
+                        item.stop = watch::channel(()).0;
+                    }
+                    item.validity = item.validity.intersect(cutoff);
+                    item.until = item.until.min(cutoff.deadline);
+                    // On entry, stop an allocation whose tasks never got ready.
+                    // A normal close after entry may precede the final meter report.
+                    if !fence || item.tasks.is_empty() {
+                        false
+                    } else {
+                        let policy = self
+                            .policies
+                            .get(&item.scope.instance_id)
+                            .ok_or(Error::Unavailable)?;
+                        let business = Business {
+                            tx,
+                            terminals,
+                            transfers,
+                            policy,
+                        };
+                        let active = business
+                            .spec(&item.budget)
+                            .and_then(|spec| business.outstanding(item.scope, spec))
+                            .map_err(|_| Error::Unavailable)?;
+                        active.is_empty()
+                    }
+                }
+                _ => false,
+            };
+            if stopped || now >= item.until || !item.validity.live(now) {
                 ledger::drain(tx, item.scope)?
             }
             if !ledger::active(tx, item.scope)? {
@@ -409,6 +443,9 @@ impl Registry {
                 return Ok((Body::Returned(receipt), None));
             }
             Body::Acquire(request) => {
+                if !db.node.admitting() {
+                    return Err(Denial::Unavailable.into());
+                }
                 let spec = business.spec(&request.budget_ref)?;
                 let (task, limit) = business.task(&request, spec)?.ok_or(Denial::Forbidden)?;
                 let (grant, pending) = book.reserve(&db.plans, spec, &request, end, limit)?;
@@ -425,12 +462,23 @@ impl Registry {
                 if tasks.is_empty() {
                     return Err(Denial::Expired.into());
                 }
+                let end = match db.node.current() {
+                    crate::node::Window::Locked => return Err(Denial::Expired.into()),
+                    crate::node::Window::Draining { cutoff, .. } => {
+                        let mut bound = live.validity.intersect(cutoff);
+                        bound.deadline = bound.deadline.min(live.until);
+                        let ttl = bound.ttl(now, cap).ok_or(Denial::Expired)?;
+                        end.min(live.expires_ms).min(ms + i64::from(ttl.get()))
+                    }
+                    _ => end,
+                };
                 let grant = book.renew(spec, scope, key, end)?;
                 (grant, tasks, None, None)
             }
             _ => return Err(Denial::Forbidden.into()),
         };
-        let gate = registry.watch(&grant, tasks, validity, sent, pending)?;
+        let mut gate = registry.watch(&grant, tasks, validity, sent, pending)?;
+        gate.share = db.node.clip(gate.share);
         let body = match attached {
             Some(q) => Body::Granted(Granted {
                 allocation: grant,

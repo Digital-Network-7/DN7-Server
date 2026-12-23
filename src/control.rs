@@ -27,12 +27,16 @@ impl Controller {
     pub(crate) async fn open(
         dir: &Path,
         origin: &str,
-        relay: Option<&Path>,
-        agents: Option<&Path>,
-        files: Option<&Path>,
-        routes: Option<&Path>,
-        metering: Option<&Path>,
+        dirs: crate::ControlDirectories<'_>,
     ) -> Result<Self, StartupError> {
+        let crate::ControlDirectories {
+            relay,
+            agents,
+            files,
+            routes,
+            metering,
+            node_budget,
+        } = dirs;
         let mut keys = Keys::default();
         let (terminals, relay) = match relay {
             None => (
@@ -103,7 +107,26 @@ impl Controller {
                 (registry, Some((listener, endpoint)))
             }
         };
+        let budget = match node_budget {
+            None => Default::default(),
+            Some(dir) => {
+                let roles = [
+                    terminals.meter_profile().map(|p| p.0),
+                    transfers.meter_profile().map(|p| p.0),
+                    standby.relay_id(),
+                ];
+                let mut ids = roles.into_iter().flatten();
+                let approved = ids.next().ok_or(StartupError::NodeBudget)?;
+                if ids.any(|id| id != approved) {
+                    return Err(StartupError::NodeBudget);
+                }
+                crate::capacity::OperatorBudget::load(dir, approved)
+                    .map_err(|_| StartupError::NodeBudget)?
+            }
+        };
         let registry = Registry {
+            budget,
+            node: Default::default(),
             metering: traffic,
             routes: standby,
             plans: crate::membership::Catalog::load(dir).map_err(|_| StartupError::Membership)?,

@@ -56,12 +56,14 @@ fn grant(status: StatusCode, issued: Issued) -> Result<Response> {
 async fn capabilities(App(state): App<State>, session: Session) -> Result<Response> {
     let items = session
         .coordinated(&state, |tx, user, login, _, registry| {
-            if !registry.metering.permits(
-                tx,
-                &registry.plans,
-                crate::metering::Service::Terminal,
-                &user.id,
-            )? {
+            if !registry.node.admitting()
+                || !registry.metering.permits(
+                    tx,
+                    &registry.plans,
+                    crate::metering::Service::Terminal,
+                    &user.id,
+                )?
+            {
                 return Ok(Vec::new());
             }
             registry.terminals.capabilities(
@@ -79,12 +81,14 @@ async fn capabilities(App(state): App<State>, session: Session) -> Result<Respon
 async fn create(App(state): App<State>, session: Session, op: Operation) -> Result<Response> {
     let issued = session
         .coordinated(&state, move |tx, user, login, wall, registry| {
-            if !registry.metering.permits(
-                tx,
-                &registry.plans,
-                crate::metering::Service::Terminal,
-                &user.id,
-            )? {
+            if !registry.node.admitting()
+                || !registry.metering.permits(
+                    tx,
+                    &registry.plans,
+                    crate::metering::Service::Terminal,
+                    &user.id,
+                )?
+            {
                 return Err(Error::RelayUnavailable);
             }
             registry.terminals.create(
@@ -131,12 +135,14 @@ async fn replace(
     }
     let issued = session
         .coordinated(&state, move |tx, user, login, wall, registry| {
-            if !registry.metering.permits(
-                tx,
-                &registry.plans,
-                crate::metering::Service::Terminal,
-                &user.id,
-            )? {
+            if !registry.node.admitting()
+                || !registry.metering.permits(
+                    tx,
+                    &registry.plans,
+                    crate::metering::Service::Terminal,
+                    &user.id,
+                )?
+            {
                 return Err(Error::RelayUnavailable);
             }
             registry.terminals.replace(

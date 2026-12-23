@@ -16,6 +16,12 @@ pub(super) enum Action {
     MembershipRead,
     MembershipChange,
     MembershipReplay,
+    BudgetRead,
+    BudgetSnapshot,
+    BudgetStop,
+    BudgetDrain,
+    BudgetResume,
+    BudgetReplay,
     Operators,
     OperatorAccess,
     Audit,
@@ -34,6 +40,12 @@ impl Action {
             Self::MembershipRead => "membership.read",
             Self::MembershipChange => "membership.change",
             Self::MembershipReplay => "membership.replay",
+            Self::BudgetRead => "budget.read",
+            Self::BudgetSnapshot => "budget.snapshot",
+            Self::BudgetStop => "budget.stop",
+            Self::BudgetDrain => "budget.drain",
+            Self::BudgetResume => "budget.resume",
+            Self::BudgetReplay => "budget.replay",
             Self::Operators => "operators.list",
             Self::OperatorAccess => "operator.access",
             Self::Audit => "audit.list",
@@ -46,7 +58,13 @@ impl Action {
             Self::Accounts | Self::AccountState => {
                 matches!(role, Role::Support | Role::Administrator)
             }
+            Self::BudgetRead => matches!(role, Role::Observer | Role::Administrator),
             Self::Operators
+            | Self::BudgetSnapshot
+            | Self::BudgetStop
+            | Self::BudgetDrain
+            | Self::BudgetResume
+            | Self::BudgetReplay
             | Self::OperatorAccess
             | Self::MembershipRead
             | Self::MembershipChange

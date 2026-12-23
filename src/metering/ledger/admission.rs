@@ -368,6 +368,7 @@ impl Ledger<'_> {
             return Err(Denial::Expired.into());
         }
         let end = self.deadline(spec, member, period.ends_at, until)?;
+        let previous_end = share.allocation.expires_at.unix_millis();
         let mut grant = share.allocation;
         grant.ttl_ms = ttl(self.now, end)?;
         grant.issued_at = stamp(self.now)?;
@@ -383,6 +384,11 @@ impl Ledger<'_> {
                 end
             ],
         )?;
+        // A constrained renewal (operator drain or shorter certificate)
+        // cannot release the reservation backing an earlier, longer grant.
+        if end <= previous_end {
+            return Ok(grant);
+        }
         if self.tx.execute(
             "UPDATE traffic_allocations SET permission=?, expires_ms=?, rate_until_ms=?
             WHERE allocation_id=? AND phase='active'",

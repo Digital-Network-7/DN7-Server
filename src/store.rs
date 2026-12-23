@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_metering.sql"),
     include_str!("../migrations/0010_metering_delivery.sql"),
     include_str!("../migrations/0011_traffic_history.sql"),
+    include_str!("../migrations/0012_node_budget.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -42,6 +43,8 @@ pub(crate) struct Registry {
     pub(crate) agents: agent::Registry,
     pub(crate) transfers: transfer::Registry,
     pub(crate) routes: crate::routes::Registry,
+    pub(crate) budget: crate::capacity::OperatorBudget,
+    pub(crate) node: crate::node::Window,
     pub(crate) metering: crate::metering::Registry,
     pub(crate) plans: crate::membership::Catalog,
 }
@@ -52,18 +55,35 @@ impl Registry {
             || self.transfers.needs_maintenance()
             || self.routes.needs_maintenance()
             || self.metering.needs_maintenance()
+            || self.budget.enabled()
     }
     fn maintain(&mut self, tx: &Transaction<'_>) -> Result<()> {
         let wall = wall()?;
-        self.terminals.maintain(tx, wall, Instant::now())?;
-        self.transfers.maintain(tx, wall, Instant::now())?;
-        self.routes.maintain(tx, &mut self.agents)?;
-        self.metering
-            .maintain(tx, wall, &mut self.terminals, &mut self.transfers)
+        let now = Instant::now();
+        let ms = crate::capacity::now_ms()?;
+        let decision = self.budget.observe(tx, ms, now)?;
+        self.node = self.node.next(decision, ms, now)?.current();
+        self.terminals.maintain(tx, wall, now)?;
+        self.transfers.maintain(tx, wall, now)?;
+        self.terminals.enforce(tx, wall, self.node)?;
+        self.transfers
+            .enforce(tx, wall, self.node, &self.metering)?;
+        self.routes.maintain(tx, &mut self.agents, self.node)?;
+        self.metering.maintain(
+            tx,
+            wall,
+            &mut self.terminals,
+            &mut self.transfers,
+            self.node,
+        )
     }
 }
 
 type Job = Box<dyn FnOnce(&mut Connection, &mut Registry) + Send>;
+
+// A response that reports a mutable decision can read the final head after
+// maintenance. This function has no mutable access to the role registries.
+pub(crate) type Projection<T> = fn(&Transaction<'_>, &Registry, &mut T) -> Result<()>;
 
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -87,6 +107,8 @@ impl Store {
                 agents: agent::Registry::new(Default::default()),
                 transfers: transfer::Registry::dormant()?,
                 routes: crate::routes::Registry::default(),
+                budget: Default::default(),
+                node: Default::default(),
                 metering: Default::default(),
                 plans: crate::membership::Catalog::load(dir)?,
             },
@@ -100,11 +122,15 @@ impl Store {
         let mut db = connect(dir)?;
         migrate(&mut db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        registry.metering.enforce_mode(
+        let data_roles = registry.terminals.meter_profile().is_some()
+            || registry.transfers.meter_profile().is_some();
+        registry.budget.recover(
             &tx,
-            registry.terminals.meter_profile().is_some()
-                || registry.transfers.meter_profile().is_some(),
+            data_roles || registry.routes.relay_id().is_some(),
+            crate::capacity::now_ms()?,
+            Instant::now(),
         )?;
+        registry.metering.enforce_mode(&tx, data_roles)?;
         registry.terminals.reset(&tx)?;
         registry.transfers.reset(&tx, wall()?)?;
         registry.routes.reset(&tx)?;
@@ -143,16 +169,29 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
     {
-        self.enqueue(operation, false).await
+        self.coordinated_projected(operation, |_, _, _| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn coordinated_projected<T, F>(
+        &self,
+        operation: F,
+        project: Projection<T>,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
+    {
+        self.enqueue(operation, false, project).await
     }
 
     /// The timer occupies one bounded queue slot, even while the browser
     /// API is saturated. Its deadline belongs to the control service.
     pub(crate) async fn maintenance(&self) -> Result<()> {
-        self.enqueue(|_, _, _| Ok(()), true).await
+        self.enqueue(|_, _, _| Ok(()), true, |_, _, _| Ok(())).await
     }
 
-    async fn enqueue<T, F>(&self, operation: F, wait: bool) -> Result<T>
+    async fn enqueue<T, F>(&self, operation: F, wait: bool, project: Projection<T>) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
@@ -191,10 +230,13 @@ impl Store {
                 }
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let before = tx.total_changes();
-                let result = operation(&tx, wall()?, registry)?;
-                if tx.total_changes() != before && registry.needs_maintenance() {
+                let mut result = operation(&tx, wall()?, registry)?;
+                if registry.budget.enabled()
+                    || (tx.total_changes() != before && registry.needs_maintenance())
+                {
                     registry.maintain(&tx)?;
                 }
+                project(&tx, registry, &mut result)?;
                 tx.commit()?;
                 registry.agents.committed();
                 registry.routes.committed();

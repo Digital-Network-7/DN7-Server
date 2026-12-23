@@ -324,6 +324,11 @@ async fn concurrent_admin_changes_cannot_disable_every_administrator_or_edit_sel
     )
     .await
     .error("forbidden");
+    let mut disguised = access("observer", true);
+    disguised["role"] = json!({"observer":null});
+    json_req(&admin, lead.change(&path(&second), 1), disguised, 400)
+        .await
+        .error("invalid_input");
     let disable = |caller: &Operator, target: &Operator| {
         let body = Body::from(access("administrator", false).to_string());
         admin.clone().oneshot(
@@ -503,3 +508,6 @@ async fn bounded_account_and_audit_pages_have_stable_distinct_cursors() {
 }
 
 mod membership;
+
+mod capacity;
+pub(crate) mod node;

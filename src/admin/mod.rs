@@ -2,6 +2,7 @@
 //! create an operator. No role can retrieve credentials or terminal data.
 mod audit;
 mod auth;
+mod capacity;
 mod membership;
 mod operations;
 
@@ -31,7 +32,7 @@ struct Config {
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String", rename_all = "lowercase")]
 enum Role {
     Observer,
     Support,
@@ -49,6 +50,13 @@ impl Role {
         }
     }
 }
+impl TryFrom<String> for Role {
+    type Error = &'static str;
+    fn try_from(raw: String) -> std::result::Result<Self, Self::Error> {
+        raw.parse().map_err(|_| "invalid operator role")
+    }
+}
+
 impl FromStr for Role {
     type Err = Error;
     fn from_str(name: &str) -> Result<Self> {
@@ -184,6 +192,9 @@ impl Controller {
             .route("/admin/v1/auth/me", get(auth::me))
             .route("/admin/v1/auth/logout", post(auth::logout))
             .route("/admin/v1/overview", get(operations::overview))
+            .route("/admin/v1/node-budget", get(capacity::read))
+            .route("/admin/v1/node-budget/snapshot", put(capacity::snapshot))
+            .route("/admin/v1/node-budget/mode", put(capacity::mode))
             .route("/admin/v1/accounts", get(operations::accounts))
             .route(
                 "/admin/v1/accounts/{id}/state",

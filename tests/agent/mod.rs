@@ -113,17 +113,28 @@ impl Rig {
         config: Config,
         routes: Option<&Data>,
     ) -> (Self, Option<Router>) {
+        Self::with_policy(managed, config, routes, None).await
+    }
+
+    async fn with_policy(
+        managed: bool,
+        config: Config,
+        routes: Option<&Data>,
+        policy: Option<&Data>,
+    ) -> (Self, Option<Router>) {
         let data = Data::new();
         if managed {
             super::admin::provision(&data, "lead", "administrator").await;
         }
-        let (app, server) = dn7_server::control_plane_with_routes(
+        let (app, server) = dn7_server::control_plane_with_options(
             &data.0,
             ORIGIN,
-            None,
-            Some(&config.path.0),
-            None,
-            routes.map(|d| d.0.as_path()),
+            dn7_server::ControlDirectories {
+                agents: Some(&config.path.0),
+                routes: routes.map(|d| d.0.as_path()),
+                node_budget: policy.map(|p| p.0.as_path()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

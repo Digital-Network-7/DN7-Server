@@ -32,7 +32,7 @@ target/debug/dn7-server --data-dir .local --admin-dir /path/to/private/admin
 
 | Role | Access |
 | --- | --- |
-| `observer` | Aggregate account, Relay control/session and Agent counts |
+| `observer` | Aggregate account, Relay control/session and Agent counts, [node budget](node-budget.md) |
 | `support` | Overview, masked accounts, suspension and restoration |
 | `auditor` | Overview and audit events |
 | `administrator` | All views, account operations and access changes for other operators |
@@ -48,15 +48,16 @@ Use paths relative to `/admin/v1`. UTF-8 JSON bodies are limited to 16 KiB. Logi
 | `POST /auth/login` with `username` and `password` | 200 with `operator`, `csrf_token`, `expires_at` (Unix seconds) |
 | `GET /auth/me`, `POST /auth/logout` | Current login or 204 after logout |
 | `GET /overview` | Counts and control connectivity at the observation time |
+| `GET /node-budget`, `PUT /node-budget/snapshot`, `PUT /node-budget/mode` | [Provider limits and node admission](node-budget.md), administrator-only writes |
 | `GET /accounts`, `GET /operators`, `GET /audit` | `items` with up to 40 results and `next_cursor` or null. Use `after` for accounts and operators, `before` for descending audit sequences. |
 | `PUT /accounts/{id}/state` | 204. Send a boolean `suspended`. |
 | `PUT /operators/{id}/access` | 204. Send `role` and a boolean `enabled`. |
 
-Both PUTs require the listed version in a quoted `If-Match` header, `confirm: true` and a `reason` of `review`, `security` or `request`. Requesting operators cannot change their own roles or disable themselves. Refresh before retrying an interrupted action.
+Account and operator access PUTs require the listed version in a quoted `If-Match` header, `confirm: true` and a `reason` of `review`, `security` or `request`. Requesting operators cannot change their own roles or disable themselves. Refresh before retrying an interrupted action.
 
 **Suspension ends every browser session, invalidates terminal and file access and permanently retires existing Agent bindings.** Restoring access preserves saved hosts but requires a new login and fresh Agent enrollment. Old installation credentials stay revoked.
 
-Account and access changes commit with their audit entries. Audit records include a server timestamp, actor and subject IDs, operation, outcome and bounded change metadata. Audit writes exclude credentials, emails, hosts, file names and terminal content. The local database rejects direct updates or deletions of audit rows. Protect the entire directory independently from privileged local writers. External audit retention, MFA, node draining, payment processing, orders and network billing remain future work.
+Account and access changes commit with their audit entries. Audit records include a server timestamp, actor and subject IDs, operation, outcome and bounded change metadata. Audit writes exclude credentials, emails, hosts, file names and terminal content. The local database rejects direct updates or deletions of audit rows. Protect the entire directory independently from privileged local writers. External audit retention, MFA, automatic provider reconciliation, payment processing, orders and network billing remain future work.
 
 Only an administrator can [review and change personal membership](membership.md). Each operation requires its own entitlement revision, reason, confirmation and idempotency key.
 
