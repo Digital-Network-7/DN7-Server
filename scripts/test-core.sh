@@ -16,11 +16,12 @@ cd "$work"
 repo=$(sed -n 's/^repository=//p' core.lock)
 tag=$(sed -n 's/^tag=//p' core.lock)
 ref=refs/tags/$tag
-core=.deps/DN7-Core-enrollment
+core=.deps/DN7-Core-route-v1
 base=$(sed -n 's/^commit=//p' core.lock)
 agent=$(sed -n 's/^agent_commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
 enrollment=$(sed -n 's/^enrollment_commit=//p' core.lock)
+route=$(sed -n 's/^route_commit=//p' core.lock)
 git init --quiet --bare --object-format=sha256 mirror
 git -C mirror fetch --quiet --no-tags "file://$source_dir/$core" "$ref:$ref" refs/remotes/origin/main:refs/heads/main
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/mirror.insteadOf" GIT_CONFIG_VALUE_0="$repo"
@@ -65,6 +66,10 @@ sed "s/^enrollment_commit=.*/enrollment_commit=$transfer/" "$source_dir/core.loc
 reject check 'missing file enrollment'
 sed "s/^enrollment_commit=.*/enrollment_commit=$agent/" "$source_dir/core.lock" >core.lock
 reject check 'descend from Transfer V1'
+sed "s/^route_commit=.*/route_commit=$enrollment/" "$source_dir/core.lock" >core.lock
+reject check 'missing Route V1'
+sed "s/^route_commit=.*/route_commit=$transfer/" "$source_dir/core.lock" >core.lock
+reject check 'descend from file enrollment'
 cp "$source_dir/core.lock" .
 
 printf 'local edits\n' >>"$core/README.md"
@@ -89,7 +94,7 @@ git -C "$core" checkout --quiet --detach "$wrong"
 reject prepare 'HEAD differs'
 [ "$(git -C "$core" rev-parse HEAD)" = "$wrong" ]
 git -C mirror fetch --quiet --no-tags "file://$PWD/$core" HEAD
-git -C "$core" checkout --quiet --detach "$enrollment"
+git -C "$core" checkout --quiet --detach "$route"
 sed "s/^agent_commit=.*/agent_commit=$wrong/" "$source_dir/core.lock" >core.lock
 reject check 'descend from the terminal baseline'
 cp "$source_dir/core.lock" .

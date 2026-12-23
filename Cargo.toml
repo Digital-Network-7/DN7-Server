@@ -11,11 +11,11 @@ repository = "https://github.com/Digital-Network-7/DN7-Server"
 unsafe_code = "forbid"
 
 [workspace]
-exclude = [".deps/DN7-Core-enrollment"]
+exclude = [".deps/DN7-Core-route-v1"]
 resolver = "3"
 
 [dependencies]
-dn7-protocol = { path = ".deps/DN7-Core-enrollment/crates/dn7-protocol" }
+dn7-protocol = { path = ".deps/DN7-Core-route-v1/crates/dn7-protocol" }
 futures-util = { version = "0.3", default-features = false, features = ["std","async-await","sink"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs","tls12"] }
 tokio-tungstenite = "0.28"
