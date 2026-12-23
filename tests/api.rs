@@ -535,3 +535,48 @@ async fn authentication_limit_persists_across_restart_and_expires() {
         .unwrap();
     json_req(&app, request("POST", "auth/register"), bad, 201).await;
 }
+
+#[tokio::test]
+async fn valid_credentials_can_replace_one_bad_cookie_but_not_ambiguous_cookies() {
+    let dir = Data::new();
+    let app = dir.router();
+    let account = credentials("repair@example.invalid");
+    let bad = "__Host-dn7_session=broken";
+    let first = json_req(
+        &app,
+        request("POST", "auth/register").header(header::COOKIE, bad),
+        account.clone(),
+        201,
+    )
+    .await
+    .browser();
+    empty(
+        &app,
+        request("GET", "auth/me").header(header::COOKIE, bad),
+        401,
+    )
+    .await
+    .error("unauthorized");
+    for duplicate in [
+        format!("{bad}; {}", first.cookie),
+        format!("{}; {bad}", first.cookie),
+    ] {
+        json_req(
+            &app,
+            request("POST", "auth/login").header(header::COOKIE, duplicate),
+            account.clone(),
+            400,
+        )
+        .await
+        .error("invalid_input");
+    }
+    let browser = json_req(
+        &app,
+        request("POST", "auth/login").header(header::COOKIE, bad),
+        account,
+        200,
+    )
+    .await
+    .browser();
+    empty(&app, browser.request("GET", "auth/me"), 200).await;
+}

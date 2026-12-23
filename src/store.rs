@@ -108,17 +108,43 @@ fn connect(dir: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+const MIGRATION_LOG: &str = "CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY, checksum BLOB NOT NULL
+        ) STRICT";
+
+fn catalog(db: &Connection) -> Result<Vec<String>> {
+    let mut statement = db.prepare(
+        "SELECT sql FROM sqlite_schema
+        WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY type, name",
+    )?;
+    Ok(statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// The history alone cannot detect a table dropped after a completed migration.
+fn verify_schema(tx: &Transaction<'_>) -> Result<()> {
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(MIGRATION_LOG)?;
+    for migration in MIGRATIONS {
+        reference.execute_batch(migration)?;
+    }
+    if catalog(&reference)? != catalog(tx)?
+        || tx.prepare("PRAGMA foreign_key_check")?.exists([])?
+        || tx.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok"
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
+
 fn migrate(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let app_id: i64 = tx.query_row("PRAGMA application_id", [], |row| row.get(0))?;
     let tables: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
     if app_id == 0 && tables == 0 {
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.execute_batch(
-            "CREATE TABLE schema_migrations (
-            version INTEGER PRIMARY KEY, checksum BLOB NOT NULL
-        ) STRICT",
-        )?;
+        tx.execute_batch(MIGRATION_LOG)?;
     } else if app_id != APPLICATION_ID {
         return Err(Error::Unavailable);
     }
@@ -148,6 +174,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
             )?;
         }
     }
+    verify_schema(&tx)?;
     tx.commit()?;
     let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if mode != "wal" {
@@ -250,6 +277,26 @@ mod tests {
         db.execute("UPDATE schema_migrations SET checksum=zeroblob(32)", [])
             .unwrap();
         assert!(migrate(&mut db).is_err());
+    }
+
+    #[test]
+    fn startup_checks_the_actual_schema_and_foreign_keys() {
+        let root = Temp::new();
+        let mut db = connect(&root.0).unwrap();
+        migrate(&mut db).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute(
+            "INSERT INTO browser_sessions VALUES(zeroblob(32),'orphan',1,2)",
+            [],
+        )
+        .unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        assert!(migrate(&mut db).is_err());
+        db.execute("DELETE FROM browser_sessions", []).unwrap();
+        migrate(&mut db).unwrap();
+        db.execute("DROP TABLE devices", []).unwrap();
+        assert!(migrate(&mut db).is_err());
+        assert!(db.prepare("SELECT * FROM devices").is_err());
     }
 
     #[tokio::test]

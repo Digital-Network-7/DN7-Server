@@ -117,14 +117,15 @@ impl Session {
                 if found.is_some() {
                     return Err(Error::InvalidInput);
                 }
-                let mut token = Zeroizing::new([0_u8; 32]);
-                if URL_SAFE_NO_PAD.decode_slice(value, token.as_mut()).ok() != Some(32) {
-                    return Err(Error::Unauthorized);
-                }
-                found = Some(Self(token));
+                found = Some(value);
             }
         }
-        Ok(found)
+        let Some(value) = found else { return Ok(None) };
+        let mut token = Zeroizing::new([0_u8; 32]);
+        if URL_SAFE_NO_PAD.decode_slice(value, token.as_mut()).ok() != Some(32) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Some(Self(token)))
     }
 
     fn digest(&self) -> digest::Digest {
@@ -284,7 +285,13 @@ async fn authenticate(
     input: Credentials,
     flow: Flow,
 ) -> Result<Response> {
-    let previous = Session::read(&headers)?.map(|session| session.digest());
+    // A single malformed HttpOnly cookie cannot be cleared from JavaScript.
+    // Fresh credentials may replace it. Multiple cookie values stay ambiguous.
+    let previous = match Session::read(&headers) {
+        Ok(Some(session)) => Some(session.digest()),
+        Ok(None) | Err(Error::Unauthorized) => None,
+        Err(error) => return Err(error),
+    };
     let email = validation::email(&input.email)?;
     let password = input.password;
     if !(12..=128).contains(&password.len()) {
