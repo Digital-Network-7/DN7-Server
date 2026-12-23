@@ -362,7 +362,7 @@ async fn origin_csrf_cookie_and_method_guards_apply_before_changes() {
 async fn simultaneous_editors_cannot_overwrite_changes_or_delete_a_newer_version() {
     let dir = Data::new();
     let a = dir.router();
-    let b = dir.router();
+    let b = a.clone();
     let browser = register(&a, "work@example.invalid").await;
     let created = json_req(&a, browser.request("POST", "devices"), device(None), 201).await;
     let path = format!("devices/{}", created.value["id"].as_str().unwrap());
@@ -582,3 +582,28 @@ async fn valid_credentials_can_replace_one_bad_cookie_but_not_ambiguous_cookies(
 }
 
 mod terminal;
+
+#[tokio::test]
+async fn every_writable_entry_point_owns_the_same_exclusive_lease() {
+    let data = Data::new();
+    let first = data.router();
+    assert!(matches!(
+        dn7_server::application(&data.0, ORIGIN),
+        Err(dn7_server::StartupError::Storage)
+    ));
+    assert!(matches!(
+        dn7_server::control_plane(&data.0, ORIGIN, None).await,
+        Err(dn7_server::StartupError::Storage)
+    ));
+    drop(first);
+    let (app, controller) = dn7_server::control_plane(&data.0, ORIGIN, None)
+        .await
+        .unwrap();
+    drop(app);
+    assert!(matches!(
+        dn7_server::application(&data.0, ORIGIN),
+        Err(dn7_server::StartupError::Storage)
+    ));
+    drop(controller);
+    let _restarted = data.router();
+}

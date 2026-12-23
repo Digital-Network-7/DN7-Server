@@ -8,6 +8,7 @@ use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -23,7 +24,10 @@ use std::time::Instant;
 type Job = Box<dyn FnOnce(&mut Connection, &mut Registry) + Send>;
 
 #[derive(Clone)]
-pub(crate) struct Store(mpsc::Sender<Job>);
+pub(crate) struct Store {
+    queue: mpsc::Sender<Job>,
+    authority: Arc<fs::File>,
+}
 
 fn wall() -> Result<i64> {
     let now = SystemTime::now()
@@ -34,44 +38,29 @@ fn wall() -> Result<i64> {
 
 impl Store {
     pub(crate) fn open(dir: &Path) -> Result<Self> {
-        Self::start(dir, Registry::dormant()?, false)
+        Self::with_registry(dir, Registry::dormant()?)
     }
 
-    pub(crate) fn with_registry(dir: &Path, registry: Registry) -> Result<Self> {
-        Self::start(dir, registry, true)
-    }
-
-    fn start(dir: &Path, mut registry: Registry, owner: bool) -> Result<Self> {
+    pub(crate) fn with_registry(dir: &Path, mut registry: Registry) -> Result<Self> {
+        // All writers must participate in the same login / asset / session
+        // serialization boundary, including the HTTP-only library entry point.
+        let authority = Arc::new(authority(dir)?);
         let mut db = connect(dir)?;
-        // A single process owns all live transport state in this local store.
-        let lock = if owner {
-            let file = fs::OpenOptions::new()
-                .mode(0o600)
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(dir.join("authority.lock"))
-                .map_err(|_| Error::Unavailable)?;
-            file.try_lock().map_err(|_| Error::Unavailable)?;
-            Some(file)
-        } else {
-            None
-        };
         migrate(&mut db)?;
-        if owner {
-            registry.reset(&db)?
-        }
+        registry.reset(&db)?;
         let (send, mut jobs) = mpsc::channel::<Job>(64);
         std::thread::Builder::new()
             .name("dn7-sqlite".to_owned())
             .spawn(move || {
-                let _guard = lock;
                 while let Some(job) = jobs.blocking_recv() {
                     job(&mut db, &mut registry);
                 }
             })
             .map_err(|_| Error::Unavailable)?;
-        Ok(Self(send))
+        Ok(Self {
+            queue: send,
+            authority,
+        })
     }
 
     pub(crate) async fn transaction<T, F>(&self, operation: F) -> Result<T>
@@ -104,6 +93,8 @@ impl Store {
         F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
     {
         let (done, result) = oneshot::channel();
+        // A queued job may outlive the last HTTP handle (e.g. cancellation).
+        let authority = Arc::clone(&self.authority);
         let job: Job = Box::new(move |db, registry| {
             if done.is_closed() {
                 return;
@@ -129,18 +120,19 @@ impl Store {
                 // Never keep a volatile grant after a failed durable commit.
                 registry.fence();
             }
+            drop(authority);
             let _ = done.send(outcome);
         });
         if wait {
-            self.0.send(job).await.map_err(|_| Error::Unavailable)?;
+            self.queue.send(job).await.map_err(|_| Error::Unavailable)?;
         } else {
-            self.0.try_send(job).map_err(|_| Error::Unavailable)?;
+            self.queue.try_send(job).map_err(|_| Error::Unavailable)?;
         }
         result.await.map_err(|_| Error::Unavailable)?
     }
 }
 
-fn connect(dir: &Path) -> Result<Connection> {
+fn private_dir(dir: &Path) -> Result<()> {
     // Never change permissions on a path the process did not create.
     if !dir.try_exists().map_err(|_| Error::Unavailable)? {
         fs::DirBuilder::new()
@@ -152,6 +144,35 @@ fn connect(dir: &Path) -> Result<Connection> {
     if !info.is_dir() || info.mode() & 0o077 != 0 {
         return Err(Error::Unavailable);
     }
+    Ok(())
+}
+
+fn authority(dir: &Path) -> Result<fs::File> {
+    private_dir(dir)?;
+    let path = dir.join("authority.lock");
+    let file = fs::OpenOptions::new()
+        .mode(0o600)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .write(true)
+        .open(&path)
+        .map_err(|_| Error::Unavailable)?;
+    file.try_lock().map_err(|_| Error::Unavailable)?;
+    let metadata = file.metadata().map_err(|_| Error::Unavailable)?;
+    let found = path.symlink_metadata().map_err(|_| Error::Unavailable)?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.nlink() != 1
+        || (metadata.dev(), metadata.ino()) != (found.dev(), found.ino())
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(file)
+}
+
+fn connect(dir: &Path) -> Result<Connection> {
+    private_dir(dir)?;
     let path = dir
         .canonicalize()
         .map_err(|_| Error::Unavailable)?
@@ -331,6 +352,60 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::hard_link(&saved, &path).unwrap();
         assert!(connect(&root.0).is_err());
+    }
+
+    #[test]
+    fn unsafe_authority_paths_fail_before_database_creation() {
+        for kind in ["symlink", "hardlink", "readable", "directory"] {
+            let root = Temp::new();
+            private_dir(&root.0).unwrap();
+            let file = root.0.join("authority.lock");
+            let existing = root.0.join("protected");
+            fs::write(&existing, b"preserve").unwrap();
+            fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+            match kind {
+                "symlink" => symlink(&existing, &file).unwrap(),
+                "hardlink" => fs::hard_link(&existing, &file).unwrap(),
+                "directory" => fs::create_dir(&file).unwrap(),
+                "readable" => {
+                    fs::write(&file, []).unwrap();
+                    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(Store::open(&root.0).is_err());
+            assert!(!root.0.join("control.sqlite3").exists());
+            assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_keeps_the_writer_lease_until_commit() {
+        let root = Temp::new();
+        let store = Store::open(&root.0).unwrap();
+        let (started, running) = oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let call = tokio::spawn(async move {
+            store
+                .transaction(move |_, _| {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        running.await.unwrap();
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(Store::open(&root.0).is_err());
+        finish.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Store::open(&root.0).is_err() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

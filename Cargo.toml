@@ -23,6 +23,7 @@ argon2 = { version = "0.5.3", features = ["zeroize"] }
 axum = "0.8"
 base64 = "0.22"
 idna = "1"
+libc = "0.2"
 ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
