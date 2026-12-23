@@ -4,10 +4,11 @@ mod ledger;
 mod link;
 mod policy;
 mod registry;
-pub(crate) use ledger::{recover, usage};
+pub(crate) use ledger::{recover, snapshot};
 pub(crate) use link::run;
 pub(crate) use policy::{Transport, load};
 pub(crate) use registry::Registry;
+pub(crate) use registry::clock_trusted;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Service {

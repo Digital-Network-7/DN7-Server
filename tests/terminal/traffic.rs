@@ -135,6 +135,13 @@ async fn only_live_business_grants_can_reserve_and_late_receipts_do_not_revive_t
     assert_eq!(snapshot["high_speed_bytes"], "22");
     assert_eq!(snapshot["reserved_bytes"], "778");
     assert!(usage(&rig, &other).await.is_null());
+    assert!(history(&rig, &other).await.is_null());
+    assert_eq!(
+        history(&rig, &rig.alice).await,
+        json!({"uploaded_bytes":"8","downloaded_bytes":"14",
+        "high_speed_bytes":"22","reserved_bytes":"778","frozen_bytes":"0"})
+    );
+    assert!(snapshot.get("frozen_bytes").is_none());
     empty(&rig.app, rig.alice.request("POST", "auth/logout"), 204).await;
     revoked(&mut peer, &session).await;
     m.reject(Wire::Acquire(request)).await;
@@ -171,6 +178,7 @@ async fn replacing_meter_control_closes_data_plane_and_freezes_old_reservations(
     ended(&mut peer).await;
     assert!(rig.capabilities(&rig.alice).await.is_empty());
     assert_eq!(usage(&rig, &rig.alice).await["reserved_bytes"], "800");
+    assert_eq!(history(&rig, &rig.alice).await["frozen_bytes"], "800");
     let mut current = rig.online().await;
     let next = ready(&mut current, &rig, Uuid::new_v4()).await;
     let another = new
@@ -178,6 +186,9 @@ async fn replacing_meter_control_closes_data_plane_and_freezes_old_reservations(
         .await;
     assert_ne!(another.allocation.scope, g.allocation.scope);
     assert_eq!(another.allocation.high_bytes.get(), 200);
+    let snapshot = history(&rig, &rig.alice).await;
+    assert_eq!(snapshot["frozen_bytes"], "800");
+    assert_eq!(snapshot["reserved_bytes"], "1000");
     let mut forged = another.allocation.scope;
     forged.allocation_id = g.allocation.scope.allocation_id;
     new.reject(Wire::Renew(forged)).await;
@@ -185,6 +196,7 @@ async fn replacing_meter_control_closes_data_plane_and_freezes_old_reservations(
     ended(&mut current).await;
     assert!(rig.capabilities(&rig.alice).await.is_empty());
     assert_eq!(usage(&rig, &rig.alice).await["reserved_bytes"], "1000");
+    assert_eq!(history(&rig, &rig.alice).await["frozen_bytes"], "1000");
 }
 
 #[tokio::test]
@@ -304,4 +316,72 @@ async fn metered_directories_never_fall_back_to_unmetered_data_planes() {
             .is_err()
     );
     drop(plane().await.unwrap());
+}
+
+async fn history(rig: &Rig, browser: &Browser) -> Value {
+    let response = empty(
+        &rig.app,
+        browser.request("GET", "account/usage?limit=2"),
+        200,
+    )
+    .await
+    .value;
+    assert_eq!(response["metering_enabled"], true);
+    assert_eq!(response["periods"].as_array().unwrap().len(), 2);
+    assert!(response["periods"][1]["usage"].is_null());
+    response["periods"][0]["usage"].clone()
+}
+
+#[tokio::test]
+async fn independently_confirmed_zero_is_distinct_from_no_metering_history() {
+    let (rig, meter, _) = launch().await;
+    assert!(history(&rig, &rig.alice).await.is_null());
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
+    let g = m.acquire(&m.task(grant.session_id, Kind::Terminal)).await;
+    m.report(&g, 1, 0, 0, true).await;
+    m.settle(&g, 1, 0, 0).await;
+    let current = history(&rig, &rig.alice).await;
+    assert_eq!(
+        current,
+        json!({"uploaded_bytes":"0","downloaded_bytes":"0","high_speed_bytes":"0",
+        "reserved_bytes":"0","frozen_bytes":"0"})
+    );
+}
+
+#[tokio::test]
+async fn authenticated_history_remains_available_during_account_only_maintenance() {
+    let (mut rig, meter, _) = launch().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let grant = ready(&mut peer, &rig, Uuid::new_v4()).await;
+    let g = m.acquire(&m.task(grant.session_id, Kind::Terminal)).await;
+    m.report(&g, 1, 9, 11, false).await;
+    drop(m);
+    ended(&mut peer).await;
+    let expected = history(&rig, &rig.alice).await;
+    assert_eq!(
+        expected,
+        json!({"uploaded_bytes":"9","downloaded_bytes":"11","high_speed_bytes":"20",
+        "reserved_bytes":"780","frozen_bytes":"780"})
+    );
+    let request = rig.alice.request("GET", "account/usage?limit=1");
+    let data = std::mem::replace(&mut rig.data, Data::new());
+    rig.service.abort();
+    let _ = (&mut rig.service).await;
+    drop(rig);
+    let app = timeout(WAIT, async {
+        loop {
+            if let Ok(api) = dn7_server::application(&data.0, ORIGIN) {
+                break api;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let response = empty(&app, request, 200).await.value;
+    assert_eq!(response["metering_enabled"], false);
+    assert_eq!(response["periods"][0]["usage"], expected);
 }

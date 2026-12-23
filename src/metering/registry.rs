@@ -71,6 +71,16 @@ fn wall_ms() -> Result<i64> {
     i64::try_from(n.as_millis()).map_err(|_| Error::Unavailable)
 }
 
+pub(crate) fn clock_trusted(tx: &Transaction<'_>, now: i64) -> Result<bool> {
+    let wall = wall_ms()?;
+    let prior: i64 = tx.query_row(
+        "SELECT observed_ms FROM traffic_clock WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(wall >= prior && wall / 1000 >= now)
+}
+
 impl Registry {
     pub(super) fn new(policies: HashMap<InstanceId, Policy>) -> Self {
         Self {
@@ -103,7 +113,7 @@ impl Registry {
         }
         Ok(())
     }
-    fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> bool {
         !self.policies.is_empty()
     }
     pub(crate) fn needs_maintenance(&self) -> bool {

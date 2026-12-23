@@ -4,7 +4,9 @@
 mod admission;
 mod delivery;
 mod evidence;
+mod snapshot;
 pub(super) use delivery::Pending;
+pub(crate) use snapshot::snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -110,11 +112,7 @@ impl Month {
     }
 }
 
-pub(crate) fn usage(
-    tx: &Transaction<'_>,
-    owner: &str,
-    period: i64,
-) -> error::Result<Option<Month>> {
+fn usage(tx: &Transaction<'_>, owner: &str, period: i64) -> error::Result<Option<Month>> {
     let raw: Option<String> = tx
         .query_row(
             "SELECT totals FROM traffic_periods
@@ -156,6 +154,23 @@ impl Phase {
             "settled" => Self::Settled,
             _ => return Err(Failure::Storage),
         })
+    }
+}
+
+impl Totals {
+    fn verify(&self, allocation: &Allocation, period: i64, expires: i64) -> Result<()> {
+        if u64::try_from(period).ok() != Some(allocation.scope.period.get())
+            || expires != allocation.expires_at.unix_millis()
+            || !self.known.valid()
+            || !self.unknown.valid()
+            || self.known.add(self.unknown).is_none_or(|all| {
+                all.high > allocation.high_bytes.get()
+                    || allocation.overage.is_none() && all.high != all.up + all.down
+            })
+        {
+            return Err(Failure::Storage);
+        }
+        Ok(())
     }
 }
 
@@ -295,17 +310,7 @@ impl<'tx> Ledger<'tx> {
             return Err(Denial::Forbidden.into());
         }
         let totals: Totals = decode(&totals)?;
-        if u64::try_from(period).ok() != Some(scope.period.get())
-            || expires != allocation.expires_at.unix_millis()
-            || !totals.known.valid()
-            || !totals.unknown.valid()
-            || totals
-                .known
-                .add(totals.unknown)
-                .is_none_or(|all| all.high > allocation.high_bytes.get())
-        {
-            return Err(Failure::Storage);
-        }
+        totals.verify(&allocation, period, expires)?;
         Ok(Share {
             owner: owner.parse().map_err(|_| Failure::Storage)?,
             phase: Phase::read(&phase)?,

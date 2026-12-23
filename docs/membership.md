@@ -56,6 +56,43 @@ Every request requires confirmation and a reason from `request`, `review` or `se
 
 The service checks expiries at startup and on account and management access. It records expiry at the agreed end, increments the revision and returns the account to continuous Free. The persisted latest observation prevents a backward clock from restoring expired access. New decisions freeze during clock rollback. Existing accounts created by earlier builds migrate to Free with their original creation time. A manually inserted paid account without an end time blocks migration for review. Preserve the private directory when investigating a failed upgrade.
 
+## Usage history
+
+`GET /api/v1/account/usage?limit=2` returns an uncached, read-only snapshot for the current login. The optional `limit` is a single decimal integer from 1 to 12 and defaults to 6. Other parameters, duplicate keys, leading zeros and user selectors are rejected. This endpoint shares no task, host, credential or Relay identifiers.
+
+```json
+{
+  "metering_enabled": true,
+  "as_of": 1796742000,
+  "periods": [
+    {
+      "starts_at": 1796083200,
+      "ends_at": 1798761600,
+      "usage": {
+        "uploaded_bytes": "100",
+        "downloaded_bytes": "50",
+        "high_speed_bytes": "140",
+        "reserved_bytes": "10",
+        "frozen_bytes": "6"
+      }
+    },
+    {
+      "starts_at": 1793491200,
+      "ends_at": 1796083200,
+      "usage": null
+    }
+  ]
+}
+```
+
+- `as_of` is the UTC Unix second of the account read. The first interval contains that second. Earlier months follow in descending order with no gaps. Each interval includes its start and excludes its end. During a clock rollback, `as_of` is null and `periods` is empty.
+- `metering_enabled` describes the current Server configuration. Previously recorded evidence remains readable during account-only maintenance. A month with no evidence has `usage: null`. A verified task with zero bytes can produce explicit zero counters.
+- All five byte counters are exact unsigned 64-bit decimal strings. Use integer arithmetic. Confirmed traffic is uploaded plus downloaded. Confirmed high-speed bytes are a subset. Late confirmations update the task's original month.
+- `reserved_bytes` covers all outstanding high-speed credit. Its `frozen_bytes` subset covers uncertain high-speed writes and the unreturned balance of stopped or disconnected shares. In the example, six of ten reserved bytes are frozen. Four remain available to active work. Confirmed traffic remains 150 bytes.
+- The membership endpoint keeps its existing fields. Only this history endpoint exposes the frozen subset. A tier change cannot erase earlier use. Avoid comparing past months with the current tier as if it applied to those months.
+
+[HTTP history tests](../tests/membership/mod.rs) · [Reservation and restart tests](../tests/terminal/traffic.rs) · [Read indexes](../migrations/0011_traffic_history.sql)
+
 ## Accounting rules
 
 - Keep traffic months independent of membership intervals. A tier change cannot reset already confirmed usage. Late reports belong to the original period.

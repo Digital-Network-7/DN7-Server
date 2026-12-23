@@ -587,3 +587,50 @@ fn delayed_join_after_stop_does_not_rebind_the_live_generation() {
         Err(denied(Denial::Exhausted))
     );
 }
+
+#[test]
+fn unresolved_claims_are_a_subset_and_a_withdrawal_only_month_has_no_evidence() {
+    let (mut db, b) = db();
+    let tx = db.transaction().unwrap();
+    let a = request(peer());
+    let journal = Ledger::at(&tx, a.control, N).unwrap();
+    let (_, pending) = journal.reserve(&catalog(1000), &b, &a, END, None).unwrap();
+    pending.unwrap().withdraw(&tx, N).unwrap();
+    let owner = b.owner_id.to_string();
+    assert!(snapshot(&tx, &owner, MONTH).unwrap().is_none());
+    let q = request(a.control);
+    let g = grant(&tx, &b, &q, N).unwrap();
+    let mut first = report(&g, &q, 1, 10, 5, true);
+    first.unknown_down = ByteCount::new(8);
+    first.unknown_high = ByteCount::new(8);
+    journal.report(first).unwrap();
+    let read = || snapshot(&tx, &owner, MONTH).unwrap().unwrap();
+    assert_eq!(read().frozen, 8);
+    assert_eq!(read().month.reserved, 585);
+    drain(&tx, g.scope).unwrap();
+    assert_eq!(read().frozen, 585);
+    let late = Ledger::at(&tx, a.control, END + 1).unwrap();
+    late.report(report(&g, &q, 2, 10, 11, true)).unwrap();
+    assert_eq!(read().frozen, 579);
+    late.settle(returned(&g, 1, 10, 11)).unwrap();
+    assert_eq!(read().month.known.high, 21);
+    assert_eq!(read().frozen, 0);
+    assert!(snapshot(&tx, &owner, END / 1000).unwrap().is_none());
+}
+
+#[test]
+fn degraded_or_mismatched_totals_do_not_escape_as_fabricated_credit() {
+    let (mut db, b) = db();
+    let tx = db.transaction().unwrap();
+    let q = request(peer());
+    grant(&tx, &b, &q, N).unwrap();
+    for revision in [
+        "UPDATE traffic_periods SET totals=json_set(totals,'$.reserved',599)",
+        "UPDATE traffic_periods SET totals=json_set(totals,'$.reserved',600)",
+        "UPDATE traffic_allocations SET totals=json_set(totals,'$.unknown.high',1)",
+    ] {
+        tx.execute(revision, []).unwrap();
+        let view = snapshot(&tx, &b.owner_id.to_string(), MONTH);
+        assert_eq!(view.is_ok(), revision.contains("600"));
+    }
+}

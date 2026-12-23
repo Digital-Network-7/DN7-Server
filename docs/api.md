@@ -94,3 +94,5 @@ Terminal authorization uses the same account cookie and CSRF checks. See the [te
 [Agent pairing and status](agents.md) use the same browser login. Approval is bound to the particular login that viewed the preview.
 
 `GET /api/v1/account/membership` returns the current [personal entitlement, catalog and UTC period](membership.md). Registration, login and session reads return the effective tier in `user.plan`.
+
+`GET /api/v1/account/usage` accepts an optional `limit` from 1 to 12 for [monthly usage history](membership.md#usage-history). Its default is six UTC calendar months. It reads only the authenticated owner.

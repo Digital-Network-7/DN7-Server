@@ -94,3 +94,5 @@ Server 以可读文本存储这些账户数据。请勿在快捷指令、日志�
 [Agent 配对与状态](agents.zh-CN.md)沿用同一套浏览器登录。只有发起预览的那次登录可以确认该配对。
 
 `GET /api/v1/account/membership` 返回当前[个人权益、套餐和 UTC 账期](membership.zh-CN.md)。注册、登录和登录状态查询通过 `user.plan` 返回有效档位。
+
+`GET /api/v1/account/usage` 使用可选的 `limit` 参数返回[逐月用量历史](membership.zh-CN.md#用量历史)，范围 1 至 12，默认六个 UTC 自然月。只读当前登录账户的记录。

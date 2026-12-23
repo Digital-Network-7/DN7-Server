@@ -153,6 +153,7 @@ fn router(origin: HeaderValue, db: Store) -> Result<Router, StartupError> {
         .merge(transfer::routes())
         .merge(agent::routes())
         .route("/api/v1/account/membership", get(membership::overview))
+        .route("/api/v1/account/usage", get(membership::usage::history))
         .route("/api/v1/auth/register", post(account::register))
         .route("/api/v1/auth/login", post(account::login))
         .route("/api/v1/auth/me", get(account::me))

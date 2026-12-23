@@ -1,6 +1,7 @@
 //! Personal entitlements. Prices are informational. This service accepts
 //! no payment, grants no operator role and never infers usage from sessions.
 mod catalog;
+pub(crate) mod usage;
 
 use crate::{
     State,
@@ -123,10 +124,8 @@ pub(crate) fn high_water(tx: &Transaction<'_>) -> Result<i64> {
 
 #[derive(Serialize)]
 struct UsageSnapshot {
-    uploaded_bytes: dn7_protocol::types::ByteCount,
-    downloaded_bytes: dn7_protocol::types::ByteCount,
-    high_speed_bytes: dn7_protocol::types::ByteCount,
-    reserved_bytes: dn7_protocol::types::ByteCount,
+    #[serde(flatten)]
+    counters: usage::Counters,
     as_of: i64,
 }
 
@@ -144,21 +143,15 @@ pub(crate) async fn overview(App(state): App<State>, session: Session) -> Result
     session
         .coordinated(&state, |tx, user, _, now, registry| {
             let current = Membership::current(tx, &user.id)?;
-            let period = if now < high_water(tx)? {
+            let period = if !usage::trusted(tx, now)? {
                 None
             } else {
                 Some(period(tx, now)?)
             };
             let usage = match &period {
-                Some(p) => crate::metering::usage(tx, &user.id, p.starts_at)?.map(|m| {
-                    use dn7_protocol::types::ByteCount;
-                    UsageSnapshot {
-                        uploaded_bytes: ByteCount::new(m.known.up),
-                        downloaded_bytes: ByteCount::new(m.known.down),
-                        high_speed_bytes: ByteCount::new(m.known.high),
-                        reserved_bytes: ByteCount::new(m.reserved),
-                        as_of: now,
-                    }
+                Some(p) => usage::read(tx, &user.id, p.starts_at)?.map(|details| UsageSnapshot {
+                    counters: details.counters,
+                    as_of: now,
                 }),
                 _ => None,
             };
