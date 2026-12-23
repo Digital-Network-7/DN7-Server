@@ -1,0 +1,38 @@
+[package]
+name = "dn7-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+description = "DN7 account and inventory control plane"
+repository = "https://github.com/Digital-Network-7/DN7-Server"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+argon2 = { version = "0.5.3", features = ["zeroize"] }
+axum = "0.8"
+base64 = "0.22"
+idna = "1"
+ring = "0.17"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tower-http = { version = "0.6", features = ["timeout"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["io-util", "process"] }
+
+# Hashing should use the same optimized implementation in development and CI.
+[profile.dev.package.argon2]
+opt-level = 2
+[profile.dev.package.blake2]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
+opt-level = 1

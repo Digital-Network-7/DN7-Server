@@ -1,0 +1,279 @@
+//! One SQLite owner with bounded admission. No database mutex or Argon2
+//! computation occupies an async worker. Every change is one transaction.
+
+use crate::error::{Error, Result};
+use ring::digest::{SHA256, digest};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{mpsc, oneshot};
+
+const APPLICATION_ID: i64 = 0x444e3701;
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_accounts.sql")];
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+#[derive(Clone)]
+pub(crate) struct Store(mpsc::Sender<Job>);
+
+impl Store {
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
+        let mut db = connect(dir)?;
+        migrate(&mut db)?;
+        let (send, mut jobs) = mpsc::channel::<Job>(64);
+        std::thread::Builder::new()
+            .name("dn7-sqlite".to_owned())
+            .spawn(move || {
+                while let Some(job) = jobs.blocking_recv() {
+                    job(&mut db);
+                }
+            })
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self(send))
+    }
+
+    /// The authorization check and the protected operation must share this
+    /// transaction. Acquire the write slot before checking grants and versions.
+    pub(crate) async fn transaction<T, F>(&self, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64) -> Result<T> + Send + 'static,
+    {
+        let (done, result) = oneshot::channel();
+        self.0
+            .try_send(Box::new(move |db| {
+                if done.is_closed() {
+                    return;
+                }
+                let run = || {
+                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| Error::Unavailable)?
+                        .as_secs();
+                    let value =
+                        operation(&tx, i64::try_from(now).map_err(|_| Error::Unavailable)?)?;
+                    tx.commit()?;
+                    Ok(value)
+                };
+                let _ = done.send(run());
+            }))
+            .map_err(|_| Error::Unavailable)?;
+        result.await.map_err(|_| Error::Unavailable)?
+    }
+}
+
+fn connect(dir: &Path) -> Result<Connection> {
+    // Never change permissions on a path the process did not create.
+    if !dir.try_exists().map_err(|_| Error::Unavailable)? {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| Error::Unavailable)?;
+    }
+    let info = dir.symlink_metadata().map_err(|_| Error::Unavailable)?;
+    if !info.is_dir() || info.mode() & 0o077 != 0 {
+        return Err(Error::Unavailable);
+    }
+    let path = dir
+        .canonicalize()
+        .map_err(|_| Error::Unavailable)?
+        .join("control.sqlite3");
+    if !path.try_exists().map_err(|_| Error::Unavailable)? {
+        fs::OpenOptions::new()
+            .mode(0o600)
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|_| Error::Unavailable)?;
+    }
+    let file = path.symlink_metadata().map_err(|_| Error::Unavailable)?;
+    if !file.is_file() || file.mode() & 0o077 != 0 || file.nlink() != 1 {
+        return Err(Error::Unavailable);
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_secs(2))?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    Ok(db)
+}
+
+fn migrate(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let app_id: i64 = tx.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    let tables: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))?;
+    if app_id == 0 && tables == 0 {
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.execute_batch(
+            "CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY, checksum BLOB NOT NULL
+        ) STRICT",
+        )?;
+    } else if app_id != APPLICATION_ID {
+        return Err(Error::Unavailable);
+    }
+    let applied: usize = tx.query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+        row.get(0)
+    })?;
+    if applied > MIGRATIONS.len() {
+        return Err(Error::Unavailable);
+    }
+    for (index, step) in MIGRATIONS.iter().enumerate() {
+        let version = index + 1;
+        let checksum = digest(&SHA256, step.as_bytes());
+        if index < applied {
+            let actual: Vec<u8> = tx.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = ?",
+                [version],
+                |row| row.get(0),
+            )?;
+            if actual != checksum.as_ref() {
+                return Err(Error::Unavailable);
+            }
+        } else {
+            tx.execute_batch(step)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (?,?)",
+                params![version, checksum.as_ref()],
+            )?;
+        }
+    }
+    tx.commit()?;
+    let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if mode != "wal" {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("dn7-data-{}", Uuid::new_v4())))
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn private_files_foreign_keys_and_wal_are_mandatory() {
+        let root = Temp::new();
+        let mut db = connect(&root.0).unwrap();
+        migrate(&mut db).unwrap();
+        let file = root.0.join("control.sqlite3");
+        assert_eq!(root.0.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        for (pragma, mode) in [
+            ("foreign_keys", 1),
+            ("trusted_schema", 0),
+            ("synchronous", 2),
+        ] {
+            let actual = db
+                .pragma_query_value(None, pragma, |row| row.get::<_, i64>(0))
+                .unwrap();
+            assert_eq!(actual, mode);
+        }
+        assert_eq!(
+            db.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        drop(db);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(connect(&root.0).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(connect(&root.0).is_err());
+        assert_eq!(root.0.metadata().unwrap().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn no_symlinks_hardlinks_or_unrecognized_databases() {
+        let root = Temp::new();
+        let path = root.0.join("control.sqlite3");
+        let mut db = connect(&root.0).unwrap();
+        db.execute_batch(
+            "CREATE TABLE foreign_data(v TEXT); INSERT INTO foreign_data VALUES('keep');",
+        )
+        .unwrap();
+        assert!(migrate(&mut db).is_err());
+        assert_eq!(
+            db.query_row("SELECT v FROM foreign_data", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "keep"
+        );
+        drop(db);
+        let saved = root.0.join("foreign");
+        fs::rename(&path, &saved).unwrap();
+        symlink(&saved, &path).unwrap();
+        assert!(connect(&root.0).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&saved, &path).unwrap();
+        assert!(connect(&root.0).is_err());
+    }
+
+    #[test]
+    fn migration_is_repeatable_and_detects_changed_or_newer_history() {
+        let root = Temp::new();
+        let mut db = connect(&root.0).unwrap();
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        db.execute(
+            "INSERT INTO schema_migrations VALUES (999,zeroblob(32))",
+            [],
+        )
+        .unwrap();
+        assert!(migrate(&mut db).is_err());
+        db.execute("DELETE FROM schema_migrations WHERE version=999", [])
+            .unwrap();
+        db.execute("UPDATE schema_migrations SET checksum=zeroblob(32)", [])
+            .unwrap();
+        assert!(migrate(&mut db).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_operations_roll_back_all_changes() {
+        let root = Temp::new();
+        let store = Store::open(&root.0).unwrap();
+        let result = store
+            .transaction(|tx, now| {
+                tx.execute(
+                    "INSERT INTO auth_attempts VALUES(zeroblob(32), ?, 1)",
+                    [now],
+                )?;
+                Err::<(), _>(Error::VersionConflict)
+            })
+            .await;
+        assert_eq!(result, Err(Error::VersionConflict));
+        let remaining = store
+            .transaction(|tx, _| {
+                Ok(tx.query_row("SELECT COUNT(*) FROM auth_attempts", [], |r| {
+                    r.get::<_, usize>(0)
+                })?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+}

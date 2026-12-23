@@ -1,0 +1,87 @@
+//! DN7 Server's same-origin account and inventory API.
+//!
+//! This service runs behind a trusted same-origin reverse proxy. See the
+//! deployment boundaries in the README before starting an instance.
+
+mod account;
+mod error;
+mod inventory;
+mod store;
+mod validation;
+mod web;
+
+use account::Passwords;
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    http::{HeaderValue, StatusCode},
+    middleware,
+    routing::{get, post},
+};
+use std::{path::Path, time::Duration};
+use store::Store;
+use tower_http::timeout::TimeoutLayer;
+
+/// Startup diagnostics never echo the supplied configuration or storage data.
+#[derive(Debug)]
+pub enum StartupError {
+    /// The exact browser Origin must be HTTPS, or HTTP on localhost.
+    InvalidOrigin,
+    /// Private directory permissions, database creation or schema validation failed.
+    Storage,
+    /// Password service initialization failed.
+    Passwords,
+}
+
+#[derive(Clone)]
+struct State {
+    db: Store,
+    passwords: Passwords,
+    origin: HeaderValue,
+}
+
+/// Open or migrate one private data directory and construct the HTTP service.
+/// Call this once at startup, outside the request handling path.
+pub fn application(data: &Path, origin: &str) -> Result<Router, StartupError> {
+    let origin = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
+    let state = State {
+        origin,
+        db: Store::open(data).map_err(|_| StartupError::Storage)?,
+        passwords: Passwords::new().map_err(|_| StartupError::Passwords)?,
+    };
+    Ok(Router::new()
+        .route("/api/v1/auth/register", post(account::register))
+        .route("/api/v1/auth/login", post(account::login))
+        .route("/api/v1/auth/me", get(account::me))
+        .route("/api/v1/auth/logout", post(account::logout))
+        .route(
+            "/api/v1/devices",
+            get(inventory::list::<inventory::Device>).post(inventory::create::<inventory::Device>),
+        )
+        .route(
+            "/api/v1/devices/{id}",
+            get(inventory::get::<inventory::Device>)
+                .put(inventory::update::<inventory::Device>)
+                .delete(inventory::delete::<inventory::Device>),
+        )
+        .route(
+            "/api/v1/identities",
+            get(inventory::list::<inventory::Identity>)
+                .post(inventory::create::<inventory::Identity>),
+        )
+        .route(
+            "/api/v1/identities/{id}",
+            get(inventory::get::<inventory::Identity>)
+                .put(inventory::update::<inventory::Identity>)
+                .delete(inventory::delete::<inventory::Identity>),
+        )
+        .fallback(|| async { error::Error::NotFound })
+        .method_not_allowed_fallback(|| async { error::Error::MethodNotAllowed })
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(15),
+        ))
+        .layer(middleware::from_fn_with_state(state.clone(), web::gate))
+        .with_state(state))
+}

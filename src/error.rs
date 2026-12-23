@@ -1,0 +1,73 @@
+//! Error bodies intentionally omit supplied values, headers, SQL and OS errors.
+
+use axum::{
+    Json,
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::json;
+
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Error {
+    InvalidInput,
+    InvalidCredentials,
+    Unauthorized,
+    OriginDenied,
+    CsrfInvalid,
+    NotFound,
+    MethodNotAllowed,
+    EmailTaken,
+    IdentityInUse,
+    InvalidIdentity,
+    VersionConflict,
+    PayloadTooLarge,
+    UnsupportedMediaType,
+    PreconditionRequired,
+    RateLimited,
+    Unavailable,
+}
+
+impl Error {
+    fn code(self) -> (StatusCode, &'static str) {
+        use Error::*;
+        match self {
+            InvalidInput => (StatusCode::BAD_REQUEST, "invalid_input"),
+            InvalidCredentials => (StatusCode::UNAUTHORIZED, "invalid_credentials"),
+            Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            OriginDenied => (StatusCode::FORBIDDEN, "origin_denied"),
+            CsrfInvalid => (StatusCode::FORBIDDEN, "csrf_invalid"),
+            NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            EmailTaken => (StatusCode::CONFLICT, "email_taken"),
+            IdentityInUse => (StatusCode::CONFLICT, "identity_in_use"),
+            InvalidIdentity => (StatusCode::CONFLICT, "invalid_identity"),
+            VersionConflict => (StatusCode::PRECONDITION_FAILED, "version_conflict"),
+            PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+            UnsupportedMediaType => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"),
+            PreconditionRequired => (StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
+            RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        }
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let (status, code) = self.code();
+        let mut response = (status, Json(json!({"error":{"code":code}}))).into_response();
+        if self == Self::RateLimited {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        }
+        response
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Unavailable
+    }
+}

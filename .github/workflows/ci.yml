@@ -1,0 +1,44 @@
+name: Rust CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.toolchain }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        toolchain: [pinned, '1.96.0']
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Select minimum supported Rust
+        if: matrix.toolchain != 'pinned'
+        run: |
+          rustup toolchain install ${{ matrix.toolchain }} --profile minimal --component clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=${{ matrix.toolchain }}" >> "$GITHUB_ENV"
+      - name: Fetch locked dependencies
+        run: |
+          rustc -Vv
+          cargo fetch --locked
+      - name: Check formatting
+        if: matrix.toolchain == 'pinned'
+        run: cargo fmt --all -- --check
+      - run: cargo check --all-targets --frozen
+      - run: cargo clippy --all-targets --frozen -- -D warnings
+      - run: cargo test --frozen
+      - run: cargo doc --no-deps --frozen
+      - name: Build release binary
+        if: matrix.toolchain == 'pinned'
+        run: cargo build --release --frozen
