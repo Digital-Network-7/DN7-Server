@@ -1,5 +1,6 @@
 [package]
 name = "dn7-server"
+default-run = "dn7-server"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
@@ -29,7 +30,7 @@ ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 tower-http = { version = "0.6", features = ["timeout"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }

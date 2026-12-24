@@ -10,6 +10,28 @@ DN7 Server 是第七网络的控制平面。现在可以在本机注册、登录
 
 **本地联调阶段。** 目前注册时仅以邮箱标识账户，尚未验证邮箱归属。请使用测试账户。身份只存名称、用户名和认证类型，不接收 SSH 密码或密钥。请勿在快捷指令中保存敏感信息。可由管理员为明确批准的设备和一台本机 Relay 开启 [Core V1 终端授权](docs/terminals.zh-CN.md)。可为预配置目标启用[设备所有者复核主机指纹](docs/host-keys.zh-CN.md)，同时约束终端与文件授权。独立的 [Agent 控制接口](docs/agents.zh-CN.md)支持预配本机安装的配对、替换、在线状态和撤销。[待命接口](docs/routes.zh-CN.md)验证 Agent 是否到达指定的 Relay。可选的[文件控制接口](docs/transfers.zh-CN.md)为独立核准的本机 Relay 逐项授权列目录、下载和上传。可选的[计量服务](docs/metering.zh-CN.md)在认证后的终端和文件进程间共享账户预算。可选的[物理节点预算](docs/node-budget.zh-CN.md)依据供应商用量快照，对同一台已核准的 Relay 开放转发、排空或锁停。Server 只处理控制消息。
 
+## 身份验证
+
+密码验证在计算前检查 DN7 已签发的 Argon2id v19 格式与参数，包括 19 MiB、两次迭代、一个并行通道、16 字节盐和 32 字节摘要。保留原密码字节，不接受其他 PHC 参数。本次未启用公网注册或邮件发送。
+
+### 独立凭据服务
+
+用 `cargo build --bins --frozen` 构建两个程序。以独立系统用户运行 `dn7-credentiald SOCKET SERVER_UID [SHARED_GID]`。套接字必须使用绝对路径，直接父目录归凭据进程所有，祖先目录也须可信。单用户目录权限为 0700，指定与 Server 共享的专用组时为 0710。对应的套接字权限为 0600 或 0660。已有文件会阻止启动。仅在旧进程退出后由监督进程清理运行目录。
+
+以指定的 Server 系统用户运行 `dn7-server credential-status SOCKET DAEMON_UID`。双方通过内核核验对方的 UID。唯一成功响应为 `LOCKED`。身份错误、格式异常、超时或无法连接都会使查询失败。这些状态均不得开放凭据操作。进程不接收秘密，尚无解锁、存储、签名或解密接口。
+
+### Relay 双向认证预检
+
+使用普通用户、Python 3.9 及以上版本和 OpenSSL 3 执行[双程序回归](scripts/test-preflight.py)。如需指定可执行文件，可设置 `OPENSSL`。测试在临时目录生成独立 CA 和密钥，核对双方退出码。替换证书时出现两次连接被拒绝是预期结果。
+
+```sh
+python3 -B scripts/test-preflight.py target/debug/dn7-server ../DN7-Relay/target/debug/dn7-relay
+```
+
+跨机测试通过私有传输连接两端回环地址。先运行 `dn7-server verify-relay DIR`，再运行 `dn7-relay --verify-server DIR`。两端分别使用专用 0700 目录，目录内所有文件权限为 0600。`proof.json` 仅含 `relay_id`（同一 UUIDv4）和 `control`（各自回环地址与端口）。放入 `proof-ca.der`、`proof-server.der`、`proof-relay.der` 和本机专属的 PKCS#8 DER 私钥 `proof-server.key` 或 `proof-relay.key`。测试根私钥留在独立签发环境，禁止与业务角色共用。
+
+TLS 1.3 预检固定双方叶证书，校验 `api.dn7.cn` 服务端域名、客户端证书标签 `dn7-preflight-<relay_id>`、各自专属证书用途与 WSS 路径 `/relay/v1/preflight`。每次运行最多接受一个连接，双方均成功才算通过。预检不写库，不激活节点，不续签证书，不向任何目标授予访问权。完成后清理测试材料。
+
 ## 启动
 
 在 macOS 或 Linux 上安装 [rustup](https://rustup.rs/) 和 C 编译工具链。构建会编译内置 SQLite，并要求 Git 支持 SHA-256 仓库。[工具链](rust-toolchain.toml)固定 Rust 1.100.1，最低支持 1.96.0。

@@ -1,5 +1,5 @@
 //! Locked-only local status endpoint. No database, key material or HTTP routes.
-//! Usage: dn7-credentiald ABSOLUTE_SOCKET_PATH ALLOWED_UID [TRUSTED_GID]
+//! Run `dn7-credentiald ABSOLUTE_SOCKET_PATH ALLOWED_UID [TRUSTED_GID]`.
 //! Use a dedicated daemon-owned directory (0700, or 0710 with TRUSTED_GID).
 //! A supervisor must check and remove any stale socket before restarting.
 use std::{

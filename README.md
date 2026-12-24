@@ -10,6 +10,28 @@ DN7 Server is the DN7 control plane. You can register locally, sign in, and mana
 
 **Local integration stage.** Sign-up treats an email address as an account name. Email ownership verification is pending, so use test accounts. Identities contain a label, username and authentication type. Identity records reject SSH passwords and keys. Keep all secrets out of snippets. An operator can enable [Core V1 terminal grants](docs/terminals.md) for explicitly approved devices on one local Relay. For protected assignments, the [owner reviews the SSH host key](docs/host-keys.md) before either a terminal or a file ticket can be issued. A separate [Agent control listener](docs/agents.md) supports pairing, replacement, liveness and revocation for explicitly provisioned local installations. The [standby listener](docs/routes.md) verifies that an Agent reached its assigned Relay. The optional [file listener](docs/transfers.md) authorizes individual list, download and upload tasks on an independently approved local Relay. The optional [metering authority](docs/metering.md) shares one account budget across authenticated terminal and file processes. An optional [physical node budget](docs/node-budget.md) uses provider observations to admit, drain or stop forwarding on one approved Relay. The Server only handles control messages.
 
+## Identity checks
+
+The verifier accepts the Argon2id v19 parameters and output sizes issued by DN7 (19 MiB, two iterations, one lane, 16-byte salt and 32-byte digest). Unsupported PHC profiles are rejected before expensive verification. Existing password bytes are unchanged. No public sign-up or email delivery is enabled by these changes.
+
+### Credential service
+
+Build both binaries with `cargo build --bins --frozen`. Start `dn7-credentiald SOCKET SERVER_UID [SHARED_GID]` as a dedicated user. Use an absolute socket path under a daemon-owned directory. Use mode 0700 for a single user, or 0710 with an explicit dedicated group shared with Server. The corresponding socket mode is 0600 or 0660. Use trusted parent directories. An existing socket blocks startup. Have the supervisor clean its runtime directory only after the old process has exited.
+
+Run `dn7-server credential-status SOCKET DAEMON_UID` as the configured Server user. Both processes check kernel peer credentials. Success reports only `LOCKED`. A wrong UID, invalid frame, timeout or missing endpoint fails the check. Keep dependent operations disabled in all these states. The daemon accepts no secrets and has no unlock, signing, storage or decryption interface.
+
+### Relay identity preflight
+
+Run [the two-binary regression](scripts/test-preflight.py) as a non-root user with Python 3.9+ and OpenSSL 3. Set `OPENSSL` to a full executable path if necessary. The script creates a disposable CA and keys and verifies both exit codes. Two rejected connections are expected during certificate substitution tests.
+
+```sh
+python3 -B scripts/test-preflight.py target/debug/dn7-server ../DN7-Relay/target/debug/dn7-relay
+```
+
+For controlled tests between machines, connect the two loopback endpoints over a private transport. Use `dn7-server verify-relay DIR` first and then `dn7-relay --verify-server DIR`. Each dedicated 0700 directory contains a 0600 `proof.json` object with only `relay_id` (the same UUIDv4) and `control` (the local loopback address and port). Install `proof-ca.der`, `proof-server.der`, `proof-relay.der` and only that endpoint's own PKCS#8 DER key named `proof-server.key` or `proof-relay.key`. Use 0600 files. Keep the dedicated test root key offline and separate from all business roles.
+
+The TLS 1.3 check uses pinned leaf certificates, a server-only certificate for `api.dn7.cn`, a client-only certificate labeled `dn7-preflight-<relay_id>` and an exact WSS path `/relay/v1/preflight`. Only one connection is accepted per run. Both sides must succeed. The check never creates a database record, activates a Relay, renews certificates or grants access to a target. Dispose of test material after verification.
+
 ## Run
 
 Install [rustup](https://rustup.rs/) and a C toolchain on macOS or Linux. The build compiles bundled SQLite and requires Git with SHA-256 repository support. [rust-toolchain.toml](rust-toolchain.toml) selects Rust 1.100.1. The minimum supported version is 1.96.0.

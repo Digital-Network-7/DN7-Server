@@ -1,6 +1,7 @@
 //! Shared transport checks. Each listener has an independent CA and a
 //! finite set of authorized leaf certificates, each bound to one exact URI.
 mod gate;
+pub(crate) mod preflight;
 mod reply;
 pub(crate) use gate::{Gate, deliver};
 pub(crate) use reply::Guards;
@@ -106,9 +107,17 @@ impl Keys {
 
 pub(crate) struct Transport<R> {
     pub address: SocketAddr,
+    profile: Profile,
     tls: TlsAcceptor,
     verifier: Arc<dyn ClientCertVerifier>,
     pins: HashMap<Vec<u8>, (&'static str, R)>,
+}
+
+#[derive(Clone, Copy)]
+enum Profile {
+    Local,
+    LocalTls13,
+    Preflight,
 }
 
 impl<R: Copy + Send + Sync + 'static> Transport<R> {
@@ -184,7 +193,7 @@ impl<R: Copy> Transport<R> {
         leaf: Vec<u8>,
         key: Vec<u8>,
     ) -> Result<Self> {
-        Self::build(address, keys, ca, leaf, key, false)
+        Self::build(address, keys, ca, leaf, key, Profile::Local)
     }
 
     pub fn tls13(
@@ -194,7 +203,7 @@ impl<R: Copy> Transport<R> {
         leaf: Vec<u8>,
         key: Vec<u8>,
     ) -> Result<Self> {
-        Self::build(address, keys, ca, leaf, key, true)
+        Self::build(address, keys, ca, leaf, key, Profile::LocalTls13)
     }
 
     fn build(
@@ -203,7 +212,7 @@ impl<R: Copy> Transport<R> {
         ca: Vec<u8>,
         leaf: Vec<u8>,
         key: Vec<u8>,
-        tls13: bool,
+        profile: Profile,
     ) -> Result<Self> {
         if !address.ip().is_loopback() || address.port() == 0 {
             return Err(Error::InvalidInput);
@@ -217,19 +226,25 @@ impl<R: Copy> Transport<R> {
         roots.add(ca).map_err(|_| Error::InvalidInput)?;
         verify_role(&leaf, LeafRole::Server)?;
         let roots = Arc::new(roots);
-        // Refuse a wrong CA, IP SAN, purpose or lifetime at startup. Clients
+        let name = match profile {
+            Profile::Preflight => preflight::HOST
+                .try_into()
+                .map_err(|_| Error::InvalidInput)?,
+            _ => address.ip().into(),
+        };
+        // Refuse a wrong CA, SAN, purpose or lifetime at startup. Clients
         // still authenticate this identity independently during TLS.
         WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
             .build()
             .map_err(|_| Error::InvalidInput)?
-            .verify_server_cert(&leaf, &[], &address.ip().into(), &[], UnixTime::now())
+            .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
             .map_err(|_| Error::InvalidInput)?;
         let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
             .build()
             .map_err(|_| Error::InvalidInput)?;
         let strict = [&tokio_rustls::rustls::version::TLS13];
         let mut tls = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(if tls13 {
+            .with_protocol_versions(if !matches!(profile, Profile::Local) {
                 &strict
             } else {
                 tokio_rustls::rustls::DEFAULT_VERSIONS
@@ -241,6 +256,7 @@ impl<R: Copy> Transport<R> {
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             address,
+            profile,
             tls: TlsAcceptor::from(Arc::new(tls)),
             verifier,
             pins: HashMap::new(),
@@ -277,7 +293,17 @@ impl<R: Copy> Transport<R> {
             .and_then(|c| self.pins.get(c.as_ref()))
             .copied()
             .ok_or("unregistered peer")?;
-        let host = self.address.to_string();
+        let host = if matches!(self.profile, Profile::Preflight) {
+            let session = tls.get_ref().1;
+            if session.server_name() != Some(preflight::HOST)
+                || session.alpn_protocol() != Some(b"http/1.1")
+            {
+                return Err("unexpected machine authority".into());
+            }
+            preflight::HOST.to_owned()
+        } else {
+            self.address.to_string()
+        };
         #[allow(clippy::result_large_err)]
         let verify = move |request: &Request, response: Response| {
             if valid(request, &host, path) {

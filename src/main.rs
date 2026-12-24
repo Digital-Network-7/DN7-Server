@@ -11,7 +11,7 @@ use std::{
 use tokio::{net::TcpListener, signal, time::timeout};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173 | --webapp-api] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--node-budget-dir DIR] [--admin-dir DIR]\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
+const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173 | --webapp-api] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--node-budget-dir DIR] [--admin-dir DIR]\ndn7-server credential-status SOCKET DAEMON_UID\ndn7-server verify-relay PRIVATE_DIR\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
 
 enum Frontend {
     SameOrigin(String),
@@ -250,6 +250,30 @@ async fn main() -> ExitCode {
         eprintln!(
             "Provisioning failed. Check exclusive storage, operator identity, role and private stdin."
         );
+        return ExitCode::FAILURE;
+    }
+    if args.peek().is_some_and(|v| v == "credential-status") {
+        args.next();
+        if let (Some(path), Some(uid), None) = (args.next(), args.next(), args.next())
+            && let Some(uid) = uid.to_str().and_then(|n| n.parse().ok())
+            && let Ok(dn7_server::credential::Status::Locked) =
+                dn7_server::credential::status(&PathBuf::from(path), uid).await
+        {
+            println!("LOCKED");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("Credential service status unavailable.");
+        return ExitCode::FAILURE;
+    }
+    if args.peek().is_some_and(|v| v == "verify-relay") {
+        args.next();
+        if let (Some(dir), None) = (args.next(), args.next())
+            && dn7_server::verify_relay(&PathBuf::from(dir)).await.is_ok()
+        {
+            println!("Relay identity verified. Admission remains disabled.");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("Relay verification failed. Check private preflight material and transport.");
         return ExitCode::FAILURE;
     }
     let Some(cfg) = arguments(args) else {

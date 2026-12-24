@@ -10,6 +10,7 @@ mod agent;
 mod assignment;
 mod capacity;
 mod control;
+pub mod credential;
 mod error;
 mod host_keys;
 mod inventory;
@@ -27,6 +28,7 @@ mod terminal;
 mod transfer;
 pub use control::Controller;
 mod transport;
+pub use transport::preflight::verify_relay;
 mod validation;
 mod web;
 

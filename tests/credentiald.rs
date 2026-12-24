@@ -96,6 +96,24 @@ async fn authorized_status_only_and_bounded_wait() {
     let mut idle = dir.connect(&mut daemon).await;
     assert_eq!(dir.0.join("s").metadata().unwrap().mode() & 0o777, 0o600);
     rejected(&mut dir.command(uid)).await;
+    let probe = |daemon_uid: u32| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dn7-server"));
+        command
+            .arg("credential-status")
+            .arg(dir.0.join("s"))
+            .arg(daemon_uid.to_string());
+        command.kill_on_drop(true);
+        command
+    };
+    let locked = timeout(LIMIT, probe(uid).output()).await.unwrap().unwrap();
+    assert!(locked.status.success() && locked.stderr.is_empty());
+    assert_eq!(locked.stdout, b"LOCKED\n");
+    let wrong = timeout(LIMIT, probe(uid ^ 1).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert_eq!(wrong.stderr, b"Credential service status unavailable.\n");
     for frame in [b"UNLOCK\n".as_slice(), b"STATUS\n!", b"STAT"] {
         assert!(
             response(dir.connect(&mut daemon).await, frame)
@@ -114,6 +132,25 @@ async fn authorized_status_only_and_bounded_wait() {
     daemon.kill().await.unwrap();
     let output = daemon.wait_with_output().await.unwrap();
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
+}
+
+#[tokio::test]
+async fn status_rejects_unknown_truncated_or_extended_reply() {
+    let dir = Directory::new();
+    let uid = dir.0.metadata().unwrap().uid();
+    let socket = dir.0.join("s");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    for reply in [b"READY!\n".as_slice(), b"LOCKED", b"LOCKED\nextra"] {
+        let exchange = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            stream.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"STATUS\n");
+            stream.write_all(reply).await.unwrap();
+        };
+        let ((), result) = tokio::join!(exchange, dn7_server::credential::status(&socket, uid));
+        assert!(result.is_err());
+    }
 }
 
 #[tokio::test]
