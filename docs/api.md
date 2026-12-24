@@ -2,7 +2,11 @@
 
 **English** · [简体中文](api.zh-CN.md) · [Run the server](../README.md#run)
 
-All paths below are relative to `/api/v1`. Use same-origin fetch and a JSON object with named fields for each nonempty request. Unknown fields, duplicate keys and positional alternatives to objects are rejected. The default request body limit is 16 KiB. [Host key reviews](host-keys.md) accept at most 4096 bytes. Responses include `Cache-Control: no-store`. Keep tokens out of URLs, persistent browser state, proxy logs and analytics.
+All paths below are relative to `/api/v1`. By default use same-origin fetch. Send a JSON object with named fields for each nonempty request. Unknown fields, duplicate keys and positional alternatives to objects are rejected. The default request body limit is 16 KiB. [Host key reviews](host-keys.md) accept at most 4096 bytes. Responses include `Cache-Control: no-store`. Keep tokens out of URLs, persistent browser state, proxy logs and analytics.
+
+With `--webapp-api`, only `https://app.dn7.cn` can use credentialed fetch against `https://api.dn7.cn/api/v1/`. Set `credentials: "include"` on every request, including login. The proxy must preserve `Host: api.dn7.cn`, `Origin: https://app.dn7.cn` and `Sec-Fetch-Site: same-site` even on reads and preflights. Registration is unavailable. The cookie and CSRF checks below still apply.
+
+OPTIONS accepts the route's GET, POST, PUT or DELETE method and the headers `Accept`, `Content-Type`, `If-Match`, `X-CSRF-Token`, `Idempotency-Key` and `X-Ticket-Generation`. The browser can read `ETag` and `Retry-After` on responses.
 
 ## Account
 

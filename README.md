@@ -29,6 +29,10 @@ cargo run --frozen -- --data-dir .local --origin http://localhost:5173
 
 The [Admin console](https://github.com/Digital-Network-7/DN7-Admin) uses a separately provisioned operator identity, a dedicated HTTPS origin and a separate listener. It is disabled unless `--admin-dir` is set. The public browser router has no operator actions.
 
+### Dedicated Web App origin
+
+For existing accounts, run `dn7-server --data-dir DIR --webapp-api --listen 127.0.0.1:18700`. This mode disables registration and cannot be combined with `--origin`. Keep the listener private. Terminate TLS on a trusted proxy for `api.dn7.cn`, reject other hosts, and forward only `/api/v1/` over HTTP/1.1, including OPTIONS. Preserve the Host, Origin and Sec-Fetch-Site headers. Leave CORS to the upstream. Keep Admin on its separate private listener and hostname.
+
 ## Verify
 
 ```sh

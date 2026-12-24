@@ -2,7 +2,11 @@
 
 [English](api.md) · **简体中文** · [运行服务](../README.zh-CN.md#启动)
 
-以下路径以 `/api/v1` 为前缀。使用同源 fetch，非空请求体为带字段名的 JSON 对象。单次请求体默认上限为 16 KiB，[主机密钥复核](host-keys.zh-CN.md)上限为 4096 字节。多余字段、重复键及代替对象的位置数组均会被拒绝。响应带有 `Cache-Control: no-store`。不要让令牌进入网址、浏览器持久存储、代理日志或统计系统。
+以下路径以 `/api/v1` 为前缀。默认使用同源 fetch，非空请求体为带字段名的 JSON 对象。单次请求体默认上限为 16 KiB，[主机密钥复核](host-keys.zh-CN.md)上限为 4096 字节。多余字段、重复键及代替对象的位置数组均会被拒绝。响应带有 `Cache-Control: no-store`。不要让令牌进入网址、浏览器持久存储、代理日志或统计系统。
+
+启用 `--webapp-api` 后，仅允许 `https://app.dn7.cn` 带凭据跨源访问 `https://api.dn7.cn/api/v1/`。所有请求（包括登录）均设置 `credentials: "include"`。代理必须保留 `Host: api.dn7.cn`、`Origin: https://app.dn7.cn` 和 `Sec-Fetch-Site: same-site`，读取与预检同样适用。此模式关闭注册，继续校验下述 Cookie 和 CSRF 令牌。
+
+OPTIONS 只允许对应路由支持的 GET、POST、PUT、DELETE 方法，请求头限于 `Accept`、`Content-Type`、`If-Match`、`X-CSRF-Token`、`Idempotency-Key` 和 `X-Ticket-Generation`。浏览器可读取响应中的 `ETag` 和 `Retry-After`。
 
 ## 账户
 
@@ -21,7 +25,7 @@
 
 ### 登录记录与修改密码
 
-沿用上面的同源、会话及 CSRF 要求。这些操作针对 DN7 账户。SSH 凭据、已配对的 Agent、会员权益、资产和主机密钥复核记录独立保留。
+沿用上面的来源、会话及 CSRF 要求。这些操作针对 DN7 账户。SSH 凭据、已配对的 Agent、会员权益、资产和主机密钥复核记录独立保留。
 
 | 请求 | 正文 | 成功结果 |
 | --- | --- | --- |

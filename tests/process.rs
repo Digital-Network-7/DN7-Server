@@ -38,8 +38,9 @@ fn command(dir: &Path) -> Command {
     cmd
 }
 
-async fn start(dir: &Path) -> (Child, SocketAddr) {
+async fn start(dir: &Path, args: &[&str]) -> (Child, SocketAddr) {
     let mut peer = command(dir)
+        .args(args)
         .args(["--listen", "127.0.0.1:0"])
         .spawn()
         .unwrap();
@@ -88,12 +89,16 @@ async fn http(
 async fn startup_rejects_public_listeners_unsafe_origins_and_incomplete_budget_setup() {
     let dir = Data::new();
     for args in [
-        ["--listen", "0.0.0.0:18700"],
-        ["--listen", "[::]:18700"],
-        ["--origin", "http://app.example.invalid"],
-        ["--origin", "https://example.invalid/"],
-        ["--node-budget-dir", ""],
-        ["--node-budget-dir", "no-forwarding-role"],
+        &["--webapp-api", "--origin", "http://localhost:5173"][..],
+        &["--origin", "http://localhost:5173", "--webapp-api"],
+        &["--webapp-api", "--webapp-api"],
+        &["--webapp-api", "--listen", "0.0.0.0:18700"],
+        &["--listen", "0.0.0.0:18700"],
+        &["--listen", "[::]:18700"],
+        &["--origin", "http://app.example.invalid"],
+        &["--origin", "https://example.invalid/"],
+        &["--node-budget-dir", ""],
+        &["--node-budget-dir", "no-forwarding-role"],
     ] {
         let out = timeout(Duration::from_secs(3), command(&dir.0).args(args).output())
             .await
@@ -109,7 +114,7 @@ async fn startup_rejects_public_listeners_unsafe_origins_and_incomplete_budget_s
 async fn stored_browser_session_and_revocation_survive_process_replacement() {
     timeout(Duration::from_secs(12), async {
         let data = Data::new();
-        let (mut first, addr) = start(&data.0).await;
+        let (mut first, addr) = start(&data.0, &[]).await;
         let payload = json!({"email":"test@example.invalid","password":Uuid::new_v4().to_string()});
         let (head, registered) = http(addr, "POST /api/v1/auth/register", "", &payload.to_string(), "201").await;
         let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap().split(';').next().unwrap();
@@ -119,14 +124,14 @@ async fn stored_browser_session_and_revocation_survive_process_replacement() {
         let device = json!({"name":"Persisted","host":"unit.invalid","port":22,"group":"","tags":[],"identity_id":null});
         let (_, created) = http(addr, "POST /api/v1/devices", &headers, &device.to_string(), "201").await;
         first.kill().await.unwrap();
-        let (mut second, addr) = start(&data.0).await;
+        let (mut second, addr) = start(&data.0, &[]).await;
         let (_, me) = http(addr, "GET /api/v1/auth/me", &headers, "", "200").await;
         assert!(me.unwrap() == registered);
         let (_, devices) = http(addr, "GET /api/v1/devices", &headers, "", "200").await;
         assert_eq!(devices.unwrap()["items"][0], created.unwrap());
         http(addr, "POST /api/v1/auth/logout", &headers, "", "204").await;
         second.kill().await.unwrap();
-        let (mut third, addr) = start(&data.0).await;
+        let (mut third, addr) = start(&data.0, &[]).await;
         let (_, denied) = http(addr, "GET /api/v1/auth/me", &headers, "", "401").await;
         assert_eq!(denied.unwrap(), json!({"error":{"code":"unauthorized"}}));
         third.kill().await.unwrap();
@@ -174,4 +179,34 @@ async fn operator_bootstrap_uses_private_stdin_and_independent_local_upstreams()
     }
     server.kill().await.unwrap();
  }).await.unwrap();
+}
+
+#[tokio::test]
+async fn webapp_api_flag_selects_the_dedicated_loopback_router() {
+    let data = Data::new();
+    let (mut server, addr) = start(&data.0, &["--webapp-api"]).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"OPTIONS /api/v1/auth/login HTTP/1.1\r\nHost: api.dn7.cn\r\n\
+         Origin: https://app.dn7.cn\r\nSec-Fetch-Site: same-site\r\n\
+         Access-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n\
+         Connection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    timeout(Duration::from_secs(3), stream.read_to_string(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 204 "));
+    assert!(
+        reply
+            .lines()
+            .any(|v| v == "access-control-allow-origin: https://app.dn7.cn")
+    );
+    let (head, _) = http(addr, "POST /api/v1/auth/register", "", "{}", "404").await;
+    assert!(!head.contains("access-control-allow-origin"));
+    server.kill().await.unwrap();
 }

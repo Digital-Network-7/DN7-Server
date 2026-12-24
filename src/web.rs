@@ -1,7 +1,7 @@
 //! Shared browser boundary. The service trusts no forwarding headers.
 
 use crate::{
-    State,
+    StartupError, State,
     error::{Error, Result},
 };
 use axum::{
@@ -23,7 +23,28 @@ pub(crate) fn one<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a H
     Ok(first)
 }
 
-fn check_request(origin: &HeaderValue, req: &Request) -> Result<()> {
+pub(crate) const API_HOST: &str = "api.dn7.cn";
+static APP_ORIGIN: HeaderValue = HeaderValue::from_static("https://app.dn7.cn");
+const ALLOWED_HEADERS: &str =
+    "Accept, Content-Type, If-Match, X-CSRF-Token, Idempotency-Key, X-Ticket-Generation";
+
+#[derive(Clone)]
+pub(crate) enum Browser {
+    SameOrigin(HeaderValue),
+    WebApp,
+}
+
+impl Browser {
+    pub(crate) fn origin(&self) -> std::result::Result<&str, StartupError> {
+        let origin = match self {
+            Self::SameOrigin(origin) => origin,
+            Self::WebApp => &APP_ORIGIN,
+        };
+        origin.to_str().map_err(|_| StartupError::InvalidOrigin)
+    }
+}
+
+fn same_origin(origin: &HeaderValue, req: &Request) -> Result<()> {
     let headers = req.headers();
     if req
         .extensions()
@@ -48,9 +69,38 @@ fn check_request(origin: &HeaderValue, req: &Request) -> Result<()> {
     if one(headers, "sec-fetch-site")?.is_some_and(|v| v != "same-origin" && v != "none") {
         return Err(Error::OriginDenied);
     }
-    if req.uri().query().is_some() {
-        let path = req.extensions().get::<MatchedPath>().map(|p| p.as_str());
-        if req.method() != Method::GET
+    Ok(())
+}
+
+fn check_request(browser: &Browser, req: &Request) -> Result<()> {
+    let path = req.extensions().get::<MatchedPath>().map(|p| p.as_str());
+    let headers = req.headers();
+    let mut read = req.method() == Method::GET;
+    match browser {
+        Browser::SameOrigin(origin) => same_origin(origin, req)?,
+        Browser::WebApp => {
+            if !path.is_some_and(|p| p.starts_with("/api/v1/")) {
+                return Err(Error::NotFound);
+            }
+            if req.uri().authority().is_some()
+                || !one(headers, "host")?.is_some_and(|v| v == API_HOST)
+                || one(headers, "origin")? != Some(&APP_ORIGIN)
+                || !one(headers, "sec-fetch-site")?.is_some_and(|v| v == "same-site")
+            {
+                return Err(Error::OriginDenied);
+            }
+            if req.method() == Method::OPTIONS {
+                read = one(headers, "access-control-request-method")?.is_some_and(|v| v == "GET");
+            } else if !matches!(
+                *req.method(),
+                Method::GET | Method::POST | Method::PUT | Method::DELETE
+            ) {
+                return Err(Error::MethodNotAllowed);
+            }
+        }
+    }
+    if req.uri().query().is_some()
+        && (!read
             || !matches!(
                 path,
                 Some(
@@ -63,19 +113,104 @@ fn check_request(origin: &HeaderValue, req: &Request) -> Result<()> {
                         | "/admin/v1/operators"
                         | "/admin/v1/audit"
                 )
-            )
-        {
-            return Err(Error::InvalidInput);
-        }
+            ))
+    {
+        return Err(Error::InvalidInput);
     }
     Ok(())
 }
 
-pub(crate) async fn gate(App(state): App<State>, req: Request, next: Next) -> Response {
-    let mut response = match check_request(&state.origin, &req) {
-        Ok(()) => next.run(req).await,
-        Err(e) => e.into_response(),
+fn credentials(headers: &mut HeaderMap) {
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, APP_ORIGIN.clone());
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
+}
+
+fn requested_method(headers: &HeaderMap) -> Result<HeaderValue> {
+    let method = one(headers, "access-control-request-method")?.ok_or(Error::OriginDenied)?;
+    if !matches!(method.as_bytes(), b"GET" | b"POST" | b"PUT" | b"DELETE")
+        || headers.contains_key("access-control-request-private-network")
+    {
+        return Err(Error::OriginDenied);
+    }
+    if let Some(names) = one(headers, "access-control-request-headers")? {
+        let names = names.to_str().map_err(|_| Error::OriginDenied)?;
+        if !names.split(',').all(|name| {
+            ALLOWED_HEADERS
+                .split(", ")
+                .any(|v| v.eq_ignore_ascii_case(name.trim_ascii()))
+        }) {
+            return Err(Error::OriginDenied);
+        }
+    }
+    Ok(method.clone())
+}
+
+/// Axum sets Allow on the method fallback after the route middleware has run.
+/// Check it without ever dispatching the requested write or authenticating OPTIONS.
+pub(crate) async fn preflight(req: Request, next: Next) -> Response {
+    let options = req.method() == Method::OPTIONS;
+    let requested = options.then(|| requested_method(req.headers()));
+    let response = next.run(req).await;
+    let Some(requested) = requested else {
+        return response;
     };
+    if response.status() != StatusCode::METHOD_NOT_ALLOWED {
+        return response;
+    }
+    let allowed = response
+        .headers()
+        .get(header::ALLOW)
+        .and_then(|v| v.to_str().ok());
+    let method = match requested {
+        Ok(method)
+            if allowed.is_some_and(|list| list.split(',').any(|v| method == v.trim_ascii())) =>
+        {
+            method
+        }
+        _ => return hardened(Error::OriginDenied.into_response()),
+    };
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    credentials(headers);
+    headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, method);
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(ALLOWED_HEADERS),
+    );
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(
+            "Origin, Sec-Fetch-Site, Access-Control-Request-Method, Access-Control-Request-Headers",
+        ),
+    );
+    hardened(response)
+}
+
+pub(crate) async fn gate(App(browser): App<Browser>, req: Request, next: Next) -> Response {
+    if let Err(e) = check_request(&browser, &req) {
+        return hardened(e.into_response());
+    }
+    let actual = matches!(browser, Browser::WebApp) && req.method() != Method::OPTIONS;
+    let mut response = next.run(req).await;
+    if actual {
+        let headers = response.headers_mut();
+        credentials(headers);
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("ETag, Retry-After"),
+        );
+        headers.append(
+            header::VARY,
+            HeaderValue::from_static("Origin, Sec-Fetch-Site"),
+        );
+    }
+    hardened(response)
+}
+
+fn hardened(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

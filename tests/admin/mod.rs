@@ -511,3 +511,35 @@ mod membership;
 
 mod capacity;
 pub(crate) mod node;
+
+#[tokio::test]
+async fn webapp_api_keeps_admin_on_a_different_host_without_cors() {
+    let data = Data::new();
+    provision(&data, "lead", "administrator").await;
+    let (app, server) = dn7_server::webapp_control_plane(&data.0, Default::default())
+        .await
+        .unwrap();
+    for origin in ["https://app.dn7.cn", "https://api.dn7.cn:8443"] {
+        let dir = config("127.0.0.1:0", origin);
+        assert!(server.admin_application(&dir.0).await.is_err());
+    }
+    let admin = management(&server).await;
+    for method in ["GET", "OPTIONS"] {
+        for (router, authority, status) in [(&app, "api.dn7.cn", 404), (&admin, HOST, 403)] {
+            let req = Request::builder()
+                .method(method)
+                .uri("/admin/v1/overview")
+                .header(header::HOST, authority)
+                .header(header::ORIGIN, "https://app.dn7.cn")
+                .header("sec-fetch-site", "same-site")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET");
+            let reply = empty(router, req, status).await;
+            assert!(
+                !reply
+                    .headers
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
+        }
+    }
+    Operator::login(&admin, "lead").await;
+}

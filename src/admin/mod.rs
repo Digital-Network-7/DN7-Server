@@ -13,6 +13,7 @@ use crate::{
     store::Store,
     transport::Files,
     validation,
+    web::{API_HOST, Browser},
 };
 use axum::{
     Router,
@@ -164,7 +165,8 @@ impl Controller {
         if !config.listen.ip().is_loopback()
             || !config.origin.starts_with("https://")
             || !validation::host(&admin).is_ok_and(|canonical| canonical == admin)
-            || host(self.browser_origin()).is_some_and(|name| name.trim_end_matches('.') == admin)
+            || host(self.browser.origin()?).is_some_and(|name| name.trim_end_matches('.') == admin)
+            || (matches!(self.browser, Browser::WebApp) && admin == API_HOST)
         {
             return Err(StartupError::Admin);
         }
@@ -184,7 +186,6 @@ impl Controller {
         }
         let state = State {
             db,
-            origin,
             passwords: Passwords::new().map_err(|_| StartupError::Passwords)?,
         };
         let routes = Router::new()
@@ -210,6 +211,9 @@ impl Controller {
                 put(operations::operator_access),
             )
             .route("/admin/v1/audit", get(operations::events));
-        Ok((config.listen, crate::upstream(state, routes)))
+        Ok((
+            config.listen,
+            crate::upstream(state, routes, Browser::SameOrigin(origin)),
+        ))
     }
 }

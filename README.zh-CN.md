@@ -29,6 +29,10 @@ cargo run --frozen -- --data-dir .local --origin http://localhost:5173
 
 [管理后台](https://github.com/Digital-Network-7/DN7-Admin)使用单独预配的管理员身份、专用 HTTPS 来源与独立监听器。只有明确设置 `--admin-dir` 才启用。面向用户的浏览器路由不提供管理操作。
 
+### WebApp 跨源访问
+
+已有账户可用 `dn7-server --data-dir DIR --webapp-api --listen 127.0.0.1:18700` 启动服务。此模式关闭注册，与 `--origin` 互斥。保持回环监听，由受信任的反向代理在 `api.dn7.cn` 终止 TLS，拒绝其他主机名，仅通过 HTTP/1.1 转发 `/api/v1/` 下的请求，包括 OPTIONS。原样传递 Host、Origin 和 Sec-Fetch-Site，由服务端处理 CORS。管理后台继续使用独立的私有监听器和主机名。
+
 ## 验证
 
 ```sh

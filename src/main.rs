@@ -1,4 +1,4 @@
-//! Run the HTTP upstream on a local interface behind the WebApp proxy.
+//! Run the HTTP upstream on a local interface behind a trusted reverse proxy.
 use std::{
     env,
     ffi::OsString,
@@ -11,7 +11,12 @@ use std::{
 use tokio::{net::TcpListener, signal, time::timeout};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--node-budget-dir DIR] [--admin-dir DIR]\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
+const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173 | --webapp-api] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--node-budget-dir DIR] [--admin-dir DIR]\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
+
+enum Frontend {
+    SameOrigin(String),
+    WebAppApi,
+}
 
 struct Config {
     data: PathBuf,
@@ -22,12 +27,12 @@ struct Config {
     metering: Option<PathBuf>,
     node_budget: Option<PathBuf>,
     admin: Option<PathBuf>,
-    origin: String,
+    frontend: Frontend,
     listen: SocketAddr,
 }
 
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
-    let (mut data, mut origin, mut listen, mut relay) = (None, None, None, None);
+    let (mut data, mut frontend, mut listen, mut relay) = (None, None, None, None);
     let mut agent = None;
     let mut transfer = None;
     let mut routes = None;
@@ -35,7 +40,14 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
     let mut node_budget = None;
     let mut admin = None;
     while let Some(key) = args.next() {
+        if key == "--webapp-api" && frontend.is_none() {
+            frontend = Some(Frontend::WebAppApi);
+            continue;
+        }
         let value = args.next()?;
+        if value == "--webapp-api" {
+            return None;
+        }
         match key.to_str()? {
             "--data-dir" if data.is_none() && !value.is_empty() => {
                 data = Some(PathBuf::from(value))
@@ -61,7 +73,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
             "--admin-dir" if admin.is_none() && !value.is_empty() => {
                 admin = Some(PathBuf::from(value))
             }
-            "--origin" if origin.is_none() => origin = Some(value.into_string().ok()?),
+            "--origin" if frontend.is_none() => {
+                frontend = Some(Frontend::SameOrigin(value.into_string().ok()?))
+            }
             "--listen" if listen.is_none() => {
                 listen = Some(value.to_str()?.parse::<SocketAddr>().ok()?)
             }
@@ -78,25 +92,26 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
         metering,
         node_budget,
         admin,
-        origin: origin.unwrap_or_else(|| "http://localhost:5173".into()),
+        frontend: frontend.unwrap_or_else(|| Frontend::SameOrigin("http://localhost:5173".into())),
         listen,
     })
 }
 
 async fn serve(cfg: Config) -> Result<(), &'static str> {
-    let (app, controller) = dn7_server::control_plane_with_options(
-        &cfg.data,
-        &cfg.origin,
-        dn7_server::ControlDirectories {
-            relay: cfg.relay.as_deref(),
-            agents: cfg.agent.as_deref(),
-            files: cfg.transfer.as_deref(),
-            routes: cfg.routes.as_deref(),
-            metering: cfg.metering.as_deref(),
-            node_budget: cfg.node_budget.as_deref(),
-        },
-    )
-    .await
+    let dirs = dn7_server::ControlDirectories {
+        relay: cfg.relay.as_deref(),
+        agents: cfg.agent.as_deref(),
+        files: cfg.transfer.as_deref(),
+        routes: cfg.routes.as_deref(),
+        metering: cfg.metering.as_deref(),
+        node_budget: cfg.node_budget.as_deref(),
+    };
+    let (app, controller) = match cfg.frontend {
+        Frontend::SameOrigin(origin) => {
+            dn7_server::control_plane_with_options(&cfg.data, &origin, dirs).await
+        }
+        Frontend::WebAppApi => dn7_server::webapp_control_plane(&cfg.data, dirs).await,
+    }
     .map_err(|e| match e {
         dn7_server::StartupError::Relay => {
             "Check private Relay policy, control address and TLS identities"

@@ -15,7 +15,7 @@ use tokio::{
 /// Per-process control service. Call [Controller::run] alongside the HTTP server.
 pub struct Controller {
     db: Store,
-    browser: String,
+    pub(crate) browser: crate::web::Browser,
     relay: Option<(TcpListener, terminal::Transport)>,
     agents: Option<(TcpListener, agent::Transport)>,
     files: Option<(TcpListener, transfer::Transport)>,
@@ -26,9 +26,10 @@ pub struct Controller {
 impl Controller {
     pub(crate) async fn open(
         dir: &Path,
-        origin: &str,
+        browser: crate::web::Browser,
         dirs: crate::ControlDirectories<'_>,
     ) -> Result<Self, StartupError> {
+        let origin = browser.origin()?;
         let crate::ControlDirectories {
             relay,
             agents,
@@ -142,13 +143,10 @@ impl Controller {
             files,
             routes,
             metering,
-            browser: origin.to_string(),
+            browser,
         })
     }
 
-    pub(crate) fn browser_origin(&self) -> &str {
-        &self.browser
-    }
     pub(crate) fn store(&self) -> Store {
         self.db.clone()
     }
