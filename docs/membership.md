@@ -4,7 +4,7 @@
 
 A new account starts on Free. An administrator can grant time-limited personal access for testing. No payment, order, team role, lifetime plan or automatic renewal is involved. Paid access never confers operator privileges.
 
-| Tier | Monthly CNY | Yearly CNY | Combined high-speed limit | Scheduling order |
+| Tier | Monthly CNY | Yearly CNY | Combined high-speed limit | Metering priority |
 | --- | --- | --- | --- | --- |
 | Free | 0 | 0 | 10 Mbps | Third |
 | Pro | 0.99 | 9.90 | 30 Mbps | Second |
@@ -99,6 +99,6 @@ The service checks expiries at startup and on account and management access. It 
 - At each authority, distribute combined upload and download rate, burst and remaining high-speed bytes across **all** processes and nodes. File and terminal instances share the account ceiling through separate bounded allocations. Expired rate capacity may be reassigned. Unconfirmed high-speed bytes stay reserved until reconciled.
 - Bind each approved allocation to its period, Relay, process, control generation and budget lease. Account for confirmed client payload only once. Exclude control frames, protocol overhead and duplicated Agent traffic. Send cumulative counters every 15 seconds and on close. In one transaction, validate the task and sequence, record only deltas, ignore stale or exact duplicate reports and flag conflicting counters.
 - A verified usage snapshot contains `uploaded_bytes`, `downloaded_bytes`, `high_speed_bytes`, `reserved_bytes` as decimal strings and `as_of` as Unix seconds. Reservations represent outstanding high-speed grants. Exclude them from confirmed usage.
-- Future scheduling must enforce independent provider budgets before priority selection. Exclude unavailable, draining, unreachable and exhausted nodes. Honor current Agent placement, then capacity and latency. Never sell a specific region as a tier entitlement.
+- Metering priority does not select a Relay or region. The [placement policy for new requests](node-budget.md#placement-for-new-requests) compares eligible paths by measured latency.
 
 [Catalog tests](../tests/membership/mod.rs) · [Authorization tests](../tests/admin/membership.rs) · [Migration](../migrations/0006_memberships.sql)

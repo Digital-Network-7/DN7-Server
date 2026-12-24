@@ -93,3 +93,14 @@ During a drain, capabilities disappear and new tickets, replacements, redemption
 Locking revokes forwarding authority and stops active allocations. An interrupted transfer is recorded as `failed`. An upload at commit is `uncertain`, and an upload past its pending phase may need cleanup. Check the recorded result before retrying. Login, administration and authenticated control connections remain available. The original meter may submit final evidence and return an allocation. A new connection cannot settle a previous generation's unconfirmed bytes.
 
 For a local Admin UI test, run `cargo run --frozen --example admin_budget -- NEW_DIRECTORY` with an unused path. Pass `--relay-dir NEW_DIRECTORY/relay --node-budget-dir NEW_DIRECTORY/node-budget` alongside the normal test data and Admin directories. The example selects loopback ports and generates a private, empty role. It retains no client signing key and approves no SSH destination.
+
+## Placement for new requests
+
+The [Rust selector](../src/scheduler/mod.rs) is a library policy. The running controller still has one static local Relay per role. It does not collect fleet telemetry, discover a client's region or dispatch across nodes. Run `cargo test --frozen --lib scheduler::` for synthetic cases.
+
+To integrate `scheduler::select_new`, map Beijing `r01` to its approved Relay UUID in trusted inventory. Determine the client's region at a trusted ingress. Never accept a browser's choice of Relay, location, utilization or latency.
+
+1. Build one snapshot per Relay for the requested operation and destination. Require valid permissions, host and Agent bindings where applicable, a live authenticated control connection, reachability, open provider budget and capacity after reservations. Intersect their validity windows with the load sample's on the local monotonic clock. Omit missing evidence. Expired or future snapshots are ineligible.
+2. Use the highest monitored utilization in basis points (for example CPU, memory, link and session slots). At **90% or higher** a node takes no new assignments. This does not trigger a provider drain or move active sessions. Existing security, lease and budget cutoffs still apply.
+3. Compare fresh positive round trips from this client through each Relay to the same destination. For mainland China, choose eligible Beijing `r01` unless a comparable route measures strictly faster. A tie or missing Beijing measurement keeps Beijing. If Beijing is ineligible or the client is elsewhere or unknown, choose the lowest measured latency. Unmeasured paths rank last. Break remaining ties by lower utilization, then UUID. Plan priority never enters this comparison.
+4. If no candidate qualifies, defer admission. Recheck authorization, generation, budget and capacity and reserve atomically on the chosen authority before granting. Renewals and active traffic stay on their existing authority.

@@ -19,6 +19,7 @@ mod metering;
 mod node;
 mod passwords;
 mod routes;
+pub mod scheduler;
 mod session;
 mod snippets;
 mod store;
