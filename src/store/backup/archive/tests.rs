@@ -4,6 +4,7 @@ use crate::store::{self, APPLICATION_ID, MIGRATION_LOG};
 use orion::aead::SecretKey;
 use rusqlite::params;
 
+mod limits;
 mod seals;
 
 const CONTROL: &str = "35373972-9a30-4317-8aac-068a9dac12e3";
@@ -64,6 +65,26 @@ fn batch(c: &Catalog<'_>) -> Batch {
         created_ms: TIME,
         kind: Kind::Metering,
     }
+}
+fn publish_one(c: &Catalog<'_>, body: &[u8], proof: &[u8]) {
+    use crate::backup::s3::fixture::{reply, serve};
+
+    let range = format!(
+        "Content-Range: bytes 0-{}/{}\r\n",
+        body.len() - 1,
+        body.len()
+    );
+    let (remote, t) = serve(vec![
+        reply(200, "ETag: \"body\"\r\n", b""),
+        reply(206, &range, body),
+        reply(404, "", b""),
+        reply(200, "ETag: \"proof\"\r\n", b""),
+        reply(200, "", proof),
+    ]);
+    let pending = c.pending(Some(Kind::Metering), false).unwrap().unwrap();
+    transfer::send(c, &remote, pending).unwrap();
+    assert_eq!(t.join().unwrap().len(), 5);
+    assert!(c.pending(None, false).unwrap().is_none());
 }
 fn database_at(tmp: &Temp, version: usize) -> (std::path::PathBuf, Connection) {
     let dir = tmp.child("data");

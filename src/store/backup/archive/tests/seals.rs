@@ -123,8 +123,6 @@ fn split_batches_use_the_first_covering_seal_even_if_newer_epochs_already_exist(
 
 #[test]
 fn a_v1_event_archive_still_restores_and_uploads_but_needs_a_fresh_queue_to_continue() {
-    use crate::backup::s3::fixture::{reply, serve};
-
     let tmp = Temp::new();
     let (dir, mut db) = database_at(&tmp, 30);
     seed(&db, false);
@@ -173,22 +171,7 @@ fn a_v1_event_archive_still_restores_and_uploads_but_needs_a_fresh_queue_to_cont
     assert_eq!(std::fs::read(restored.path()).unwrap(), raw);
     drop(restored);
     assert!(matches!(capture(&c, batch(&c)), Err(Error::Schema)));
-    let range = format!(
-        "Content-Range: bytes 0-{}/{}\r\n",
-        body.len() - 1,
-        body.len()
-    );
-    let (remote, t) = serve(vec![
-        reply(200, "ETag: \"body\"\r\n", b""),
-        reply(206, &range, &body),
-        reply(404, "", b""),
-        reply(200, "ETag: \"proof\"\r\n", b""),
-        reply(200, "", &proof),
-    ]);
-    let pending = c.pending(Some(Kind::Metering), false).unwrap().unwrap();
-    transfer::send(&c, &remote, pending).unwrap();
-    assert_eq!(t.join().unwrap().len(), 5);
-    assert!(c.pending(None, false).unwrap().is_none());
+    publish_one(&c, &body, &proof);
     assert!(matches!(capture(&c, batch(&c)), Err(Error::Schema)));
     assert_eq!(previous(&c).unwrap(), Some(m));
     drop(c);

@@ -70,6 +70,12 @@ Watch `attention`, `health`, `disk_low`, `overdue_full`, per-stream `awaiting_re
 
 Sizes use MiB. The example caps one plaintext backup at 8192, reserves 1024 of free space and stops a read if the WAL grows by more than 256. Allow space for the active database, WAL, plaintext staging, encrypted artifacts, readback and backlog. The worker uses the [SQLite online backup API](https://www.sqlite.org/backup.html) in roughly 1 MiB steps with yields and a ten-minute read limit. Each incremental batch is capped at 256 MiB, one million records and a 90-second capture window. Each read burst covers at most 64 groups. Timeout or failed validation preserves the original data and the last committed cursor.
 
+### Changing the size limit
+
+Check `building` and `awaiting_remote` before reducing `max_mib`. Finish pending work where possible. Stored byte counts describe encrypted files and cannot tell you the required plaintext limit.
+
+The worker can continue from a larger committed metering batch using only its authenticated manifest, capped at 4 KiB with a declared plaintext size of at most 256 MiB. New batches must fit the current limit. They split between groups and return `limit` if even one group cannot fit. Restores, interrupted local publication and retries that process the older payload still enforce the current limit. An oversized pending batch can hold up later uploads in its queue. Keep its files and journal, check disk space, and temporarily restore the required limit before retrying.
+
 ## Resuming after a database upgrade or restore
 
 Upgrade Server and the worker together. [Schema 31](../migrations/0031_metering_seals.sql) assigns a random identity whenever the writer seals additional metering groups. An older snapshot can contain the same last event but lack updates to earlier open groups. A matching dataset and last event alone cannot establish a common history.

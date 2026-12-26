@@ -189,7 +189,14 @@ fn previous(c: &Catalog<'_>) -> Result<Option<Manifest>> {
         kind: Kind::Metering,
         created_ms,
     };
-    let (m, _) = c.proof(batch)?;
+    // This lookup only authenticates the prior cursor and never opens a
+    // payload. The archive format cap survives a lower capture policy.
+    // Transfers and restores still use Catalog::proof with the active limit.
+    let bytes = private::read(
+        &batch.proof(&c.config.state),
+        super::envelope::MAX_MANIFEST as u64,
+    )?;
+    let m = Manifest::parse(c.key, &bytes, batch, MAX_BYTES)?;
     require(m.stored_sha256 == sha)?;
     m.inventory
         .range
