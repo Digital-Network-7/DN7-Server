@@ -307,6 +307,38 @@ async fn independent_credential_pins_and_strict_policy_precede_any_route() {
 }
 
 #[tokio::test]
+async fn short_writer_pressure_keeps_authenticated_standby_and_agent_control() {
+    let (standby, rig, _) = Standby::start(false).await;
+    let binding = rig.bind(0, None).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let mut relay = standby.open().await;
+    let route = establish(&mut agent, &mut relay, &control, 1).await;
+    let first = json!({"route":route,"sequence":"1"});
+    transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, async {
+        tokio::join!(
+            ask(&mut relay, "route.renew", first.clone(), "route.renewed"),
+            ask(&mut agent, "route.refresh", first, "route.refreshed"),
+        );
+    })
+    .await;
+    transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, async {
+        notify(&mut agent, "route.release", route.clone()).await;
+        expect_stop(&mut relay, &route).await;
+    })
+    .await;
+    assert_eq!(
+        rpc(
+            &mut agent,
+            "agent.heartbeat",
+            json!({"control":control,"seq":"1"})
+        )
+        .await["type"],
+        "agent.received"
+    );
+    establish(&mut agent, &mut relay, &control, 2).await;
+}
+
+#[tokio::test]
 async fn route_needs_both_proofs_and_independent_renewals_across_authenticated_links() {
     let (standby, rig, _) = Standby::start(false).await;
     let other = register(&rig.app, "routes-other@example.invalid").await;

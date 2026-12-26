@@ -119,7 +119,16 @@ fn stats(mut micros: Vec<u128>) -> (u128, u128, u128) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_progress_with_live_terminal_and_agent() {
-    let full = std::env::var("DN7_METERING_PRESSURE").is_ok_and(|v| v == "1");
+    exercise(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_writer_pressure_keeps_terminal_upload_meter_and_heartbeat() {
+    exercise(true).await;
+}
+
+async fn exercise(congested: bool) {
+    let full = !congested && std::env::var("DN7_METERING_PRESSURE").is_ok_and(|v| v == "1");
     let sizes: &[usize] = if full { &[10, 32, 64, 100] } else { &[2] };
     let paired = Paired::prepare().await;
     let data = paired.data();
@@ -159,7 +168,11 @@ async fn file_progress_with_live_terminal_and_agent() {
     .await
     .unwrap();
     let service = tokio::spawn(server.run());
-    let mut file_meter = file_meter.connect().await;
+    let mut file_meter = if congested {
+        transport::congested(data, &app, &operator, HTTPS, file_meter.connect()).await
+    } else {
+        file_meter.connect().await
+    };
     let mut term_meter = term_meter.connect().await;
     let mut upload = files.open().await;
     let mut terminal = relay.open().await;
@@ -191,6 +204,23 @@ async fn file_progress_with_live_terminal_and_agent() {
             task.budget_ref = g.budget_ref.clone();
             let meter = file_meter.acquire(&task).await;
             active.push((g, meter, 1u64));
+        }
+        if congested {
+            seq += 1;
+            let request = renewal(&active[0].0, 1);
+            let scope = active[0].1.allocation.scope;
+            transport::congested(data, &app, &operator, HTTPS, async {
+                let (upload_reply, terminal_reply, meter_reply, ()) = tokio::join!(
+                    exchange(&mut upload, &request),
+                    terminal::exchange(&mut terminal, terminal::renewal(&grant, seq)),
+                    file_meter.call(MeterBody::Renew(scope)),
+                    Paired::heartbeat(&mut agent, &control, seq)
+                );
+                assert!(matches!(upload_reply, Control::Renewed(_)));
+                assert!(matches!(terminal_reply, TerminalReply::Renewed(_)));
+                assert!(matches!(meter_reply,MeterBody::Renewed(g) if g.scope==scope));
+            })
+            .await;
         }
         let mut replies = Vec::new();
         let mut terminals = Vec::new();
@@ -247,6 +277,29 @@ async fn file_progress_with_live_terminal_and_agent() {
         .await;
         file_meter.report(&meter, 1, bytes, 0, true).await;
         file_meter.settle(&meter, 1, bytes, 0).await;
+    }
+    if congested {
+        let prior = file_meter.control.control_id.to_string();
+        transport::congested(data, &app, &operator, HTTPS, async move {
+            drop(file_meter);
+            let reader = data.db();
+            while !reader
+                .query_row(
+                    "SELECT closed FROM meter_generations WHERE control_id=?",
+                    [&prior],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        // Retiring the file generation must leave the terminal usable.
+        assert!(matches!(
+            terminal::exchange(&mut terminal, terminal::renewal(&grant, seq + 1)).await,
+            TerminalReply::Renewed(_)
+        ));
     }
     service.abort();
     let _ = service.await;

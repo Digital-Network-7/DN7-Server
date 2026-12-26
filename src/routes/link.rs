@@ -38,11 +38,11 @@ pub(crate) async fn run(db: Store, listeners: Vec<(TcpListener, Transport)>) -> 
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
     let (socket, identity) = timeout(TIMEOUT, transport.accept(io, v1::MAX_BYTES)).await??;
     let (epoch, channel) = db
-        .coordinated(move |tx, _, registry| registry.routes.connect(tx, identity))
+        .control(move |tx, _, registry| registry.routes.connect(tx, identity))
         .await
         .map_err(|_| "standby unavailable")?;
     let result = serve(&db, epoch, channel, socket).await;
-    db.coordinated(move |tx, _, registry| registry.routes.disconnect(tx, identity, epoch))
+    db.control(move |tx, _, registry| registry.routes.disconnect(tx, identity, epoch))
         .await
         .map_err(|_| "standby closed")?;
     result
@@ -151,9 +151,11 @@ async fn serve(
                     Some(Ok(Frame::Pong(_))) => continue,
                     _ => break,
                 };
-                let reply = db.coordinated(move |tx, _, registry| {
+                let request = db.control(move |tx, _, registry| {
                     registry.routes.relay(tx, &mut registry.agents, epoch, message)
-                }).await.map_err(|_| "standby unavailable")?;
+                });
+                let reply = guarded(&mut channel, None, request)
+                    .await.ok_or("standby closed")?.map_err(|_| "standby unavailable")?;
                 let Some(reply) = reply else { continue };
                 reply
             },

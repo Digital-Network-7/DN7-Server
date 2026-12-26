@@ -53,26 +53,21 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
     };
     let request = timeout(TIMEOUT, next(&mut socket, direction)).await??;
     let request_id = request.request_id;
-    let (opened, mut channel) = db
-        .coordinated(move |tx, _, registry| {
+    let (opened, expected, mut channel) = db
+        .control(move |tx, _, registry| {
             let opened = registry.agents.open(tx, peer, request.body)?;
-            let channel = match &opened.reply {
-                Body::Registered(r) => registry.routes.attach(
-                    tx,
-                    peer.slot,
-                    r.control,
-                    registry.agents.control_validity(peer.slot)?,
-                )?,
-                _ => None,
+            let (expected, channel) = match &opened.reply {
+                Body::Registered(r) => {
+                    let validity = registry.agents.control_validity(peer.slot)?;
+                    let channel = registry.routes.attach(tx, peer.slot, r.control, validity)?;
+                    (Some((r.control, validity)), channel)
+                }
+                _ => (None, None),
             };
-            Ok((opened, channel))
+            Ok((opened, expected, channel))
         })
         .await
         .map_err(|_| "owner unavailable")?;
-    let expected = match &opened.reply {
-        Body::Registered(r) => Some(r.control),
-        _ => None,
-    };
     send(
         &mut socket,
         Message {
@@ -124,7 +119,7 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
             Some(Ok(Frame::Pong(_))) => continue,
             _ => break,
         };
-        let Some(control) = expected else {
+        let Some((control, validity)) = expected else {
             return Err("invalid state".into());
         };
         if let Some(link) = channel.as_mut()
@@ -133,13 +128,14 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
         {
             // A schedule is a correlated observation only. Allocation still
             // checks the live slot, current policy, budget and route proof.
-            let reply = db
-                .coordinated(move |tx, _, registry| {
-                    registry
-                        .routes
-                        .placement(tx, &mut registry.agents, control, read)
-                })
+            let request = db.control(move |tx, _, registry| {
+                registry
+                    .routes
+                    .placement(tx, &mut registry.agents, control, read)
+            });
+            let reply = routes::guarded(link, None, request)
                 .await
+                .ok_or("placement closed")?
                 .map_err(|_| "placement unavailable")?;
             let raw = placement::encode(placement::Direction::AgentDown, &reply)?;
             let frame = Frame::text(String::from_utf8(raw)?);
@@ -163,17 +159,18 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
                 };
                 // Keep comparison state private to this socket. Only an accepted
                 // sequence can alter history. Publish it after the durable commit.
-                let (body, next) = db
-                    .coordinated(move |tx, _, registry| {
-                        let reply = registry.agents.heartbeat(control, heartbeat);
-                        if matches!(reply, Body::Received(_))
-                            && registry.agents.authorized(tx, peer.slot, control)?
-                        {
-                            recorder.record(tx, &registry.agents.monitor, heartbeat)?;
-                        }
-                        Ok((reply, recorder))
-                    })
+                let request = db.control(move |tx, _, registry| {
+                    let reply = registry.agents.heartbeat(control, heartbeat);
+                    if matches!(reply, Body::Received(_))
+                        && registry.agents.authorized(tx, peer.slot, control)?
+                    {
+                        recorder.record(tx, &registry.agents.monitor, heartbeat)?;
+                    }
+                    Ok((reply, recorder))
+                });
+                let (body, next) = crate::transport::while_valid(validity, request)
                     .await
+                    .ok_or("control expired")?
                     .map_err(|_| "owner unavailable")?;
                 recorder = next;
                 send(
@@ -186,16 +183,17 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
                 .await?;
             }
             ControlFrame::Route(message) => {
-                let reply = db
-                    .coordinated(move |tx, _, registry| {
-                        registry
-                            .routes
-                            .agent(tx, &mut registry.agents, control, message)
-                    })
+                let channel = channel.as_mut().ok_or("invalid standby")?;
+                let request = db.control(move |tx, _, registry| {
+                    registry
+                        .routes
+                        .agent(tx, &mut registry.agents, control, message)
+                });
+                let reply = routes::guarded(channel, None, request)
                     .await
+                    .ok_or("standby closed")?
                     .map_err(|_| "owner unavailable")?;
                 if let Some(reply) = reply {
-                    let channel = channel.as_mut().ok_or("invalid standby")?;
                     routes::send(&mut socket, channel, route::Direction::AgentDown, reply).await?;
                 }
             }

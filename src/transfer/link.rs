@@ -32,7 +32,7 @@ fn store_error(_: Error) -> &'static str {
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
     let (socket, ()) = timeout(TIMEOUT, transport.accept(io, v1::MAX_BYTES)).await??;
     let channel = db
-        .coordinated(|tx, wall, registry| {
+        .control(|tx, wall, registry| {
             registry.metering.require(crate::metering::Service::Files)?;
             registry.transfers.connect(tx, wall)
         })
@@ -40,7 +40,7 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
         .map_err(store_error)?;
     let epoch = channel.epoch;
     let result = serve(&db, channel, socket).await;
-    db.coordinated(move |tx, wall, registry| registry.transfers.disconnect(tx, wall, epoch))
+    db.control(move |tx, wall, registry| registry.transfers.disconnect(tx, wall, epoch))
         .await
         .map_err(store_error)?;
     result
@@ -70,8 +70,11 @@ async fn serve(db: &Store, mut channel: Channel, mut socket: Socket) -> Result<(
                     _=>break,
                 };
                 deadline=Instant::now()+IDLE;
-                db.coordinated(move |tx,wall,registry|registry.transfers.handle(tx,wall,epoch,msg,&registry.metering,registry.node))
-                    .await.map_err(store_error)?
+                let request=db.control(move |tx,wall,registry|{
+                    registry.transfers.handle(tx,wall,epoch,msg,&registry.metering,registry.node)
+                });
+                crate::transport::deliver(&mut channel.stopped,channel.validity,None,request)
+                    .await.ok_or("file authorization channel closed")?.map_err(store_error)?
             }
         };
         let text = String::from_utf8(v1::encode_control(Direction::Down, &reply.message)?)?;

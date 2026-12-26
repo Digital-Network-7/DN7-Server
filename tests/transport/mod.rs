@@ -22,6 +22,57 @@ use tokio_tungstenite::{WebSocketStream, client_async};
 pub(super) type Socket = WebSocketStream<TlsStream<TcpStream>>;
 pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 
+/// Hold the real writer while authenticated browser reads fill its queue.
+/// A 503 proves saturation before the control request is first polled.
+pub(super) async fn congested<T>(
+    data: &Data,
+    app: &Router,
+    owner: &Browser,
+    origin: &str,
+    action: impl Future<Output = T>,
+) -> T {
+    use std::time::Duration;
+    use tokio::{task::JoinSet, time::timeout};
+
+    let blocker = data.db();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut reads = JoinSet::new();
+    for _ in 0..72 {
+        let mut request = owner.request("GET", "auth/me");
+        request
+            .headers_mut()
+            .unwrap()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        let future = app.clone().oneshot(request.body(Body::empty()).unwrap());
+        reads.spawn(async move { future.await.unwrap().status().as_u16() });
+    }
+    let first = timeout(Duration::from_secs(1), reads.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, 503);
+    tokio::pin!(action);
+    assert!(
+        timeout(Duration::from_millis(40), &mut action)
+            .await
+            .is_err(),
+        "a full queue ended the control request"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    let value = timeout(Duration::from_secs(3), action).await.unwrap();
+    let mut completed = 0;
+    while let Some(read) = reads.join_next().await {
+        match read.unwrap() {
+            200 => completed += 1,
+            503 => (),
+            code => panic!("unexpected browser response {code}"),
+        }
+    }
+    assert!(completed > 0);
+    value
+}
+
 pub(super) fn authority(path: &Data, root: &str, leaf: &str) -> CertifiedIssuer<'static, KeyPair> {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));

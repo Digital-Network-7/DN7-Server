@@ -147,3 +147,129 @@ async fn operation_errors_and_lost_workers_never_replay_a_job() {
     );
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
 }
+
+fn mark_control(tx: &Transaction<'_>, _: i64, _: &mut Registry) -> Result<()> {
+    tx.execute("CREATE TABLE control_probe(id INTEGER)", [])?;
+    Ok(())
+}
+async fn marked(db: &Store) -> bool {
+    db.transaction(|tx, _| {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='control_probe')",
+            [],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn saturated_control_waits_in_fifo_order_without_increasing_capacity() {
+    let (_root, db) = fixture();
+    assert_eq!(db.queue.max_capacity(), 64);
+    let mut slots = db.queue.reserve_many(64).await.unwrap();
+    let mut request = std::pin::pin!(db.control(mark_control));
+    assert!(
+        timeout(Duration::from_millis(10), &mut request)
+            .await
+            .is_err()
+    );
+    drop(slots.next().unwrap());
+    // A newly arrived HTTP request cannot take the released control slot.
+    assert_eq!(db.transaction(|_, _| Ok(())).await, Err(Error::Unavailable));
+    timeout(LIMIT, request).await.unwrap().unwrap();
+    drop(slots);
+    assert!(marked(&db).await);
+}
+
+#[tokio::test]
+async fn full_queue_timeout_or_late_poll_cannot_enqueue_an_expired_control() {
+    let (_root, db) = fixture();
+    let slots = db.queue.reserve_many(64).await.unwrap();
+    let mut stalled = std::pin::pin!(db.control(mark_control));
+    assert!(
+        timeout(Duration::from_millis(10), &mut stalled)
+            .await
+            .is_err()
+    );
+    let start = Instant::now();
+    assert_eq!(
+        timeout(LIMIT, db.control(mark_control)).await.unwrap(),
+        Err(Error::Unavailable)
+    );
+    assert!(start.elapsed() >= CONTROL_ADMISSION);
+    drop(slots);
+    // The slot is ready on the next poll, but so is the old deadline.
+    assert_eq!(stalled.await, Err(Error::Unavailable));
+    assert!(!marked(&db).await);
+}
+
+#[tokio::test]
+async fn stopping_or_expiring_a_control_waiter_leaves_no_late_write() {
+    use crate::transport::{Validity, deliver};
+    use tokio::sync::watch;
+    let (_root, db) = fixture();
+    let slots = db.queue.reserve_many(64).await.unwrap();
+    let valid = Validity::seconds(0, 4_102_444_800).unwrap();
+    let (stop, mut events) = watch::channel(());
+    {
+        let mut request =
+            std::pin::pin!(deliver(&mut events, valid, None, db.control(mark_control)));
+        assert!(
+            timeout(Duration::from_millis(10), &mut request)
+                .await
+                .is_err()
+        );
+        drop(stop);
+        assert!(request.await.is_none());
+    }
+    let (_stop, mut events) = watch::channel(());
+    let end = Instant::now() + Duration::from_millis(20);
+    assert!(
+        deliver(&mut events, valid.cap(end), None, db.control(mark_control))
+            .await
+            .is_none()
+    );
+    // Dropping the owning service cancels any reserved admission too.
+    assert!(
+        timeout(Duration::from_millis(10), db.control(mark_control))
+            .await
+            .is_err()
+    );
+    drop(slots);
+    assert!(!marked(&db).await);
+    assert_eq!(db.queue.capacity(), 64);
+}
+
+#[tokio::test]
+async fn real_writer_failures_still_fence_controls_without_replaying() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (root, db) = fixture();
+    let (_, mut stops) = db
+        .coordinated(|tx, wall, registry| {
+            crate::metering::Registry::synthetic_uploads(tx, wall, registry, 1)
+        })
+        .await
+        .unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let result = db
+        .control(move |tx, wall, r| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            mark_control(tx, wall, r)?;
+            Err::<(), _>(Error::Unavailable)
+        })
+        .await;
+    assert_eq!(result, Err(Error::Unavailable));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert!(timeout(LIMIT, stops.recv()).await.unwrap().is_none());
+    assert!(!marked(&db).await);
+    let blocker = lock_writer(&db, &root).await;
+    assert_eq!(
+        timeout(LIMIT, db.control(mark_control)).await.unwrap(),
+        Err(Error::Unavailable)
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert!(!marked(&db).await);
+}

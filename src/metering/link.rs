@@ -34,7 +34,7 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
         return Err("wrong metering peer".into());
     }
     let channel = db
-        .coordinated(move |tx, wall, db| Registry::connect(db, tx, wall, peer))
+        .control(move |tx, wall, db| Registry::connect(db, tx, wall, peer))
         .await
         .map_err(|_| "metering unavailable")?;
     let control = channel.control;
@@ -43,7 +43,7 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
         body: Body::Ready(control),
     };
     let outcome = serve(&db, channel, socket, ready).await;
-    db.coordinated(move |tx, wall, db| Registry::disconnect(db, tx, wall, control))
+    db.control(move |tx, wall, db| Registry::disconnect(db, tx, wall, control))
         .await
         .map_err(|_| "metering closed")?;
     outcome
@@ -131,7 +131,7 @@ where
         // after the first poll must never issue a refund based on uncertainty.
         timeout(
             TIMEOUT,
-            db.coordinated(move |tx, _, registry| registry.metering.withdraw(tx, pending)),
+            db.control(move |tx, _, registry| registry.metering.withdraw(tx, pending)),
         )
         .await?
         .map_err(|_| "metering withdrawal failed")?;
@@ -181,8 +181,9 @@ async fn serve(db: &Store, mut channel: Channel, mut socket: Socket, ready: Mess
                     Some(Ok(Frame::Pong(_)))=>continue,
                     _=>break,
                 };
-                timeout(TIMEOUT,db.coordinated(move|tx,_,db|Registry::handle(db,tx,control,msg,at)))
-                    .await?.map_err(|_|"metering request failed")?
+                let request=db.control(move|tx,_,db|Registry::handle(db,tx,control,msg,at));
+                deliver(&mut channel.stopped,channel.validity,None,timeout(TIMEOUT,request))
+                    .await.ok_or("metering channel ended")??.map_err(|_|"metering request failed")?
             }
         };
         send(db, &mut channel, &mut socket, reply).await?;

@@ -14,10 +14,17 @@ SQLite 写入线程在文件进度更新前后都会核验活跃份额。每次�
 sh scripts/core.sh check
 cargo test --release --frozen --lib active_scan
 cargo test --release --frozen --lib active_share_probes -- --nocapture
-DN7_METERING_PRESSURE=1 cargo test --release --frozen --test api transfer::pressure:: -- --nocapture
+DN7_METERING_PRESSURE=1 cargo test --release --frozen --test api file_progress_with_live_terminal -- --nocapture
+cargo test --frozen --test api short_writer_pressure
 ```
 
 下表为 macOS arm64、Rust 1.100.1 优化构建下 15 组交替对照的中位数。每组使用同一测试场景比较 `0d4d528` 的逐份查询和按代际查询。时间受本机调度影响。持续集成只断言业务结果和查询次数，不以延迟阈值判定成败。
+
+## 写队列短时满载
+
+64 槽写队列满载时，普通 HTTP 请求仍立即返回 503。通过固定证书校验和 WebSocket 握手后，终端、文件、计量、Agent 和路由控制连接可在同一先进先出队列等候空位，最长 250 毫秒。等待者数量受原有连接上限约束，每条连接一次处理一条请求。入队等待取消或到期后不会留下待执行的写入。250 毫秒只限于入队等待，原有 RPC、证书、租约和停机截止时间继续生效。已经入队的控制操作不会因回执丢失或 SQLite 错误而自动重试。
+
+联调测试先锁住独立测试库的写入，发起 72 个浏览器读取请求，确认出现 503 后再提交控制消息。40 毫秒后释放锁，原连接仍须完成文件、终端与计量续租、Agent 心跳、待命路由刷新和释放。测试还检查计量连接的注册、代际永久封闭和独立终端的继续使用。[存储层测试](../src/store/tests/background.rs)覆盖持续拥塞、取消、撤权、过期、事务回滚和真实数据库锁冲突。
 
 ## SQLite 写入队列
 

@@ -25,7 +25,7 @@ pub(crate) async fn run(db: Store, listener: TcpListener, transport: Transport) 
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
     let (socket, ()) = timeout(TIMEOUT, transport.accept(io, MAX_JSON_BYTES)).await??;
     let bound = db
-        .coordinated(|tx, _, registry| {
+        .control(|tx, _, registry| {
             registry
                 .metering
                 .require(crate::metering::Service::Terminal)?;
@@ -35,7 +35,7 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
         .map_err(store_error)?;
     let epoch = bound.epoch;
     let result = serve(&db, bound, socket).await;
-    db.coordinated(move |tx, _, registry| registry.terminals.disconnect(tx, epoch))
+    db.control(move |tx, _, registry| registry.terminals.disconnect(tx, epoch))
         .await
         .map_err(store_error)?;
     result
@@ -70,8 +70,11 @@ async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
                     _ => break
                 };
                 deadline=Instant::now()+IDLE;
-                db.coordinated(move |tx,wall,registry|registry.terminals.handle(tx,epoch,msg,wall,&registry.metering,registry.node))
-                    .await.map_err(store_error)?
+                let request=db.control(move |tx,wall,registry|{
+                    registry.terminals.handle(tx,epoch,msg,wall,&registry.metering,registry.node)
+                });
+                crate::transport::deliver(&mut owner.stopped,owner.validity,None,request)
+                    .await.ok_or("control generation ended")?.map_err(store_error)?
             }
         };
         let frame = Message::text(String::from_utf8(control::encode_server(&result)?)?);

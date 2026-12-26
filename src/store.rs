@@ -99,6 +99,15 @@ impl Registry {
 
 type Job = Box<dyn FnOnce(&mut Connection, &mut Registry) + Send>;
 
+const CONTROL_ADMISSION: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+enum Admission {
+    Immediate,
+    Control,
+    Background,
+}
+
 // A response that reports a mutable decision can read the final head after
 // maintenance. This function has no mutable access to the role registries.
 pub(crate) type Projection<T> = fn(&Transaction<'_>, &Registry, &mut T) -> Result<()>;
@@ -210,7 +219,19 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
     {
-        self.enqueue(operation, false, project).await
+        self.enqueue(operation, Admission::Immediate, project).await
+    }
+
+    /// Only authenticated links use this path. Each bounded connection
+    /// worker waits for at most one slot on the same FIFO as the browser.
+    /// No operation or uncertain commit is retried.
+    pub(crate) async fn control<T, F>(&self, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
+    {
+        self.enqueue(operation, Admission::Control, |_, _, _| Ok(()))
+            .await
     }
 
     /// The timer occupies one bounded queue slot, even while the browser
@@ -230,7 +251,11 @@ impl Store {
         loop {
             let operation = task.clone();
             match self
-                .enqueue(move |tx, now, _| operation(tx, now), true, |_, _, _| Ok(()))
+                .enqueue(
+                    move |tx, now, _| operation(tx, now),
+                    Admission::Background,
+                    |_, _, _| Ok(()),
+                )
                 .await
             {
                 Err(Error::WriterBusy) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -239,7 +264,12 @@ impl Store {
         }
     }
 
-    async fn enqueue<T, F>(&self, operation: F, wait: bool, project: Projection<T>) -> Result<T>
+    async fn enqueue<T, F>(
+        &self,
+        operation: F,
+        admission: Admission,
+        project: Projection<T>,
+    ) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
@@ -259,7 +289,7 @@ impl Store {
                 let mut tx = db
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|error| {
-                        if wait
+                        if matches!(admission, Admission::Background)
                             && error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
                         {
                             Error::WriterBusy
@@ -330,10 +360,22 @@ impl Store {
             drop(authority);
             let _ = done.send(outcome);
         });
-        if wait {
-            self.queue.send(job).await.map_err(|_| Error::Unavailable)?;
-        } else {
-            self.queue.try_send(job).map_err(|_| Error::Unavailable)?;
+        match admission {
+            Admission::Immediate => self.queue.try_send(job).map_err(|_| Error::Unavailable)?,
+            Admission::Background => self.queue.send(job).await.map_err(|_| Error::Unavailable)?,
+            Admission::Control => {
+                let until = tokio::time::Instant::now() + CONTROL_ADMISSION;
+                let slot = tokio::time::timeout_at(until, self.queue.reserve())
+                    .await
+                    .map_err(|_| Error::Unavailable)?
+                    .map_err(|_| Error::Unavailable)?;
+                // The slot and timeout may first be polled together after a
+                // stall. Recheck before transferring ownership to SQLite.
+                if tokio::time::Instant::now() >= until {
+                    return Err(Error::Unavailable);
+                }
+                slot.send(job);
+            }
         }
         result.await.map_err(|_| Error::Unavailable)?
     }

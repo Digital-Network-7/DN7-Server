@@ -14,10 +14,17 @@ Use a non-privileged account with the pinned Core and locked dependencies prepar
 sh scripts/core.sh check
 cargo test --release --frozen --lib active_scan
 cargo test --release --frozen --lib active_share_probes -- --nocapture
-DN7_METERING_PRESSURE=1 cargo test --release --frozen --test api transfer::pressure:: -- --nocapture
+DN7_METERING_PRESSURE=1 cargo test --release --frozen --test api file_progress_with_live_terminal -- --nocapture
+cargo test --frozen --test api short_writer_pressure
 ```
 
 The tables show medians of 15 alternating pairs of optimized test binaries on macOS arm64 with Rust 1.100.1. Each pair compares the per-share query on revision `0d4d528` with the indexed lookup using the same fixtures. Timings include local scheduling variation. CI checks correctness and query counts without asserting timing thresholds.
+
+## Short bursts on the writer queue
+
+Ordinary HTTP requests still fail immediately with 503 if the 64-slot queue is full. After the pinned TLS and WebSocket checks, a terminal, file, meter, Agent or route control worker can wait up to 250 ms for a slot in the same FIFO. The existing connection limits bound the number of waiting workers. Each worker processes one request at a time. Cancelling an admission wait or reaching its deadline leaves no queued write. The time limit only covers admission. Existing RPC, credential, lease and shutdown deadlines still apply. Once admitted, an operation is never retried, including after a lost reply or SQLite failure.
+
+The integration tests hold a private SQLite writer lock, start 72 browser reads and observe a 503 before submitting control messages. After 40 ms the lock is released. The original channels must still accept file, terminal and metering renewals, Agent heartbeats, standby refresh and release. The tests also check metering registration, permanent retirement and continued use of an independent terminal. [Storage tests](../src/store/tests/background.rs) cover prolonged congestion, cancellation, revocation, expiry, rollback and a real busy database.
 
 ## SQLite writer
 
