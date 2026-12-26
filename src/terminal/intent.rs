@@ -3,7 +3,7 @@
 
 use super::policy::Binding;
 use crate::error::{Error, Result};
-use crate::transport::{Gate, Validity};
+use crate::transport::{Admission, Gate, Validity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dn7_protocol::{
     types::{RelayId, SequenceNumber, SessionId, SessionLeaseId, TerminalSize, UtcTimestamp},
@@ -136,6 +136,7 @@ impl Live {
         key: &hmac::Key,
         request: &CreateSession,
         expected: SequenceNumber,
+        admission: &Admission,
         url: String,
         now: Instant,
     ) -> Result<Issued> {
@@ -143,6 +144,9 @@ impl Live {
             || !matches!(&self.access,Access::Pending(ticket) if ticket.until>now)
         {
             return Err(Error::OperationConflict);
+        }
+        if !admission.allows() {
+            return Err(Error::RelayUnavailable);
         }
         let (issued, ticket) = issue(key, self.id, url, self.validity, now)?;
         self.generation = self

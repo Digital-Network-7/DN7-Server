@@ -1,4 +1,5 @@
 //! Real mTLS and WebSocket Relay peers coupled to the same-origin API.
+pub(super) mod admission;
 mod host_keys;
 mod traffic;
 use super::transport::{self, Failure, Socket};

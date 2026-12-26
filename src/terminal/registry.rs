@@ -3,6 +3,7 @@
 
 use super::{CAPACITY, intent::Live, policy::Policy};
 use crate::error::{Error, Result};
+use crate::transport::Admission;
 use dn7_protocol::{
     ErrorCode, ErrorPayload,
     types::{SequenceNumber, SessionId},
@@ -32,6 +33,7 @@ pub(crate) struct Registry {
 
 struct Link {
     epoch: Uuid,
+    admission: Admission,
     events: mpsc::Sender<Revoked>,
     _fence: watch::Sender<()>,
 }
@@ -39,6 +41,7 @@ struct Link {
 pub(super) struct Bound {
     pub validity: crate::transport::Validity,
     pub epoch: Uuid,
+    pub admission: Admission,
     pub revocations: mpsc::Receiver<Revoked>,
     pub stopped: watch::Receiver<()>,
 }
@@ -137,7 +140,7 @@ impl Registry {
         self.failed = true;
     }
 
-    pub(super) fn connect(&mut self, tx: &Transaction<'_>) -> Result<Bound> {
+    pub(super) fn connect(&mut self, tx: &Transaction<'_>, admission: Admission) -> Result<Bound> {
         if !self.validity.is_some_and(|v| v.live(Instant::now())) {
             return Err(Error::RelayUnavailable);
         }
@@ -147,12 +150,14 @@ impl Registry {
         let (fence, stopped) = watch::channel(());
         self.link = Some(Link {
             epoch,
+            admission: admission.clone(),
             events,
             _fence: fence,
         });
         Ok(Bound {
             validity: self.validity.ok_or(Error::Unavailable)?,
             epoch,
+            admission,
             revocations,
             stopped,
         })
@@ -325,6 +330,7 @@ impl Registry {
         let mut items = Vec::new();
         if let (Some(policy), Some(link)) = (&self.policy, &self.link)
             && !link.events.is_closed()
+            && link.admission.allows()
             && self.active.len() < CAPACITY
         {
             for b in &policy.bindings {
@@ -385,7 +391,7 @@ impl Registry {
         let (Some(policy), Some(link)) = (&self.policy, &self.link) else {
             return Err(Error::RelayUnavailable);
         };
-        if link.events.is_closed() || self.active.len() >= CAPACITY {
+        if link.events.is_closed() || !link.admission.allows() || self.active.len() >= CAPACITY {
             return Err(Error::RelayUnavailable);
         }
         let binding = policy
@@ -458,6 +464,7 @@ impl Registry {
             &self.key,
             &op.request,
             expected,
+            &link.admission,
             policy.url(),
             Instant::now(),
         )?;
@@ -551,13 +558,11 @@ impl Registry {
     }
 
     fn apply(&mut self, tx: &Transaction<'_>, epoch: Uuid, request: Up, wall: i64) -> Result<Down> {
-        if self
+        let link = self
             .link
             .as_ref()
-            .is_none_or(|link| link.epoch != epoch || link.events.is_closed())
-        {
-            return Err(Error::RelayUnavailable);
-        }
+            .filter(|link| link.epoch == epoch && !link.events.is_closed())
+            .ok_or(Error::RelayUnavailable)?;
         let (request_id, id) = match &request {
             Up::Redeem(m) => (m.request_id, m.payload.session_id),
             Up::Progress(m) => (m.request_id, m.payload.session_id),
@@ -583,6 +588,9 @@ impl Registry {
         }
         match request {
             Up::Redeem(message) => {
+                if !link.admission.allows() {
+                    return Ok(deny(ErrorCode::AuthInvalidGrant));
+                }
                 let Some(payload) = live.redeem(&self.key, &message.payload, now) else {
                     return Ok(deny(ErrorCode::AuthInvalidGrant));
                 };

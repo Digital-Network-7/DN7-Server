@@ -2,7 +2,7 @@ use super::super::metering::Meter;
 use super::*;
 use dn7_protocol::metering::v1::{Body as Wire, Kind};
 
-async fn launch() -> (Rig, Meter) {
+pub(super) async fn launch() -> (Rig, Meter) {
     configured(None).await
 }
 async fn configured(drain: Option<u32>) -> (Rig, Meter) {

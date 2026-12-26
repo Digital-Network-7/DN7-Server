@@ -1,5 +1,6 @@
 //! Independent loopback mTLS WebSocket peers, real account and inventory
 //! transactions, native Core requests and the durable file task journal.
+mod admission;
 mod host_keys;
 mod pressure;
 mod reconciliation;

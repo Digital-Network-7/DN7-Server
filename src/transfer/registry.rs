@@ -1,13 +1,13 @@
-//! Serialized owner of the single file control generation. A new channel
-//! invalidates every task belonging to the old one, even on the same peer.
+//! Serialized owner of the single file control generation. Registering a new
+//! channel invalidates the previous generation. Admission only gates new work.
 use super::{
     CAPACITY,
-    journal::{self, Admission, Caller, Intent},
+    journal::{self, Caller, Intent},
     policy::Policy,
     task::Task,
 };
 use crate::error::{Error, Result};
-use crate::transport::{Gate, Validity};
+use crate::transport::{Admission, Gate, Validity};
 use dn7_protocol::{
     transfer::v1::{
         Body, Denied, Interruption, Issued, Lease, Message, Operation, Outcome, Report, Status,
@@ -39,12 +39,14 @@ pub(crate) struct Registry {
 }
 struct Link {
     epoch: Uuid,
+    admission: Admission,
     events: mpsc::Sender<Lease>,
     _stop: watch::Sender<()>,
 }
 pub(super) struct Channel {
     pub validity: Validity,
     pub epoch: Uuid,
+    pub admission: Admission,
     pub events: mpsc::Receiver<Lease>,
     pub stopped: watch::Receiver<()>,
 }
@@ -102,7 +104,12 @@ impl Registry {
         self.failed = false;
         Ok(())
     }
-    pub(super) fn connect(&mut self, tx: &Transaction<'_>, wall: i64) -> Result<Channel> {
+    pub(super) fn connect(
+        &mut self,
+        tx: &Transaction<'_>,
+        wall: i64,
+        admission: Admission,
+    ) -> Result<Channel> {
         if !self
             .policy
             .as_ref()
@@ -116,12 +123,14 @@ impl Registry {
         let (stop, stopped) = watch::channel(());
         self.link = Some(Link {
             epoch,
+            admission: admission.clone(),
             events: send,
             _stop: stop,
         });
         Ok(Channel {
             validity: self.policy.as_ref().ok_or(Error::Unavailable)?.validity,
             epoch,
+            admission,
             events,
             stopped,
         })
@@ -268,7 +277,9 @@ impl Registry {
         owner: &str,
     ) -> Result<Vec<Capability>> {
         let mut items = Vec::new();
-        if let Some((policy, _)) = self.live(Instant::now()) {
+        if let Some((policy, link)) = self.live(Instant::now())
+            && link.admission.allows()
+        {
             for approval in &policy.bindings {
                 let target = &approval.target;
                 if target.owner_id.to_string() == owner && target.current(tx)? {
@@ -295,6 +306,9 @@ impl Registry {
     ) -> Result<Issued> {
         journal::check_new(tx, caller, &intent)?;
         let (policy, link) = self.live(Instant::now()).ok_or(Error::RelayUnavailable)?;
+        if !link.admission.allows() {
+            return Err(Error::RelayUnavailable);
+        }
         let binding = policy
             .bindings
             .iter()
@@ -322,7 +336,7 @@ impl Registry {
         )?;
         journal::create(
             tx,
-            Admission {
+            journal::Admission {
                 caller,
                 intent: &intent,
                 policy,
@@ -382,9 +396,10 @@ impl Registry {
         node: crate::node::Window,
     ) -> Result<Reply> {
         let now = Instant::now();
-        if self.live(now).is_none_or(|(_, link)| link.epoch != epoch) {
-            return Err(Error::RelayUnavailable);
-        }
+        let (_, link) = self
+            .live(now)
+            .filter(|(_, link)| link.epoch == epoch)
+            .ok_or(Error::RelayUnavailable)?;
         let request_id = request.request_id.ok_or(Error::InvalidInput)?;
         let traffic = match self.traffic(tx, metering, &request.body)? {
             crate::metering::Access::Allowed(guard) => guard,
@@ -407,6 +422,7 @@ impl Registry {
             Body::Redeem(r) => {
                 let id = r.transfer_id;
                 let result = if node.admitting()
+                    && link.admission.allows()
                     && let Some(task) = self.active.get_mut(&id)
                     && let Some(grant) = task.redeem(&self.key, r, self.base, now)
                 {

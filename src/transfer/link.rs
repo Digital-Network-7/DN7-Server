@@ -30,11 +30,12 @@ fn store_error(_: Error) -> &'static str {
 }
 
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
-    let (socket, ()) = timeout(TIMEOUT, transport.accept(io, v1::MAX_BYTES)).await??;
+    let (socket, admission) =
+        timeout(TIMEOUT, transport.accept_business(io, v1::MAX_BYTES)).await??;
     let channel = db
-        .control(|tx, wall, registry| {
+        .control(move |tx, wall, registry| {
             registry.metering.require(crate::metering::Service::Files)?;
-            registry.transfers.connect(tx, wall)
+            registry.transfers.connect(tx, wall, admission)
         })
         .await
         .map_err(store_error)?;
@@ -60,7 +61,13 @@ async fn serve(db: &Store, mut channel: Channel, mut socket: Socket) -> Result<(
             },
             next=socket.next()=>{
                 let msg=match next{
-                    Some(Ok(Frame::Text(bytes)))=>v1::decode_control(Direction::Up,bytes.as_bytes())?,
+                    Some(Ok(Frame::Text(bytes)))=>{
+                        if channel.admission.observe(bytes.as_str())? {
+                            deadline=Instant::now()+IDLE;
+                            continue;
+                        }
+                        v1::decode_control(Direction::Up,bytes.as_bytes())?
+                    }
                     Some(Ok(Frame::Ping(_)))=>{
                         timeout(TIMEOUT,socket.flush()).await??;
                         deadline=Instant::now()+IDLE;

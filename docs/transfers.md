@@ -49,6 +49,8 @@ Generate `root_ref` with [Core file enrollment](https://github.com/Digital-Netwo
 cargo run --frozen -- --data-dir .local --origin https://localhost:5173 --transfer-dir /path/to/private/file-control
 ```
 
+The file control connection negotiates [Relay admission](terminals.md) independently of terminal control. With `X-DN7-Admission: 1`, a `stopped` signal or 15 seconds without a fresh signal hides file capabilities and blocks ticket creation and redemption for list, download and upload. An explicit stop lasts for that control generation. Status, reconciliation, cancellation and previously redeemed tasks retain their usual authorization, metering and completion rules. Older peers continue without these signals.
+
 ## Browser API
 
 Use [same-origin authentication](api.md#account) and CSRF protection for writes. All paths are relative to `/api/v1/transfers`. Use one canonical UUIDv4 `Idempotency-Key` per creation. Keep it with the original request until the outcome is known.

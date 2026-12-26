@@ -49,6 +49,8 @@
 cargo run --frozen -- --data-dir .local --origin https://localhost:5173 --transfer-dir /path/to/private/file-control
 ```
 
+文件控制连接独立于终端协商 [Relay 准入状态](terminals.zh-CN.md)。双方协商 `X-DN7-Admission: 1` 后，收到 `stopped` 或连续 15 秒未收到新信号时，Server 隐藏文件能力，暂停目录列举、下载和上传的签票与兑票。明确停止持续到本代控制连接结束。状态查询、对账、取消和已兑票任务继续遵守原有授权、计量和收尾规则。旧版对端不交换这些信号。
+
 ## 浏览器接口
 
 使用[同源登录](api.zh-CN.md#账户)，写入携带 CSRF 请求头。以下路径相对于 `/api/v1/transfers`。每次创建生成一个规范 UUIDv4 `Idempotency-Key`。保留该键和原始请求直至结果明确。

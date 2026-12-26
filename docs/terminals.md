@@ -50,6 +50,8 @@ cargo run --frozen -- --data-dir .local --relay-dir .local/node --origin http://
 
 Each entry matches the current owner, linked IDs, versions, target and identity metadata. Changing these records invalidates affected grants. Review the new configuration and restart with an updated mapping before admitting further sessions. A process restart ends all pending grants and sessions. Switching the control socket also fences the earlier generation. The service never silently transfers a lease.
 
+When both peers negotiate `X-DN7-Admission: 1` on the terminal control connection, Relay sends an initial status, refreshes readiness every 5 seconds and reports a stop immediately. A `stopped` signal or 15 seconds without a fresh signal hides terminal capabilities and blocks ticket creation, replacement and redemption. A fresh `ready` can end a timeout. An explicit stop lasts for that control generation. Status, cancellation and previously redeemed sessions retain their existing checks and deadlines. Older peers continue without these signals, so the Server may still issue tickets during a local Relay drain.
+
 ## Browser requests
 
 Use the [same-origin login and CSRF headers](api.md#account). These paths are relative to `/api/v1/sessions`. The three POSTs use an identical [Core create body](https://github.com/Digital-Network-7/DN7-Core/blob/v0.1.0-rc.1/contracts/v1/fixtures/valid/request/create.json) and a fresh canonical UUIDv4 `Idempotency-Key` per user action. Keep the key for status and recovery.

@@ -50,6 +50,8 @@ cargo run --frozen -- --data-dir .local --relay-dir .local/node --origin http://
 
 映射逐项匹配账户、设备与身份的关联、版本、目标及身份元数据。修改资产会使相关授权失效，管理员复核并更新映射后重启，才能接收新会话。进程重启时废弃所有未决票据和会话。切换控制连接也会隔离旧代次，禁止继承授权。
 
+终端控制连接双方协商 `X-DN7-Admission: 1` 后，Relay 首次连接时报告准入状态，接单期间每 5 秒刷新一次，停止接单时立即上报。收到 `stopped` 或连续 15 秒未收到新信号时，Server 隐藏终端能力，暂停签票、换票和兑票。超时后可凭新的 `ready` 恢复，明确停止则持续到本代控制连接结束。状态查询、取消和已兑票会话继续遵守原有校验与期限。旧版对端不交换这些信号，Relay 本地排空时 Server 仍可能签票。
+
 ## 浏览器请求
 
 使用[同源登录与 CSRF 请求头](api.zh-CN.md#账户)。以下接口的前缀为 `/api/v1/sessions`。三个 POST 共用完全相同的 [Core V1 创建请求体](https://github.com/Digital-Network-7/DN7-Core/blob/v0.1.0-rc.1/contracts/v1/fixtures/valid/request/create.json)。每次用户主动创建会话时生成一个规范 UUIDv4 作为 `Idempotency-Key`，后续查询或恢复要保留同一键。

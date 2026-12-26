@@ -1,5 +1,5 @@
-//! Authenticated Relay transport. A successful WebSocket upgrade receives a
-//! fresh channel generation. Dropping the generation interrupts even blocked sends.
+//! A fresh control generation starts after the authenticated upgrade and
+//! any negotiated first status. Losing the generation interrupts blocked sends.
 
 use super::{policy::Transport, registry::Bound};
 use crate::transport::{LinkResult as Result, Socket};
@@ -23,13 +23,14 @@ pub(crate) async fn run(db: Store, listener: TcpListener, transport: Transport) 
 }
 
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
-    let (socket, ()) = timeout(TIMEOUT, transport.accept(io, MAX_JSON_BYTES)).await??;
+    let (socket, admission) =
+        timeout(TIMEOUT, transport.accept_business(io, MAX_JSON_BYTES)).await??;
     let bound = db
-        .control(|tx, _, registry| {
+        .control(move |tx, _, registry| {
             registry
                 .metering
                 .require(crate::metering::Service::Terminal)?;
-            registry.terminals.connect(tx)
+            registry.terminals.connect(tx, admission)
         })
         .await
         .map_err(store_error)?;
@@ -57,7 +58,13 @@ async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
             item = owner.revocations.recv() => (Down::Revoked(item.ok_or("channel ended")?),crate::transport::Guards::default()),
             message = socket.next() => {
                 let msg = match message {
-                    Some(Ok(Message::Text(body))) => control::decode_relay(body.as_bytes())?,
+                    Some(Ok(Message::Text(body))) => {
+                        if owner.admission.observe(body.as_str())? {
+                            deadline=Instant::now()+IDLE;
+                            continue;
+                        }
+                        control::decode_relay(body.as_bytes())?
+                    }
                     Some(Ok(Message::Ping(_))) => {
                         timeout(TIMEOUT,socket.flush()).await??;
                         deadline=Instant::now()+IDLE;

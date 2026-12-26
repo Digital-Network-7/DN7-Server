@@ -2,7 +2,7 @@ use super::super::metering::{self, Meter};
 use super::*;
 use dn7_protocol::metering::v1::{self, Body as Wire, Kind};
 
-async fn launch() -> (Rig, Meter, Router) {
+pub(super) async fn launch() -> (Rig, Meter, Router) {
     configured(None).await
 }
 async fn configured(drain: Option<u32>) -> (Rig, Meter, Router) {
@@ -401,7 +401,7 @@ async fn authenticated_history_remains_available_during_account_only_maintenance
     assert_eq!(response["periods"][0]["usage"], expected);
 }
 
-async fn metered(
+pub(super) async fn metered(
     peer: &mut Socket,
     rig: &Rig,
     m: &mut metering::Channel,

@@ -1,5 +1,7 @@
 //! Shared transport checks. Each listener has an independent CA and a
 //! finite set of authorized leaf certificates, each bound to one exact URI.
+mod admission;
+pub(crate) use admission::Admission;
 mod gate;
 pub(crate) mod preflight;
 mod reply;
@@ -270,6 +272,17 @@ impl<R: Copy> Transport<R> {
     }
 
     pub async fn accept(&self, stream: TcpStream, max: usize) -> LinkResult<(Socket, R)> {
+        let (socket, role, _) = self.upgrade(stream, max, false).await?;
+        Ok((socket, role))
+    }
+
+    async fn upgrade(
+        &self,
+        stream: TcpStream,
+        max: usize,
+        business: bool,
+    ) -> LinkResult<(Socket, R, bool)> {
+        use dn7_protocol::admission::v1;
         let tls = self.tls.accept(stream).await?;
         let (path, role) = tls
             .get_ref()
@@ -293,9 +306,20 @@ impl<R: Copy> Transport<R> {
         } else {
             self.address.to_string()
         };
+        let mut negotiated = false;
         #[allow(clippy::result_large_err)]
-        let verify = move |request: &Request, response: Response| {
-            if valid(request, &host, path) {
+        let verify = |request: &Request, mut response: Response| {
+            if valid(request, &host, path)
+                && let Some(enabled) =
+                    v1::negotiate(request.headers(), business && v1::supported(path))
+            {
+                if enabled {
+                    response.headers_mut().insert(
+                        v1::HEADER,
+                        axum::http::HeaderValue::from_static(v1::VERSION),
+                    );
+                    negotiated = true;
+                }
                 Ok(response)
             } else {
                 let mut denial = ErrorResponse::new(None);
@@ -312,7 +336,7 @@ impl<R: Copy> Transport<R> {
         let socket =
             accept_hdr_async_with_config(upgrade::Checked::new(tls, path), verify, Some(limits))
                 .await?;
-        Ok((socket, role))
+        Ok((socket, role, negotiated))
     }
 }
 
