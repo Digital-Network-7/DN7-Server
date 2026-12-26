@@ -88,10 +88,25 @@ class Browser:
 
 
 def inspect(directory, minimum):
+    # A clean stop can remove both WAL sidecars. Opening the database read-only
+    # can then fail on platforms where SQLite needs to initialize the WAL index.
+    # Let SQLite recover *only a disposable copy*, including all sidecars. Do
+    # not open the backup or use immutable=1, which could hide pending WAL data.
+    original = snapshot(directory)
+    with tempfile.TemporaryDirectory(prefix="dn7-verify-") as work:
+        replica = shutil.copytree(directory, Path(work).resolve() / "replica")
+        require(snapshot(replica) == original, "complete inspection copy")
+        version = inspect_copy(replica, minimum)
+    require(snapshot(directory) == original, "inspection changed stopped database")
+    return version
+
+
+def inspect_copy(directory, minimum):
     path = directory / "control.sqlite3"
     require(path.stat().st_mode & 0o077 == 0, "database permissions")
-    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity")
         require(not db.execute("PRAGMA foreign_key_check").fetchall(), "foreign keys")
         versions = [v for v, in db.execute("SELECT version FROM schema_migrations ORDER BY version")]
@@ -139,6 +154,14 @@ def exercise(root, previous, candidate):
         for browser in (owner, other):
             browser.verify(port, inventory)
         neighbor.verify(port, empty)
+        profile = owner.call(port, "networks")
+        require(profile["items"] == [] and profile["remaining"] == 1, "initial network inventory")
+        owner.headers["If-Match"] = f'"{profile["revision"]}"'
+        network = owner.call(port, "networks", 200, "POST",
+                             {"name": "local", "region": "mainland"})["items"]
+        del owner.headers["If-Match"]
+        require(other.call(port, "networks")["items"] == network, "shared account networks")
+        require(not neighbor.call(port, "networks")["items"], "network owner separation")
         sessions = owner.call(port, "account/logins")
         current = sessions["current"]
         victim = other.call(port, "account/logins")["current"]
@@ -150,7 +173,7 @@ def exercise(root, previous, candidate):
         other.call(port, "auth/me", 401)
         owner.verify(port, inventory)
         neighbor.verify(port, empty)
-    version = inspect(target, 18)
+    version = inspect(target, 19)
     print("Passed upgrade, login retirement, owner separation and SQLite checks.", flush=True)
 
     # An old executable must refuse a *copy* of the newer database. A launch
@@ -174,9 +197,11 @@ def exercise(root, previous, candidate):
     with running(candidate, target) as port:
         owner.call(port, "auth/me", 401)
         other.call(port, "auth/me", 401)
-        Browser(port, changed).verify(port, inventory)
+        replacement = Browser(port, changed)
+        replacement.verify(port, inventory)
+        require(replacement.call(port, "networks")["items"] == network, "retained networks")
         neighbor.verify(port, empty)
-    require(inspect(target, 18) == version, "unexpected repeat migration")
+    require(inspect(target, 19) == version, "unexpected repeat migration")
 
     # This branch deliberately restores old credentials. It is never exposed
     # to another client or reused as the upgraded service.

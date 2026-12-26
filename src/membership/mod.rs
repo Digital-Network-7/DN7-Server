@@ -92,13 +92,20 @@ pub(crate) fn period(tx: &Transaction<'_>, now: i64) -> Result<Period> {
 /// The wall clock may move back, but a previously observed period cannot.
 pub(crate) fn observe(tx: &Transaction<'_>, now: i64) -> Result<i64> {
     let before = high_water(tx)?;
-    if now <= before {
+    // A restore or correction can introduce a deadline at or behind a
+    // previously observed instant. Never extend it until the next clock tick.
+    let now = now.max(before);
+    if now > before {
+        tx.execute(
+            "UPDATE membership_clock SET observed_at=? WHERE singleton=1",
+            [now],
+        )?;
+    } else if !tx
+        .prepare_cached("SELECT 1 FROM accounts WHERE membership_ends_at<=? LIMIT 1")?
+        .exists([now])?
+    {
         return Ok(before);
     }
-    tx.execute(
-        "UPDATE membership_clock SET observed_at=? WHERE singleton=1",
-        [now],
-    )?;
     tx.execute(
         "INSERT INTO admin_events(occurred_at,action,outcome,subject_id,previous,current)
         SELECT membership_ends_at,'membership.expire','ok',id,plan,'free' FROM accounts

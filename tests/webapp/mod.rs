@@ -98,6 +98,8 @@ async fn preflight_authorizes_only_actual_route_methods_and_browser_headers() {
     denied(&empty(&app, options("auth/login?x=1", "POST"), 400).await);
     denied(&empty(&app, options("unknown", "GET"), 404).await);
     denied(&empty(&app, options("auth/register", "POST"), 404).await);
+    denied(&empty(&app, options("networks", "GET"), 404).await);
+    denied(&empty(&app, options("networks/order", "PUT"), 404).await);
     denied(
         &json_req(
             &app,
@@ -171,6 +173,7 @@ async fn existing_account_cookie_and_csrf_remain_required() {
     let session = |method, path| web(method, path).header(header::COOKIE, &browser.cookie);
     let me = empty(&app, session("GET", "auth/me"), 200).await;
     assert_eq!(me.value, login.value);
+    denied(&empty(&app, session("GET", "networks"), 404).await);
     for req in [
         session("POST", "devices"),
         session("POST", "devices").header("x-csrf-token", "invalid"),

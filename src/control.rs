@@ -155,13 +155,8 @@ impl Controller {
 
     /// Stop the HTTP listener if any configured service or maintenance fails.
     pub async fn run(self) -> io::Result<()> {
-        if self.relay.is_none()
-            && self.agents.is_none()
-            && self.files.is_none()
-            && self.mail.is_none()
-        {
-            return std::future::pending().await;
-        }
+        // Subscription deadlines also run on a browser-only authority. A
+        // disconnected Relay or the last browser logging out must not stop them.
         tokio::select! {
             result = async {
                 match self.relay {

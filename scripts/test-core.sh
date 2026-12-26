@@ -16,7 +16,7 @@ cd "$work"
 repo=$(sed -n 's/^repository=//p' core.lock)
 tag=$(sed -n 's/^tag=//p' core.lock)
 ref=refs/tags/$tag
-core=.deps/DN7-Core-host-keys-v1
+core=.deps/DN7-Core-a751c4a94871
 base=$(sed -n 's/^commit=//p' core.lock)
 agent=$(sed -n 's/^agent_commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
@@ -24,6 +24,7 @@ enrollment=$(sed -n 's/^enrollment_commit=//p' core.lock)
 route=$(sed -n 's/^route_commit=//p' core.lock)
 metering=$(sed -n 's/^metering_commit=//p' core.lock)
 keys=$(sed -n 's/^host_keys_commit=//p' core.lock)
+policy=$(sed -n 's/^policy_commit=//p' core.lock)
 git init --quiet --bare --object-format=sha256 mirror
 git -C mirror fetch --quiet --no-tags "file://$source_dir/$core" "$ref:$ref" refs/remotes/origin/main:refs/heads/main
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$PWD/mirror.insteadOf" GIT_CONFIG_VALUE_0="$repo"
@@ -84,6 +85,9 @@ sed "s/^host_keys_commit=.*/host_keys_commit=$route/" "$source_dir/core.lock" >c
 reject check 'descend from Metering V1'
 cp "$source_dir/core.lock" .
 
+sed "s/^policy_commit=.*/policy_commit=$keys/" "$source_dir/core.lock" >core.lock
+reject check 'missing policy library'
+cp "$source_dir/core.lock" .
 printf 'local edits\n' >>"$core/README.md"
 reject check 'dirty Core'
 reject verified-path 'dirty Core'
@@ -107,7 +111,7 @@ git -C "$core" checkout --quiet --detach "$wrong"
 reject prepare 'HEAD differs'
 [ "$(git -C "$core" rev-parse HEAD)" = "$wrong" ]
 git -C mirror fetch --quiet --no-tags "file://$PWD/$core" HEAD
-git -C "$core" checkout --quiet --detach "$keys"
+git -C "$core" checkout --quiet --detach "$policy"
 sed "s/^agent_commit=.*/agent_commit=$wrong/" "$source_dir/core.lock" >core.lock
 reject check 'descend from the terminal baseline'
 cp "$source_dir/core.lock" .

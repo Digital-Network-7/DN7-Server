@@ -41,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0016_username_prompt.sql"),
     include_str!("../migrations/0017_account_protection.sql"),
     include_str!("../migrations/0018_inboxes.sql"),
+    include_str!("../migrations/0019_networks.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -142,6 +143,7 @@ impl Store {
         registry.routes.reset(&tx)?;
         crate::metering::recover(&tx)?;
         crate::membership::observe(&tx, wall()?)?;
+        crate::networks::tick(&tx, wall()?)?;
         crate::account::time::expire(&tx, wall()?)?;
         // No operator credential outlives this authority process.
         tx.execute("DELETE FROM admin_sessions", [])?;
@@ -219,6 +221,7 @@ impl Store {
                 let observed = wall()?;
                 let before = tx.total_changes();
                 crate::account::time::expire(&tx, observed)?;
+                crate::networks::tick(&tx, observed)?;
                 let maintain = registry.needs_maintenance();
                 if maintain || tx.total_changes() != before {
                     if maintain {
@@ -250,6 +253,9 @@ impl Store {
                     || (tx.total_changes() != before && registry.needs_maintenance())
                 {
                     registry.maintain(&tx, wall()?)?;
+                }
+                if tx.total_changes() != before {
+                    crate::networks::apply_changes(&tx, observed)?;
                 }
                 project(&tx, registry, &mut result)?;
                 tx.commit()?;

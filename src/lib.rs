@@ -18,6 +18,7 @@ mod json;
 mod mail;
 mod membership;
 mod metering;
+mod networks;
 mod node;
 mod passwords;
 mod routes;
@@ -343,6 +344,7 @@ fn account_router(
                     .merge(account::names::routes()),
                 None => routes.route("/api/v1/auth/register", post(account::register)),
             }
+            .merge(networks::routes())
             .route(
                 "/api/v1/auth/registration",
                 get(move || async move { axum::Json(serde_json::json!({"mode": registration})) }),

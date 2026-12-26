@@ -13,11 +13,11 @@ case "$*" in
     *) echo "usage: sh scripts/core.sh prepare|check|verified-path" >&2; exit 2 ;;
 esac
 
-# The lock is data. Accept exactly these fifteen fields, with full SHA-256 IDs.
+# The lock is data. Accept only the pinned fields, with full SHA-256 IDs.
 repo=https://github.com/Digital-Network-7/DN7-Core.git
 tag=v0.1.0-rc.1
 ref=refs/tags/$tag
-core=.deps/DN7-Core-host-keys-v1
+core=.deps/DN7-Core-a751c4a94871
 [ -f core.lock ] && [ ! -L core.lock ] || fail "missing or invalid core.lock"
 base=$(sed -n 's/^commit=//p' core.lock)
 agent=$(sed -n 's/^agent_commit=//p' core.lock)
@@ -26,11 +26,12 @@ enrollment=$(sed -n 's/^enrollment_commit=//p' core.lock)
 route=$(sed -n 's/^route_commit=//p' core.lock)
 metering=$(sed -n 's/^metering_commit=//p' core.lock)
 commit=$(sed -n 's/^host_keys_commit=//p' core.lock)
-case "$base$agent$transfer$enrollment$route$metering$commit" in
+policy=$(sed -n 's/^policy_commit=//p' core.lock)
+case "$base$agent$transfer$enrollment$route$metering$commit$policy" in
     *[!0-9a-f]*) fail "invalid commit in core.lock" ;;
 esac
-[ "${#base}" -eq 64 ] && [ "${#agent}" -eq 64 ] && [ "${#transfer}" -eq 64 ] && [ "${#enrollment}" -eq 64 ] && [ "${#route}" -eq 64 ] && [ "${#metering}" -eq 64 ] && [ "${#commit}" -eq 64 ] || fail "expected full SHA-256 commit in core.lock"
-printf 'repository=%s\ntag=%s\ncommit=%s\nprotocol=V1\nagent_commit=%s\nagent_protocol=V1\ntransfer_commit=%s\ntransfer_protocol=V1\nenrollment_commit=%s\nroute_commit=%s\nroute_protocol=V1\nmetering_commit=%s\nmetering_protocol=V1\nhost_keys_commit=%s\nhost_keys_protocol=V1\n' "$repo" "$tag" "$base" "$agent" "$transfer" "$enrollment" "$route" "$metering" "$commit" |
+[ "${#base}" -eq 64 ] && [ "${#agent}" -eq 64 ] && [ "${#transfer}" -eq 64 ] && [ "${#enrollment}" -eq 64 ] && [ "${#route}" -eq 64 ] && [ "${#metering}" -eq 64 ] && [ "${#commit}" -eq 64 ] && [ "${#policy}" -eq 64 ] || fail "expected full SHA-256 commit in core.lock"
+printf 'repository=%s\ntag=%s\ncommit=%s\nprotocol=V1\nagent_commit=%s\nagent_protocol=V1\ntransfer_commit=%s\ntransfer_protocol=V1\nenrollment_commit=%s\nroute_commit=%s\nroute_protocol=V1\nmetering_commit=%s\nmetering_protocol=V1\nhost_keys_commit=%s\nhost_keys_protocol=V1\npolicy_commit=%s\n' "$repo" "$tag" "$base" "$agent" "$transfer" "$enrollment" "$route" "$metering" "$commit" "$policy" |
     cmp -s - core.lock || fail "invalid core.lock (expected DN7-Core $tag, protocol V1)"
 
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -86,13 +87,31 @@ check_tag() {
     git -C "$1" diff --quiet --no-ext-diff "$agent" "$commit" -- \
         contracts/agent/v1 crates/dn7-protocol/src/agent ||
         fail "Agent V1 definitions diverge from baseline"
+    git -C "$1" merge-base --is-ancestor "$commit" "$policy" ||
+        fail "policy must descend from the verified transport revision"
+    git -C "$1" merge-base --is-ancestor "$policy" refs/remotes/origin/main ||
+        fail "policy revision is absent from fetched main history"
+    git -C "$1" cat-file -e "$policy:crates/dn7-policy/src/lib.rs" ||
+        fail "missing policy library"
+    git -C "$1" diff --quiet --no-ext-diff "$commit" "$policy" -- \
+        crates/dn7-types crates/dn7-protocol/src/v1 crates/dn7-protocol/src/agent \
+        crates/dn7-protocol/src/transfer crates/dn7-protocol/src/route \
+        contracts/v1 contracts/agent contracts/transfer contracts/route ||
+        fail "transport definitions diverge from the verified baseline"
+    git -C "$1" diff --quiet --no-ext-diff "$commit" "$policy" -- \
+        crates/dn7-protocol/src/metering contracts/metering \
+        ':(exclude)contracts/metering/v1/README.md' ':(exclude)contracts/metering/v1/README.zh-CN.md' ||
+        fail "metering definitions diverge from the verified baseline"
+    git -C "$1" diff --quiet --no-ext-diff "$commit" "$policy" -- \
+        crates/dn7-protocol/src/host_keys contracts/host-keys ||
+        fail "host key definitions diverge from the verified baseline"
 }
 
 check_tree() (
     export GIT_ALLOW_PROTOCOL=''
     [ -d "$1" ] && [ -e "$1/.git" ] || fail "missing Core checkout, run sh scripts/core.sh prepare"
     check_tag "$1"
-    [ "$(git -C "$1" rev-parse --verify HEAD)" = "$commit" ] ||
+    [ "$(git -C "$1" rev-parse --verify HEAD)" = "$policy" ] ||
         fail "HEAD differs from the locked commit"
     changes=$(git -C "$1" -c core.fsmonitor=false status --porcelain=v1 --untracked-files=all --ignored)
     [ -z "$changes" ] || fail "dirty Core checkout (including untracked or ignored files)"
@@ -121,7 +140,7 @@ if [ "$1" = prepare ]; then
         git -C "$candidate" remote add origin "$repo"
         git -C "$candidate" fetch --quiet --no-tags origin "$ref:$ref" refs/heads/main:refs/remotes/origin/main
         check_tag "$candidate"
-        git -C "$candidate" checkout --quiet --detach "$commit"
+        git -C "$candidate" checkout --quiet --detach "$policy"
         check_tree "$candidate"
         # Publish only a verified checkout. Never replace another process's work.
         mv -n "$candidate" .deps/
@@ -133,4 +152,4 @@ if [ "$1" = verified-path ]; then
     printf '%s\n' "$core"
     exit 0
 fi
-printf 'Core %s terminal baseline, Agent V1, Transfer V1, file enrollment, Route V1, Metering V1 and host keys V1 verified at %s\n' "$tag" "$commit"
+printf 'Core %s terminal baseline, Agent V1, Transfer V1, file enrollment, Route V1, Metering V1 and host keys V1 and policy verified at %s\n' "$tag" "$policy"

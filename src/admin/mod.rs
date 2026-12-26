@@ -193,6 +193,10 @@ impl Controller {
             .route("/admin/v1/auth/me", get(auth::me))
             .route("/admin/v1/auth/logout", post(auth::logout))
             .route("/admin/v1/overview", get(operations::overview))
+            .route(
+                "/admin/v1/overview/networks",
+                get(operations::network_overview),
+            )
             .route("/admin/v1/node-budget", get(capacity::read))
             .route("/admin/v1/node-budget/snapshot", put(capacity::snapshot))
             .route("/admin/v1/node-budget/mode", put(capacity::mode))

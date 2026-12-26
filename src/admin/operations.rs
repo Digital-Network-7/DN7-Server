@@ -308,3 +308,53 @@ pub(super) async fn events(
         .await?;
     Ok(Json(result))
 }
+
+/// A separate aggregate view keeps the original strict dashboard wire stable.
+/// Never return owner IDs, labels, member counts, addresses or peer material.
+pub(super) async fn network_overview(App(state): App<State>, admin: Admin) -> Result<Json<Value>> {
+    admin
+        .authorize(&state, Event::new(Action::Overview), |tx, _, now, _, _| {
+            let region = |region: &str| {
+                tx.query_row(
+                    "SELECT count(*) FILTER(WHERE disabled=0 AND state='eligible'),
+                        count(*) FILTER(WHERE disabled=0 AND state='frozen_limit'),
+                        count(*) FILTER(WHERE disabled=0 AND state='frozen_region'),
+                        count(*) FILTER(WHERE disabled=1)
+                   FROM private_networks WHERE deleted_at IS NULL AND region=?",
+                    [region],
+                    |r| {
+                        Ok(json!({
+                            "eligible": r.get::<_,i64>(0)?,
+                            "frozen_limit": r.get::<_,i64>(1)?,
+                            "frozen_region": r.get::<_,i64>(2)?,
+                            "disabled": r.get::<_,i64>(3)?,
+                        }))
+                    },
+                )
+            };
+            // A deleted network can still have a pending withdrawal. A confirmed
+            // tombstone is no longer operationally relevant.
+            let deliveries = tx.query_row(
+                "SELECT count(*) FILTER(WHERE d.acknowledged=d.revision AND n.deleted_at IS NULL),
+                    count(*) FILTER(WHERE d.acknowledged<d.revision AND d.attempts=0),
+                    count(*) FILTER(WHERE d.acknowledged<d.revision AND d.attempts>0)
+               FROM network_deliveries d JOIN private_networks n ON n.id=d.network_id",
+                [],
+                |r| {
+                    Ok(json!({
+                        "acknowledged": r.get::<_,i64>(0)?,
+                        "pending": r.get::<_,i64>(1)?,
+                        "retrying": r.get::<_,i64>(2)?,
+                    }))
+                },
+            )?;
+            Ok(Json(json!({
+                "updated_at": now,
+                "mainland": region("mainland")?,
+                "overseas": region("overseas")?,
+                "deliveries":deliveries,
+                "forwarding":false,
+            })))
+        })
+        .await
+}

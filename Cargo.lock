@@ -373,6 +373,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dn7-policy"
+version = "0.1.0"
+dependencies = [
+ "dn7-types",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "dn7-protocol"
 version = "0.1.0"
 dependencies = [
@@ -394,6 +403,7 @@ dependencies = [
  "axum",
  "base64",
  "data-encoding",
+ "dn7-policy",
  "dn7-protocol",
  "futures-util",
  "icu_properties",

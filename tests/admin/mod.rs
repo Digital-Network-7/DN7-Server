@@ -543,3 +543,65 @@ async fn webapp_api_keeps_admin_on_a_different_host_without_cors() {
     }
     Operator::login(&admin, "lead").await;
 }
+
+#[tokio::test]
+async fn network_overview_counts_only_aggregates_and_outstanding_withdrawals() {
+    let (data, app, admin, _server, _) = setup(&[("viewer", "observer")]).await;
+    let owner = register(&app, "sensitive@example.invalid").await;
+    let private = "overview/networks";
+    empty(&admin, admin_req("GET", private), 401).await;
+    empty(
+        &admin,
+        admin_req("GET", private).header(header::COOKIE, &owner.cookie),
+        401,
+    )
+    .await;
+    empty(
+        &app,
+        Request::builder().uri("/admin/v1/overview/networks"),
+        404,
+    )
+    .await;
+    let item = json_req(
+        &app,
+        owner.change("POST", "networks", 1),
+        json!({"name":"personal","region":"mainland"}),
+        200,
+    )
+    .await;
+    let id = item.value["items"][0]["id"].as_str().unwrap();
+    let viewer = Operator::login(&admin, "viewer").await;
+    let db = data.db();
+    for (carrier, ack, attempt) in [("first", 1, 1), ("second", 0, 0), ("third", 0, 1)] {
+        db.execute("INSERT INTO network_deliveries(network_id,relay_id,revision,acknowledged,attempts,retry_at)
+        VALUES(?,?,1,?,?,1)",params![id,carrier,ack,attempt]).unwrap();
+    }
+    let result = empty(&admin, viewer.req("GET", private), 200).await.value;
+    assert!(result["updated_at"].as_i64().unwrap() > 0);
+    assert_eq!(
+        result,
+        json!({
+            "updated_at":result["updated_at"],"forwarding":false,
+            "mainland":{"eligible":1,"frozen_limit":0,"frozen_region":0,"disabled":0},
+            "overseas":{"eligible":0,"frozen_limit":0,"frozen_region":0,"disabled":0},
+            "deliveries":{"pending":1,"retrying":1,"acknowledged":1}
+        })
+    );
+    empty(
+        &app,
+        owner.change("DELETE", &format!("networks/{id}"), 2),
+        200,
+    )
+    .await;
+    db.execute(
+        "UPDATE network_deliveries SET acknowledged=revision WHERE relay_id='first'",
+        [],
+    )
+    .unwrap();
+    let after = empty(&admin, viewer.req("GET", private), 200).await.value;
+    assert_eq!(
+        after["deliveries"],
+        json!({"pending":2,"retrying":0,"acknowledged":0})
+    );
+    assert_eq!(after["mainland"]["eligible"], 0);
+}

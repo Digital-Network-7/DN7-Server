@@ -10,6 +10,8 @@ DN7 Server 是第七网络的控制平面。现在可以在本机注册、登录
 
 [个人收件箱](docs/mail.zh-CN.md)已归入 Server，统一处理投递、存储、检索与邮箱授权。公网邮件投递尚未开放。
 
+[私网配置](docs/networks.zh-CN.md)支持固定分区、方案额度、保留顺序和到期预览。尚未开启数据转发。
+
 **本地联调阶段。** 默认测试模式以外部邮箱作为登录名。可在本机通过私有验证适配器启用[验证注册与年度改名](docs/enrollment.zh-CN.md)。暂未开放公网注册。身份只存名称、用户名和认证类型，不接收 SSH 密码或密钥。请勿在快捷指令中保存敏感信息。可由管理员为明确批准的设备和一台本机 Relay 开启 [Core V1 终端授权](docs/terminals.zh-CN.md)。可为预配置目标启用[设备所有者复核主机指纹](docs/host-keys.zh-CN.md)，同时约束终端与文件授权。独立的 [Agent 控制接口](docs/agents.zh-CN.md)支持预配本机安装的配对、替换、在线状态和撤销。[待命接口](docs/routes.zh-CN.md)验证 Agent 是否到达指定的 Relay。可选的[文件控制接口](docs/transfers.zh-CN.md)为独立核准的本机 Relay 逐项授权列目录、下载和上传。可选的[计量服务](docs/metering.zh-CN.md)在认证后的终端和文件进程间共享账户预算。可选的[物理节点预算](docs/node-budget.zh-CN.md)依据供应商用量快照，对同一台已核准的 Relay 开放转发、排空或锁停。Server 只处理控制消息。
 
 ## 身份验证
@@ -44,7 +46,7 @@ cargo fetch --locked
 cargo run --frozen -- --data-dir .local --origin http://localhost:5173
 ```
 
-- 在仓库根目录执行。[Core 锁文件](core.lock) 固定 `.deps/` 下的协议依赖。首次准备会验证终端协议的标注标签和 Agent、Transfer、文件预配、Route、计量和主机密钥复核模块的固定提交，并确认终端契约、Agent 契约及共享类型与各自基准一致。后续构建离线校验检出内容。首次运行会创建权限为 `0700` 的 `.local` 目录和 `0600` 的 `control.sqlite3` 文件。请让父目录由服务账户控制。程序拒绝权限过宽的目录、数据库软链接以及不认识的迁移记录。
+- 在仓库根目录执行。[Core 锁文件](core.lock) 固定 `.deps/` 下的协议依赖。首次准备会验证终端协议的标注标签和 Agent、Transfer、文件预配、Route、计量、主机密钥复核和共享策略模块的固定提交，并确认终端契约、Agent 契约及共享类型与各自基准一致。后续构建离线校验检出内容。首次运行会创建权限为 `0700` 的 `.local` 目录和 `0600` 的 `control.sqlite3` 文件。请让父目录由服务账户控制。程序拒绝权限过宽的目录、数据库软链接以及不认识的迁移记录。
 - 仅监听回环地址，默认 `127.0.0.1:18700`，可通过 `--listen` 修改。让 WebApp 的同源代理将 `/api/` 转发到这里，保留原始 `Origin`。浏览器使用 `localhost`，与联调 Relay 的 `127.0.0.1` 区分。
 - `--origin` 是浏览器看到的精确来源，不带路径或末尾斜杠。HTTP 只接受 `localhost`。浏览器若限制本机 Secure Cookie，请使用受信任的本地 HTTPS，并对应修改 `--origin`。请勿把此服务直接开放到公网。
 - 停止服务可用 Ctrl+C 或 SIGTERM。数据库启用了 WAL，请在完整停止后备份整个私有目录，包含日志文件。先在独立副本上验证升级。
