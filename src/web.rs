@@ -83,9 +83,9 @@ fn check_request(browser: &Browser, req: &Request) -> Result<()> {
                 return Err(Error::NotFound);
             }
             if req.uri().authority().is_some()
-                || !one(headers, "host")?.is_some_and(|v| v == API_HOST)
+                || one(headers, "host")?.is_none_or(|v| v != API_HOST)
                 || one(headers, "origin")? != Some(&APP_ORIGIN)
-                || !one(headers, "sec-fetch-site")?.is_some_and(|v| v == "same-site")
+                || one(headers, "sec-fetch-site")?.is_none_or(|v| v != "same-site")
             {
                 return Err(Error::OriginDenied);
             }
