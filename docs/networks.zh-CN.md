@@ -40,6 +40,6 @@ Free 可保留一个中国大陆私网。Pro 和 Ultra 在两区合计可用两�
 
 ## 可选的本机通知通道
 
-在对应待命节点的 `routes.json` 配置 `region` 和 `network_control`，例如 `127.0.0.1:18448`。同目录下新建仅本用户可读写的 `network/`，放入独立的 `control-ca.der`、`control.der`、`control.key` 及固定的 `instance.der`。客户端证书通用名必须为 `<instance_id>.network`。使用独立的 IPv4 本机非特权端口，各角色不得共用密钥。未配置此监听的原有环境继续可用。[私网控制 V1](https://github.com/Digital-Network-7/DN7-Core/blob/c4cedec89ec1b681db1669b82f848b64cf39d2a493cec149c220996aa72e95e7/contracts/network/v1/README.zh-CN.md) 只传送失效通知。
+在对应待命节点的 `routes.json` 配置 `region` 和 `network_control`，例如 `127.0.0.1:18448`。同目录下新建仅本用户可读写的 `network/`，放入独立的 `control-ca.der`、`control.der`、`control.key` 及固定的 `instance.der`。客户端证书通用名必须为 `<instance_id>.network`。使用独立的 IPv4 本机非特权端口，各角色不得共用密钥。未配置此监听的原有环境继续可用。[私网控制 V1](https://github.com/Digital-Network-7/DN7-Core/blob/2d01779f8bf4a9b5fdf5caefab937c5265062c0201f015a2fe2486b76b39d257/contracts/network/v1/README.zh-CN.md) 只传送失效通知。
 
 每个节点仅一条通过认证的 TLS 1.3 连接可接收变更。重连先重放、补齐新版本、完成同步，之后等待变更或定期复核。回执须在 5 秒内经同一连接返回，完整匹配节点、请求标识和变更内容。重试等待 1、2、最多 4 秒，每次更新请求标识。新版本取代旧任务，未收到回执也不影响本地降级。此通道不能下发设备、地址、公钥或转发租约。
