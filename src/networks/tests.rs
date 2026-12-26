@@ -168,3 +168,5 @@ fn restored_overdue_rows_cannot_be_extended_by_a_clock_rollback() {
     );
     assert_eq!(count(&db, "SELECT observed_at FROM membership_clock"), END);
 }
+
+mod carrier;

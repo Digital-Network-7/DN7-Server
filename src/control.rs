@@ -18,6 +18,7 @@ pub struct Controller {
     pub(crate) browser: crate::web::Browser,
     pub(crate) mail: Option<crate::mail::Service>,
     relay: Option<(TcpListener, terminal::Transport)>,
+    networks: Vec<(TcpListener, crate::networks::link::Endpoint)>,
     agents: Option<(TcpListener, agent::Transport)>,
     files: Option<(TcpListener, transfer::Transport)>,
     routes: Vec<(TcpListener, routes::Transport)>,
@@ -79,11 +80,12 @@ impl Controller {
                 (registry, Some((listener, endpoint)))
             }
         };
+        let mut networks = Vec::new();
         let (standby, routes) = match routes {
             None => (routes::Registry::default(), Vec::new()),
             Some(dir) => {
                 let agent_address = agents.as_ref().ok_or(StartupError::Routes)?.1.address;
-                let (registry, endpoints) = routes::load(
+                let loaded = routes::load(
                     dir,
                     &mut keys,
                     &policy,
@@ -92,6 +94,13 @@ impl Controller {
                     &transfers,
                 )
                 .map_err(|_| StartupError::Routes)?;
+                for endpoint in loaded.networks {
+                    let listener = TcpListener::bind(endpoint.address())
+                        .await
+                        .map_err(|_| StartupError::Routes)?;
+                    networks.push((listener, endpoint));
+                }
+                let endpoints = loaded.routes;
                 // Existing data-plane budgets and cost journals cover one
                 // physical node. Never project one node's allowance onto a
                 // separate Relay. This multi-listener path is standby only.
@@ -110,7 +119,7 @@ impl Controller {
                         .map_err(|_| StartupError::Routes)?;
                     listeners.push((listener, endpoint));
                 }
-                (registry, listeners)
+                (loaded.registry, listeners)
             }
         };
         let (traffic, metering) = match metering {
@@ -155,6 +164,7 @@ impl Controller {
         Ok(Self {
             db,
             mail: None,
+            networks,
             relay,
             agents,
             files,
@@ -170,6 +180,7 @@ impl Controller {
 
     /// Stop the HTTP listener if any configured service or maintenance fails.
     pub async fn run(self) -> io::Result<()> {
+        let wake = crate::networks::link::watchers(&self.networks);
         // Subscription deadlines also run on a browser-only authority. A
         // disconnected Relay or the last browser logging out must not stop them.
         tokio::select! {
@@ -191,6 +202,7 @@ impl Controller {
                     None=>std::future::pending().await,
                 }
             }=>result,
+            result=crate::networks::link::run(self.db.clone(),self.networks)=>result,
             result=routes::run(self.db.clone(),self.routes)=>result,
             result=async {
                 match self.metering {
@@ -204,18 +216,18 @@ impl Controller {
                     None=>std::future::pending().await,
                 }
             }=>result,
-            result = maintain(&self.db) => result,
+            result = maintain(&self.db,wake) => result,
         }
     }
 }
 
-async fn maintain(db: &Store) -> io::Result<()> {
+async fn maintain(db: &Store, wake: crate::networks::link::Watchers) -> io::Result<()> {
     let mut tick = interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         if !matches!(
-            timeout(Duration::from_secs(5), db.maintenance()).await,
+            timeout(Duration::from_secs(5), wake.maintain(db)).await,
             Ok(Ok(()))
         ) {
             return Err(io::Error::other("authorization store unavailable"));

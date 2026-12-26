@@ -28,15 +28,6 @@ pub(crate) async fn deliver<T>(
         }
         None => (None, peer, peer.deadline()),
     };
-    let mut send = std::pin::pin!(send);
-    let guarded = poll_fn(move |cx| {
-        let now = Instant::now();
-        if now >= deadline || !validity.live(now) {
-            Poll::Ready(None)
-        } else {
-            send.as_mut().poll(cx).map(Some)
-        }
-    });
     tokio::select! {
         biased;
         _=connection.changed()=>None,
@@ -44,6 +35,25 @@ pub(crate) async fn deliver<T>(
             if let Some(gate)=stopped.as_mut(){let _=gate.changed().await;}
             else{std::future::pending::<()>().await}
         }=>None,
+        result=while_valid(validity.cap(deadline),send)=>result,
+    }
+}
+
+/// Check both clocks before every poll, including when an I/O operation
+/// resumes after waiting. Cancellation drops the entire operation.
+pub(crate) async fn while_valid<T>(validity: Validity, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    let deadline = validity.deadline();
+    let guarded = poll_fn(move |cx| {
+        let now = Instant::now();
+        if now >= deadline || !validity.live(now) {
+            Poll::Ready(None)
+        } else {
+            work.as_mut().poll(cx).map(Some)
+        }
+    });
+    tokio::select! {
+        biased;
         _=tokio::time::sleep_until(deadline.into())=>None,
         result=guarded=>result,
     }

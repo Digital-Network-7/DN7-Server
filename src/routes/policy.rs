@@ -34,6 +34,8 @@ struct Config {
     #[serde(default)]
     alternates: Vec<RelayId>,
     control: SocketAddr,
+    #[serde(default, deserialize_with = "explicit")]
+    network_control: Option<SocketAddr>,
     #[serde(deserialize_with = "crate::json::objects")]
     peers: Vec<Peer>,
 }
@@ -96,6 +98,7 @@ pub(super) struct Policy {
     pub url: String,
     pub validity: Validity,
     pub region: Option<Region>,
+    pub network_control: Option<Validity>,
     pub peers: HashMap<RequestId, PeerId>,
     samples: HashMap<RequestId, (Duration, Validity)>,
     pub key: hmac::Key,
@@ -112,6 +115,12 @@ impl Policy {
 
 pub(crate) type Transport = transport::Transport<RelayId>;
 
+pub(crate) struct Listeners {
+    pub registry: Registry,
+    pub routes: Vec<Transport>,
+    pub networks: Vec<crate::networks::link::Endpoint>,
+}
+
 pub(crate) fn load(
     dir: &Path,
     keys: &mut Keys,
@@ -119,7 +128,7 @@ pub(crate) fn load(
     agent_address: SocketAddr,
     terminals: &terminal::Registry,
     transfers: &transfer::Registry,
-) -> Result<(Registry, Vec<Transport>)> {
+) -> Result<Listeners> {
     let primary = Files::open(dir)?;
     let mut root: Config = crate::json::read(&primary.read("routes.json")?)?;
     let first = root.relay_id;
@@ -131,6 +140,7 @@ pub(crate) fn load(
     let mut primary = Some(root);
     let mut policies = HashMap::new();
     let mut transports = Vec::new();
+    let mut networks = Vec::new();
     let mut addresses = HashSet::from([agent_address]);
     let mut instances = HashSet::new();
     let mut ids = HashSet::new();
@@ -170,6 +180,25 @@ pub(crate) fn load(
         {
             return Err(Error::InvalidInput);
         }
+        let network_control = if let Some(address) = cfg.network_control {
+            if !addresses.insert(address)
+                || !terminals.compatible(&instance, &[address], std::iter::empty())
+                || !transfers.compatible(&instance, &[address])
+            {
+                return Err(Error::InvalidInput);
+            }
+            let carrier = dn7_protocol::network::v1::Carrier {
+                relay_id: id,
+                instance_id: cfg.instance_id,
+                region: cfg.region.ok_or(Error::InvalidInput)?,
+            };
+            let (endpoint, lifetime) =
+                crate::networks::link::load(&path.join("network"), address, carrier, keys)?;
+            networks.push(endpoint);
+            Some(lifetime)
+        } else {
+            None
+        };
         let mut peers = HashMap::new();
         let mut samples = HashMap::new();
         for peer in cfg.peers {
@@ -199,6 +228,7 @@ pub(crate) fn load(
                 url,
                 peers,
                 region: cfg.region,
+                network_control,
                 samples,
                 validity,
                 key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
@@ -207,5 +237,9 @@ pub(crate) fn load(
         );
         transports.push(endpoint);
     }
-    Ok((Registry::new(first, policies), transports))
+    Ok(Listeners {
+        registry: Registry::new(first, policies),
+        routes: transports,
+        networks,
+    })
 }

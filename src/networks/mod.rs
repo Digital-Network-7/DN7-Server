@@ -1,6 +1,10 @@
 //! Private network control plane. Configuration and subscription decisions
 //! do not create member keys, transit capabilities or forwarding authority.
 mod api;
+mod delivery;
+pub(crate) mod link;
+mod requests;
+pub(crate) use requests::rebind;
 #[cfg(test)]
 mod tests;
 pub(crate) use api::routes;

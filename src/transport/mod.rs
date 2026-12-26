@@ -3,7 +3,7 @@
 mod gate;
 pub(crate) mod preflight;
 mod reply;
-pub(crate) use gate::{Gate, deliver};
+pub(crate) use gate::{Gate, deliver, while_valid};
 pub(crate) use reply::Guards;
 mod upgrade;
 mod validity;
@@ -128,7 +128,7 @@ impl<R: Copy + Send + Sync + 'static> Transport<R> {
         db: crate::store::Store,
         listener: tokio::net::TcpListener,
         limit: usize,
-        connect: fn(crate::store::Store, Arc<Self>, TcpStream) -> F,
+        connect: impl Fn(crate::store::Store, Arc<Self>, TcpStream) -> F,
     ) -> io::Result<()>
     where
         F: Future<Output = LinkResult<()>> + Send + 'static,

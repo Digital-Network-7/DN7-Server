@@ -3,6 +3,7 @@
 use super::*;
 use dn7_protocol::route::v1::{self as route, Direction as Flow};
 
+mod network;
 mod placement;
 
 const STATUS: &str = "agent/routes";

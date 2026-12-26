@@ -45,6 +45,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_placement.sql"),
     include_str!("../migrations/0021_route_partitions.sql"),
     include_str!("../migrations/0022_agent_monitoring.sql"),
+    include_str!("../migrations/0023_network_requests.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -206,11 +207,13 @@ impl Store {
     /// One outstanding job per timer. Wait for bounded admission and retry
     /// *only* an unsuccessful first BEGIN. Never replay an operation, an
     /// intermediate transaction, a commit or an uncertain storage result.
-    pub(crate) async fn background(
-        &self,
-        operation: fn(&Transaction<'_>, i64) -> Result<()>,
-    ) -> Result<()> {
+    pub(crate) async fn background<T, F>(&self, task: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Transaction<'_>, i64) -> Result<T> + Send + Clone + 'static,
+    {
         loop {
+            let operation = task.clone();
             match self
                 .enqueue(move |tx, now, _| operation(tx, now), true, |_, _, _| Ok(()))
                 .await

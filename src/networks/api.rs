@@ -18,6 +18,10 @@ pub(crate) fn routes() -> Router<State> {
         .route("/api/v1/networks", get(list).post(create))
         .route("/api/v1/networks/order", put(order))
         .route("/api/v1/networks/{id}", delete(remove))
+        .route(
+            "/api/v1/networks/{id}/requests",
+            get(requests::list).put(requests::set),
+        )
 }
 
 #[derive(Serialize)]
@@ -34,7 +38,7 @@ struct Snapshot {
     forwarding: bool,
 }
 
-fn current(tx: &Transaction<'_>, uid: &str) -> Result<i64> {
+pub(super) fn current(tx: &Transaction<'_>, uid: &str) -> Result<i64> {
     tx.execute(
         "INSERT INTO network_profiles(owner_id) VALUES(?) ON CONFLICT DO NOTHING",
         [uid],

@@ -264,6 +264,49 @@ impl Registry {
             && self.connected(route)
     }
 
+    /// A confirmed, live standby is required even to request a review.
+    /// An operator's partition is not proof of the device's egress region.
+    pub(crate) fn review_carrier(
+        &mut self,
+        tx: &Transaction<'_>,
+        binding: Binding,
+        agents: &mut agent::Registry,
+        region: dn7_policy::networks::Region,
+    ) -> Result<RelayId> {
+        if !self.ready(binding, agents) {
+            return Err(Error::RelayUnavailable);
+        }
+        let route = self
+            .active
+            .get(&binding.agent_id)
+            .ok_or(Error::RelayUnavailable)?
+            .route();
+        let slot = self
+            .clients
+            .get(&binding.agent_id)
+            .ok_or(Error::RelayUnavailable)?
+            .slot;
+        let policy = self
+            .policies
+            .get(&route.relay_id)
+            .ok_or(Error::RelayUnavailable)?;
+        if policy.region != Some(region) {
+            return Err(Error::NetworkRegion);
+        }
+        let plan = placement::get(tx, binding.device_id)?.ok_or(Error::RelayUnavailable)?;
+        if !self.eligible(slot, route.relay_id)
+            || !policy
+                .network_control
+                .is_some_and(|v| v.live(Instant::now()))
+            || selection::target(plan, crate::capacity::now_ms()? as u64 / 1000)?
+                != Some(route.relay_id)
+            || !agents.authorized(tx, slot, route.control)?
+        {
+            return Err(Error::RelayUnavailable);
+        }
+        Ok(route.relay_id)
+    }
+
     pub(crate) fn attach(
         &mut self,
         tx: &Transaction<'_>,
@@ -482,6 +525,14 @@ impl Registry {
                         .ok_or(Error::Unavailable)?;
                     placement::publish(tx, plan.device, Some(plan), next, None)?;
                 }
+                crate::networks::rebind(
+                    tx,
+                    route.control.binding.agent_id,
+                    policy
+                        .network_control
+                        .filter(|v| v.live(Instant::now()))
+                        .map(|_| route.relay_id),
+                )?;
                 Body::Ready(route)
             }
             Body::Refresh(renew) | Body::Renew(renew) => {

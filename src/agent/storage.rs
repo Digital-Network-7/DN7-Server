@@ -76,7 +76,7 @@ pub(super) fn available(tx: &Transaction<'_>, owner: AccountId) -> Result<bool> 
     )?)
 }
 
-pub(super) fn owns(tx: &Transaction<'_>, owner: AccountId, binding: Binding) -> Result<bool> {
+pub(crate) fn owns(tx: &Transaction<'_>, owner: AccountId, binding: Binding) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_bindings
           WHERE owner_id=? AND device_id=? AND agent_id=? AND revoked_at IS NULL)",
