@@ -337,11 +337,16 @@ impl Registry {
             return Err(Error::Forbidden);
         }
         let observed_ms = crate::capacity::now_ms()? as u64;
-        let binding = self.schedule(tx, client, observed_ms / 1000)?;
+        let now = observed_ms / 1000;
+        let binding = self.schedule(tx, client, now)?;
+        let offer = match binding {
+            Some(plan) if selection::target(plan, now)?.is_some() => Some(plan),
+            _ => None,
+        };
         self.clients
             .get_mut(&expected.binding.agent_id)
             .ok_or(Error::Forbidden)?
-            .offered = binding;
+            .offered = offer;
         Ok(plan::Message {
             request_id: request.request_id,
             body: plan::Body::State(State {

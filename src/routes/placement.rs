@@ -150,6 +150,20 @@ fn changed(n: usize) -> Result<()> {
     }
 }
 
+/// The last device observation can predate a tighter retirement announced
+/// while it was offline. Removing a listener must not discard that decision.
+pub(super) fn without_listener(tx: &Transaction<'_>, mut node: Node) -> Result<Node> {
+    let remembered: Option<u64> = tx
+        .query_row(
+            "SELECT expires_at FROM route_retirements WHERE relay_id=?",
+            [node.relay.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    node.expires_at = node.expires_at.into_iter().chain(remembered).min();
+    Ok(node)
+}
+
 pub(super) fn get(tx: &Transaction<'_>, device: DeviceId) -> Result<Option<Binding>> {
     let Some((revision,current,end,successor,next))=tx.query_row(
         "SELECT revision,current_id,current_end,successor_id,successor_end FROM device_placements WHERE device_id=?",

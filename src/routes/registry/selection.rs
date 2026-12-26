@@ -69,11 +69,10 @@ impl Registry {
         // Keep a device sticky even when latency changes. A temporarily
         // unavailable current Relay before cutover yields no new permit.
         let current = match previous {
-            Some(old) => self
-                .policies
-                .get(&old.current.relay)
-                .map(|p| p.retirement.node())
-                .unwrap_or(old.current),
+            Some(old) => match self.policies.get(&old.current.relay) {
+                Some(policy) => policy.retirement.node(),
+                None => placement::without_listener(tx, old.current)?,
+            },
             None => {
                 let fresh = self.choose(slot, |n, _| {
                     n.available(now.saturating_add(dn7_policy::binding::HANDOVER_LEAD))
@@ -111,11 +110,24 @@ impl Registry {
             current,
             successor,
         };
-        let Some(id) = target(provisional, now)? else {
-            return Ok(None);
-        };
-        if !self.eligible(slot, id) {
-            return Ok(None);
+        match target(provisional, now)? {
+            Some(id) if !self.eligible(slot, id) => return Ok(None),
+            // A previously assigned device must learn why its old route
+            // stopped even if it missed the whole handover window. The
+            // expired schedule has no target and is never a route offer.
+            None => {
+                let region = placement::partition(tx, current.relay)?;
+                if previous.is_none()
+                    || !self.policies.iter().any(|(id, profile)| {
+                        profile.peers.contains_key(&slot)
+                            && (*id == current.relay
+                                || (region.is_some() && region == profile.region))
+                    })
+                {
+                    return Ok(None);
+                }
+            }
+            _ => {}
         }
         placement::publish(tx, device, previous, current, successor).map(Some)
     }

@@ -169,7 +169,17 @@ async fn an_active_standby_expires_without_an_agent_poll_or_a_client_clock() {
     check(&rig, &binding, false).await;
     expect_revoked(&mut agent, &active).await;
     closed(&mut relay).await;
-    assert!(snapshot(&mut agent, &control).await.is_null());
+    let blocked = snapshot(&mut agent, &control).await;
+    assert_eq!(blocked["current"]["relay"], standby.config["relay_id"]);
+    assert_eq!(blocked["current"]["expires_at"], expires);
+    assert!(blocked["successor"].is_null());
+    ask(
+        &mut agent,
+        "route.allocate",
+        control.clone(),
+        "route.unavailable",
+    )
+    .await;
     assert_eq!(
         rpc(
             &mut agent,

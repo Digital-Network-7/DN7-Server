@@ -220,3 +220,107 @@ async fn region_role_and_listener_conflicts_fail_before_accepting_any_agent() {
         Err(dn7_server::StartupError::Routes)
     ));
 }
+
+#[tokio::test]
+async fn offline_across_retirement_reports_the_block_without_offering_a_route() {
+    let agents = Config::new();
+    let (mut first, second) = profiles(&agents);
+    let (mut rig, _) = Rig::configured(false, agents, Some(&first.path)).await;
+    let binding = rig.bind(0, None).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let relay = first.open().await;
+    let original = snapshot(&mut agent, &control).await;
+    assert_eq!(original["revision"], 1);
+    drop((agent, relay));
+
+    // A network outage with no retirement is not an expired assignment.
+    rig.restart_with(true, Some(&first.path)).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    assert!(snapshot(&mut agent, &control).await.is_null());
+    drop(agent);
+
+    // The device never saw an expiry or the warning window during its absence.
+    let end = clock() - 1;
+    first.config["expires_at"] = json!(end);
+    configure(&first, &first.config);
+    rig.restart_with(true, Some(&first.path)).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let blocked = snapshot(&mut agent, &control).await;
+    assert_eq!(blocked["current"]["relay"], original["current"]["relay"]);
+    assert_eq!(blocked["current"]["expires_at"], end);
+    assert_eq!(blocked["revision"], 2);
+    assert!(blocked["successor"].is_null());
+    assert_eq!(snapshot(&mut agent, &control).await, blocked);
+    ask(
+        &mut agent,
+        "route.allocate",
+        control.clone(),
+        "route.unavailable",
+    )
+    .await;
+    assert_eq!(
+        rpc(
+            &mut agent,
+            "agent.heartbeat",
+            json!({"control":control,"seq":"1"})
+        )
+        .await["type"],
+        "agent.received"
+    );
+
+    // A later replacement must still be offered and proved on this connection.
+    let mut next = second.open().await;
+    ask(
+        &mut agent,
+        "route.allocate",
+        control.clone(),
+        "route.unavailable",
+    )
+    .await;
+    let fresh = snapshot(&mut agent, &control).await;
+    assert_eq!(fresh["revision"], 3);
+    assert_eq!(fresh["current"], blocked["current"]);
+    assert_eq!(fresh["successor"]["relay"], second.config["relay_id"]);
+    let open = next_open(&mut agent, &control, &second).await;
+    let proof = prove(&mut next, &open).await;
+    check(&rig, &binding, false).await;
+    ask(&mut agent, "route.confirm", proof, "route.ready").await;
+    let published = snapshot(&mut agent, &control).await;
+    assert_eq!(published["current"], fresh["successor"]);
+    assert_eq!(published["revision"], 4);
+    check(&rig, &binding, true).await;
+}
+
+#[tokio::test]
+async fn removing_the_retired_profile_cannot_hide_an_unobserved_deadline() {
+    let agents = Config::new();
+    let (mut first, second) = profiles(&agents);
+    let (mut rig, _) = Rig::configured(false, agents, Some(&first.path)).await;
+    let binding = rig.bind(0, None).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let old = first.open().await;
+    let original = snapshot(&mut agent, &control).await;
+    assert_eq!(original["revision"], 1);
+    drop((agent, old));
+    let end = clock() - 1;
+    first.config["expires_at"] = json!(end);
+    configure(&first, &first.config);
+    rig.restart_with(true, Some(&first.path)).await;
+    // The device remained offline until after the former listener was removed.
+    rig.restart_with(true, Some(&second.path)).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let blocked = snapshot(&mut agent, &control).await;
+    assert_eq!(blocked["current"]["expires_at"], end);
+    assert_eq!(blocked["current"]["relay"], original["current"]["relay"]);
+    ask(
+        &mut agent,
+        "route.allocate",
+        control.clone(),
+        "route.unavailable",
+    )
+    .await;
+    let _relay = second.open().await;
+    let fresh = snapshot(&mut agent, &control).await;
+    assert_eq!(fresh["successor"]["relay"], second.config["relay_id"]);
+    assert_eq!(fresh["revision"], 3);
+}

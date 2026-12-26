@@ -52,9 +52,10 @@ impl Registry {
         // One query for all active installations, including those offline.
         // A replacement does not double count an old revoked slot.
         let mut stmt = tx.prepare(
-            "SELECT b.installation_id,p.current_id,p.current_end,p.successor_id,p.successor_end
+            "SELECT b.installation_id,p.current_id,p.current_end,p.successor_id,p.successor_end,r.expires_at
              FROM agent_bindings b JOIN accounts a ON a.id=b.owner_id
              LEFT JOIN device_placements p ON p.device_id=b.device_id
+             LEFT JOIN route_retirements r ON r.relay_id=p.current_id
              WHERE b.revoked_at IS NULL AND a.suspended=0",
         )?;
         let mut rows = stmt.query([])?;
@@ -73,6 +74,7 @@ impl Registry {
             let effective = row
                 .get::<_, Option<u64>>(2)?
                 .into_iter()
+                .chain(row.get::<_, Option<u64>>(5)?)
                 .chain(
                     self.policies
                         .get(&relay)
