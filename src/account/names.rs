@@ -330,8 +330,22 @@ async fn dismiss(
 #[serde(deny_unknown_fields)]
 struct Request {
     current_password: Zeroizing<String>,
+    // An omitted field keeps the V1 contract for older clients. An explicit
+    // null, malformed or out-of-range value is not an absent precondition.
+    #[serde(default, deserialize_with = "expected_year")]
+    expected_year: Option<i64>,
     #[serde(deserialize_with = "crate::json::object")]
     change: Change,
+}
+
+fn expected_year<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    let year = i64::deserialize(deserializer)?;
+    if !(1970..=9999).contains(&year) {
+        return Err(serde::de::Error::custom("invalid confirmation year"));
+    }
+    Ok(Some(year))
 }
 
 async fn update(
@@ -344,6 +358,13 @@ async fn update(
     session
         .coordinated(&state, move |tx, user, _, now, _| {
             proof.check(tx, &user)?;
+            // Compare after password verification using the committing
+            // transaction's clock, before any release or allowance change.
+            if let Some(year) = input.expected_year
+                && calendar(tx, now)?.0 != year
+            {
+                return Err(Error::NameYearChanged);
+            }
             apply(tx, &user.id, version, input.change, now).map(Json)
         })
         .await

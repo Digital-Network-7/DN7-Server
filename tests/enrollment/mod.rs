@@ -402,3 +402,55 @@ async fn adapter_is_private_and_does_not_enable_public_signup() {
         0
     );
 }
+
+#[tokio::test]
+async fn reviewed_year_must_match_the_committing_transaction_for_rename_and_restore() {
+    let dir = short_data();
+    let (app, mut mail, _) = setup(&dir).await;
+    let finish = verified(&app, &mut mail, registration("anchor")).await;
+    json_req(&app, request("POST", FINISH), finish, 201).await;
+    let login = json_req(
+        &app,
+        request("POST", "auth/login"),
+        json!({"email":"anchor@dn7.cn","password":PASSWORD}),
+        200,
+    )
+    .await
+    .browser();
+    let path = "account/name";
+    for (version, action, name) in [(1, "rename", "harbor"), (2, "restore", "anchor")] {
+        let before = empty(&app, login.request("GET", path), 200).await.value;
+        let year = before["year"].as_i64().unwrap();
+        let body = |reviewed: Value| json!({"change":{"action":action,"name":name},"expected_year":reviewed,"current_password":PASSWORD});
+        for invalid in [Value::Null, json!(0), json!("2027")] {
+            json_req(&app, login.change("PUT", path, version), body(invalid), 400)
+                .await
+                .error("invalid_input");
+        }
+        for stale in [year - 1, year + 1] {
+            json_req(
+                &app,
+                login.change("PUT", path, version),
+                body(json!(stale)),
+                412,
+            )
+            .await
+            .error("name_year_changed");
+        }
+        let unchanged = empty(&app, login.request("GET", path), 200).await.value;
+        for key in ["name", "protected", "remaining", "year", "revision"] {
+            assert_eq!(unchanged[key], before[key]);
+        }
+        let updated = json_req(
+            &app,
+            login.change("PUT", path, version),
+            body(json!(year)),
+            200,
+        )
+        .await
+        .value;
+        assert_eq!(updated["name"], name);
+        assert_eq!(updated["remaining"], 0);
+        assert_eq!(updated["year"], year);
+    }
+}
