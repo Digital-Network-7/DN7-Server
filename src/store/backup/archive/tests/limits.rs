@@ -88,7 +88,8 @@ fn new_batches_split_before_staging_and_never_split_a_sealed_group() {
     let key = SecretKey::generate().unwrap();
     let mut received = 0;
     for i in 0..2 {
-        let c = Catalog::open(&cfg, &key).unwrap();
+        let c = Catalog::open(&cfg, &key)
+            .unwrap_or_else(|error| panic!("cannot open archive batch {}: {error:?}", i + 1));
         let job = c.begin(Kind::Metering, TIME + i).unwrap();
         if i == 0 {
             assert!(matches!(

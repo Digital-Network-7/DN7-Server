@@ -52,7 +52,17 @@ fn lock(dir: &Path) -> Result<File> {
     } else {
         private::write_new(&path)?
     };
-    file.try_lock().map_err(|_| Error::Busy)?;
+    let acquired = file.try_lock();
+    #[cfg(test)]
+    if let Err(reason) = &acquired {
+        match reason {
+            std::fs::TryLockError::WouldBlock => eprintln!("worker lock already held"),
+            std::fs::TryLockError::Error(error) => {
+                eprintln!("worker lock failed: {:?}", error.kind())
+            }
+        }
+    }
+    acquired.map_err(|_| Error::Busy)?;
     Ok(file)
 }
 

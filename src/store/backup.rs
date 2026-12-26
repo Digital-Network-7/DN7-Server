@@ -60,7 +60,11 @@ impl From<rusqlite::Error> for Error {
     fn from(value: rusqlite::Error) -> Self {
         use rusqlite::ErrorCode;
         match value.sqlite_error_code() {
-            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                #[cfg(test)]
+                eprintln!("backup SQLite contention: {:?}", value.sqlite_error_code());
+                Self::Busy
+            }
             Some(ErrorCode::DiskFull) => Self::Space,
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::Integrity,
             _ => Self::Storage,
