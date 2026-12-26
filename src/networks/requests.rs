@@ -114,6 +114,57 @@ pub(super) async fn list(
         .await
 }
 
+#[derive(Serialize)]
+pub(super) struct Candidates {
+    network_id: String,
+    revision: i64,
+    forwarding: bool,
+    items: Vec<Binding>,
+}
+
+// Start with the bounded live owner set. Each lookup seeks a primary key
+// independently of how many offline installations the owner requested.
+fn unrequested(tx: &Transaction<'_>, id: &str, controls: Vec<Binding>) -> Result<Vec<Binding>> {
+    let mut q =
+        tx.prepare_cached("SELECT 1 FROM network_requests WHERE network_id=? AND agent_id=?")?;
+    let mut eligible = Vec::new();
+    for b in controls {
+        if !q.exists(params![id, b.agent_id.to_string()])? {
+            eligible.push(b);
+        }
+    }
+    eligible.sort_by_cached_key(|b| b.agent_id.to_string());
+    Ok(eligible)
+}
+
+pub(super) async fn candidates(
+    App(state): App<State>,
+    session: Session,
+    Id(id): Id,
+) -> Result<Json<Candidates>> {
+    session
+        .coordinated(&state, move |tx, user, _, now, registry| {
+            time::issue(tx, now)?;
+            let uid = &user.id;
+            let network = owned(tx, uid, &id)?;
+            let revision = current(tx, uid)?;
+            // Availability helps the picker only. The write repeats ownership,
+            // version, partition, route and membership checks at commit.
+            let items = if network.state == Status::Eligible && !network.disabled {
+                unrequested(tx, &id, registry.agents.owned_online(tx, uid)?)?
+            } else {
+                Vec::new()
+            };
+            Ok(Json(Candidates {
+                network_id: id,
+                revision,
+                items,
+                forwarding: false,
+            }))
+        })
+        .await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Change {
@@ -246,6 +297,29 @@ mod tests {
             Err(Error::NotFound)
         ));
         ids.sort();
+        let binding = |agent_id: &str| Binding {
+            device_id: Uuid::new_v4().to_string().parse().unwrap(),
+            agent_id: agent_id.parse().unwrap(),
+        };
+        let a = binding(&Uuid::new_v4().to_string());
+        let b = binding(&Uuid::new_v4().to_string());
+        let mut expected = vec![a, b];
+        expected.sort_by_key(|v| v.agent_id.to_string());
+        assert_eq!(
+            unrequested(
+                &tx,
+                &network,
+                vec![
+                    binding(&ids[128]),
+                    b,
+                    binding(&ids[64]),
+                    binding(&ids[0]),
+                    a
+                ]
+            )
+            .unwrap(),
+            expected
+        );
         let mut cursor = String::new();
         for batch in ids.chunks(PAGE) {
             let got = page(&tx, "one", network.clone(), &cursor).unwrap();

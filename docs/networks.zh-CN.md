@@ -32,6 +32,7 @@ Free 可保留一个中国大陆私网。Pro 和 Ultra 在两区合计可用两�
 同一浏览器会话使用 `/api/v1/networks/{id}/requests`。服务校验请求来源和私网归属。更换安装凭据后，新安装不会继承原申请。
 
 - GET 返回 `network_id`、清单版本 `revision`、`forwarding: false`、`items` 和 `next`。各项含 `device_id`、`agent_id`、`device_name`、`requested_at` 和 `delivery`。按 Agent ID 升序，每页最多 64 条。用 `?after=<next>` 继续，到 null 结束。读取期间清单版本变化时从头刷新。分页大小不限制成员数。
+- `GET /api/v1/networks/{id}/requests/candidates` 返回 `network_id`、`revision`、`forwarding: false` 和按 Agent ID 升序排列的 `items`。每项仅含 `device_id` 和 `agent_id`。只核对当前用户在线且尚未向此私网提交申请的安装，查询受 128 个在线连接的上限约束。冻结时结果为空。跨页选设备时需与当前待命证明取交集，仍由写入接口逐项核验。旧服务不支持此查询时保留撤回入口，避免仅依据当前页推荐设备。
 - PUT 需携带 CSRF、清单版本和 `{"device_id":"<uuid>","agent_id":"<uuid>","requested":true,"confirm":true}`。撤回时将 `requested` 设为 false。返回两个设备标识、`network_id`、`requested`、更新后的 `revision` 和 `forwarding: false`。携带当前版本重复提交相同意图不会再次变更。新增申请要求所属设备已配对、待命验证完成，且由 Server 选定具备独立私网控制通道的同区节点。冻结时返回 409，分区冲突返回 403，缺少可用路由返回 503。冻结或离线期间仍可撤回。
 - `unassigned` 表示没有对应节点，`pending` 表示等待当前版本的回执，`acknowledged` 表示节点已确认失效通知。回执不能证明当前在线或设备获准加入。删除和移除后，未确认的撤销通知会继续保留至收到匹配回执。
 

@@ -206,6 +206,20 @@ impl Registry {
         (control.binding == binding && self.current(control)).then_some(reports)
     }
 
+    // Reuse the same bounded owner/installation checks as ?online=1.
+    // No caller outside Agent can obtain the global set of controls.
+    pub(crate) fn owned_online(
+        &mut self,
+        tx: &Transaction<'_>,
+        owner: &str,
+    ) -> Result<Vec<Binding>> {
+        Ok(storage::online(tx, owner, &self.online_bindings())?
+            .items
+            .into_iter()
+            .map(|(binding, _)| binding)
+            .collect())
+    }
+
     pub(super) fn online_bindings(&mut self) -> Vec<Binding> {
         let now = Instant::now();
         self.live

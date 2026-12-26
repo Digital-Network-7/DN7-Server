@@ -180,6 +180,12 @@ async fn owner_intent_requires_ready_device_and_pinned_receipts_never_grant_memb
     .value;
     let network = &new["items"][0]["id"];
     let path = format!("networks/{}/requests", network.as_str().unwrap());
+    let lookup = format!("{path}/candidates");
+    empty(&rig.app, other.request("GET", &lookup), 404).await;
+    assert_eq!(
+        read_page(rig, &lookup).await,
+        json!({"network_id":network,"revision":2,"forwarding":false,"items":[]})
+    );
     let mut input = binding.clone();
     input["requested"] = json!(true);
     input["confirm"] = json!(true);
@@ -189,6 +195,10 @@ async fn owner_intent_requires_ready_device_and_pinned_receipts_never_grant_memb
     let (mut agent, control) = rig.connect(0, &binding, false).await;
     let mut relay = f.standby.open().await;
     establish(&mut agent, &mut relay, &control, 1).await;
+    assert_eq!(
+        read_page(rig, &lookup).await,
+        json!({"network_id":network,"revision":2,"forwarding":false,"items":[binding]})
+    );
     for (name, value, status) in [
         ("confirm", json!(false), 400),
         ("device_id", json!(Uuid::new_v4()), 404),
@@ -202,6 +212,10 @@ async fn owner_intent_requires_ready_device_and_pinned_receipts_never_grant_memb
     apply(rig, &path, &input, 1, 412).await;
     let updated = apply(rig, &path, &input, 2, 200).await;
     assert_eq!(updated["revision"], 3);
+    assert_eq!(
+        read_page(rig, &lookup).await,
+        json!({"network_id":network,"revision":3,"forwarding":false,"items":[]})
+    );
     assert_eq!(updated["forwarding"], false);
     assert_eq!(updated, apply(rig, &path, &input, 3, 200).await);
     let mut attempt = receive_notice(s).await;
@@ -246,6 +260,10 @@ async fn owner_intent_requires_ready_device_and_pinned_receipts_never_grant_memb
     input["requested"] = json!(false);
     let removal = apply(rig, &path, &input, 3, 200).await;
     assert_eq!(removal["revision"], 4);
+    assert_eq!(
+        read_page(rig, &lookup).await,
+        json!({"network_id":network,"revision":4,"forwarding":false,"items":[binding]})
+    );
     reply(&mut replay, replayed).await;
     let last = receive_notice(&mut replay).await;
     assert_eq!(last.change.unwrap().action, Action::Withdraw);

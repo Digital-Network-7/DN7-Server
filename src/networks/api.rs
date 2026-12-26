@@ -22,6 +22,10 @@ pub(crate) fn routes() -> Router<State> {
             "/api/v1/networks/{id}/requests",
             get(requests::list).put(requests::set),
         )
+        .route(
+            "/api/v1/networks/{id}/requests/candidates",
+            get(requests::candidates),
+        )
 }
 
 #[derive(Serialize)]
