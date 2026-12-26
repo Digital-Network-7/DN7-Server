@@ -89,6 +89,45 @@ async fn response(mut s: UnixStream, request: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn local_status_survives_descriptor_pressure() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = Directory::new();
+    let uid = dir.0.metadata().unwrap().uid();
+    // Only the child is limited. Its listening socket and runtime use some
+    // of the 16 descriptors, so the 16-client semaphore cannot mask EMFILE.
+    let mut daemon = Command::new("/bin/sh")
+        .args(["-c", r#"ulimit -n 16 || exit 1; exec "$@""#, "dn7-test"])
+        .arg(env!("CARGO_BIN_EXE_dn7-credentiald"))
+        .arg(dir.0.join("s"))
+        .arg(uid.to_string())
+        .kill_on_drop(true)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut notices = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        clients.push(dir.connect(&mut daemon).await);
+    }
+    let warning = timeout(LIMIT, notices.next_line()).await.unwrap().unwrap();
+    assert_eq!(
+        warning.as_deref(),
+        Some("dn7-credentiald: listener retry scheduled")
+    );
+    drop(clients);
+    assert_eq!(
+        response(dir.connect(&mut daemon).await, b"STATUS\n").await,
+        b"LOCKED\n"
+    );
+    let recovery = timeout(LIMIT, notices.next_line()).await.unwrap().unwrap();
+    assert_eq!(
+        recovery.as_deref(),
+        Some("dn7-credentiald: listener recovered")
+    );
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn authorized_status_only_and_bounded_wait() {
     let dir = Directory::new();
     let uid = dir.0.metadata().unwrap().uid();

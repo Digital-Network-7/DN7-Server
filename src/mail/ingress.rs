@@ -57,6 +57,8 @@ impl Service {
         Ok(service)
     }
     pub(crate) async fn run(self, db: Store) -> io::Result<()> {
+        let mut incoming =
+            crate::accept::Accept::new(dn7_policy::accept::Backoff::local(), "dn7-server: mail");
         let mut workers = JoinSet::new();
         let mut tick = interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -71,7 +73,7 @@ impl Service {
                 Some(completed) = workers.join_next() => {
                     completed.map_err(|_| io::Error::other("mail worker failed"))?;
                 }
-                conn = self.socket.accept(), if workers.len() < 2 => {
+                conn = incoming.next(|| self.socket.accept()), if workers.len() < 2 => {
                     let (stream, _) = conn?;
                     if stream.peer_cred().is_ok_and(|c| c.uid() == self.uid) {
                         workers.spawn(handle(stream,db.clone(),self.keys.clone(),self.epoch));

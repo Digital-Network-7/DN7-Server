@@ -9,6 +9,20 @@ use tokio::{
 };
 
 const SEARCH: &str = "mail/search";
+
+#[tokio::test(flavor = "current_thread")]
+async fn local_mail_survives_descriptor_pressure() {
+    if !transport::limited_child("enrollment::mail::local_mail_survives_descriptor_pressure") {
+        return;
+    }
+    let lab = Lab::new().await;
+    let path = lab.root.0.join("inbound.sock");
+    let pending = std::os::unix::net::UnixStream::connect(path).unwrap();
+    transport::exhaust_descriptors().await;
+    drop(pending);
+    assert_eq!(ingress(&lab, json!({})).await["status"], "invalid");
+}
+
 async fn active(lab: &Lab, b: &Browser) -> Value {
     timeout(Duration::from_secs(6), async {
         loop {

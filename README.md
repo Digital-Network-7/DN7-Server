@@ -53,6 +53,8 @@ cargo run --frozen -- --data-dir .local --origin http://localhost:5173
 
 Each bound TCP control listener handles transient `accept` failures independently. Only new accepts pause. Existing connections, authorization deadlines and shutdown stay active. Check descriptor and memory usage when `listener retry scheduled` recurs. Each listener reports at most once every 15 seconds and logs `listener recovered` after its next successful accept. Delays start at 10 ms for connection errors or 100 ms for resource pressure, doubling up to one second. A hard error or another failure after 40 waits or 30 seconds of consecutive failures still stops the service. HTTP and one-shot Relay verification use their own error handling.
 
+The private mailbox and `dn7-credentiald` Unix sockets use the same limits for local accept errors. They retain peer UID checks, request deadlines and client limits. A bind failure, stale socket or failed credential query still requires attention.
+
 [Browser API and errors](docs/api.md) · [Terminal control](docs/terminals.md) · [File authorization](docs/transfers.md) · [Agent pairing](docs/agents.md) · [Agent standby](docs/routes.md) · [Operator access](docs/admin.md) · [Personal membership](docs/membership.md) · [Relay metering](docs/metering.md) · [Physical node budget](docs/node-budget.md) · [Database migrations](migrations/) · [Process tests](tests/process.rs)
 
 The [Admin console](https://github.com/Digital-Network-7/DN7-Admin) uses a separately provisioned operator identity, a dedicated HTTPS origin and a separate listener. It is disabled unless `--admin-dir` is set. The public browser router has no operator actions.

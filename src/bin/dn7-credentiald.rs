@@ -2,6 +2,8 @@
 //! Run `dn7-credentiald ABSOLUTE_SOCKET_PATH ALLOWED_UID [TRUSTED_GID]`.
 //! Use a dedicated daemon-owned directory (0700, or 0710 with TRUSTED_GID).
 //! A supervisor must check and remove any stale socket before restarting.
+#[path = "../accept.rs"]
+mod accept;
 use std::{
     env, fs, io,
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
@@ -95,9 +97,11 @@ async fn run() -> io::Result<()> {
         _ => return Err(invalid()),
     };
     let listener = bind(Path::new(path), group)?;
+    let mut incoming =
+        accept::Accept::new(dn7_policy::accept::Backoff::local(), "dn7-credentiald:");
     loop {
         let permit = CAPACITY.acquire().await.expect("permanent semaphore");
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = incoming.next(|| listener.accept()).await?;
         if stream
             .peer_cred()
             .is_ok_and(|credentials| credentials.uid() == uid)
