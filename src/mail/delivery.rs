@@ -180,6 +180,16 @@ pub(super) fn context(id: &str, part: i64) -> String {
     format!("dn7:mail:text:v1:{id}:{part}")
 }
 
+// Browsers also trim a byte-order mark, unlike Rust's Unicode White_Space.
+// Validate the original first so controls cannot disappear during trimming.
+// Historical delivery hashes continue to bind the unmodified message.
+fn mail_label(input: &str, min: usize, max: usize) -> Result<String> {
+    let label = validation::label(input, min, max)?;
+    Ok(label
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .to_owned())
+}
+
 // Keep parsing, decoding, hashing and sealing off the SQLite writer.
 pub(super) fn prepare(keys: &Keys, id: &str, msg: Message) -> Result<Sealed> {
     let id = canonical_id(id)?;
@@ -194,7 +204,7 @@ pub(super) fn prepare(keys: &Keys, id: &str, msg: Message) -> Result<Sealed> {
     {
         return Err(Error::InvalidInput);
     }
-    let subject = validation::label(&msg.subject, 0, 512)?;
+    let subject = mail_label(&msg.subject, 0, 512)?;
     let raw = Zeroizing::new(serde_json::to_vec(&msg).map_err(|_| Error::InvalidInput)?);
     let hash = digest::digest(&SHA256, &raw);
     drop(raw);
@@ -214,8 +224,8 @@ pub(super) fn prepare(keys: &Keys, id: &str, msg: Message) -> Result<Sealed> {
     }
     let mut attachments = Vec::with_capacity(msg.attachments.len());
     for (part, item) in msg.attachments.into_iter().enumerate() {
-        let filename = validation::label(&item.filename, 1, 180)?;
-        if filename.contains(['/', '\\']) || matches!(filename.as_str(), "." | "..") {
+        let filename = mail_label(&item.filename, 1, 180)?;
+        if filename.contains(['/', '\\']) || matches!(item.filename.trim(), "." | "..") {
             return Err(Error::InvalidInput);
         }
         let bytes = Zeroizing::new(
@@ -285,6 +295,16 @@ pub(super) fn deliver(
         } else {
             Receipt::Conflict
         });
+    }
+    // A pre-upgrade retry can name an attachment whose original spelling
+    // would now collapse to an empty name or dot. It may only acknowledge
+    // the exact stored digest above, never create a new item.
+    if msg
+        .attachments
+        .iter()
+        .any(|(name, _, _)| matches!(name.as_str(), "" | "." | ".."))
+    {
+        return Ok(Receipt::Invalid);
     }
     if !valid {
         return Ok(Receipt::Expired);

@@ -490,3 +490,46 @@ async fn locking_the_inbox_cancels_pending_removal_without_ending_the_login() {
     .await;
     empty(&lab.app, b.request("GET", &path), 200).await;
 }
+
+#[tokio::test]
+async fn mail_boundary_bom_is_removed_before_indexing_quota_and_attachment_checks() {
+    let mut lab = Lab::new().await;
+    let owner = lab.register("bom").await;
+    lab.activate(&owner).await;
+    active(&lab, &owner).await;
+    let id = Uuid::new_v4().to_string();
+    let grant = ingress(&lab, receipt(&id, "bom")).await;
+    let mut payload = delivery(&id, &grant["lease"]);
+    payload["message"]["subject"] = json!(" \u{feff} \u{3000}告\u{feff}警\u{a0}\u{feff}");
+    payload["message"]["attachments"][0]["filename"] = json!("\u{feff}  1.log\u{feff}\u{3000}");
+    for _ in 0..2 {
+        assert_eq!(ingress(&lab, payload.clone()).await["status"], "stored");
+    }
+    let path = format!("mail/messages/{id}");
+    let data = empty(&lab.app, owner.request("GET", &path), 200)
+        .await
+        .value;
+    assert_eq!(data["message"]["subject"], "告\u{feff}警");
+    assert_eq!(data["attachments"][0]["filename"], "1.log");
+    let size =
+        "alerts@example.invalid告\u{feff}警1.log".len() + 10 + data["text"].as_str().unwrap().len();
+    assert_eq!(data["message"]["size"], size);
+    assert_eq!(active(&lab, &owner).await["used_bytes"], size);
+    payload["message"]["subject"] = json!("告\u{feff}警");
+    assert_eq!(ingress(&lab, payload).await["status"], "conflict");
+    let id = Uuid::new_v4().to_string();
+    let grant = ingress(&lab, receipt(&id, "bom")).await;
+    let mut payload = delivery(&id, &grant["lease"]);
+    for label in [
+        "\u{feff} ",
+        "\u{feff}.",
+        "..\u{feff}",
+        "\u{feff} /\u{feff}",
+        "\tname",
+        "abc\u{202e}txt",
+    ] {
+        payload["message"]["attachments"][0]["filename"] = json!(label);
+        assert_eq!(ingress(&lab, payload.clone()).await["status"], "invalid");
+    }
+    assert_eq!(active(&lab, &owner).await["used_bytes"], size);
+}
