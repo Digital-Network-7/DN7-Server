@@ -14,7 +14,9 @@ const HOLD: i64 = 30 * 86_400;
 const MAX_REV: i64 = 9_007_199_254_740_991;
 
 pub(crate) fn routes() -> Router<State> {
-    Router::new().route("/api/v1/account/name", get(profile).put(update))
+    Router::new()
+        .route("/api/v1/account/name", get(profile).put(update))
+        .route("/api/v1/account/name/dismiss", axum::routing::post(dismiss))
 }
 
 pub(super) fn normalize(value: &str) -> Result<String> {
@@ -68,6 +70,7 @@ struct Profile {
     remaining: u8,
     next_reset_at: i64,
     observed_at: i64,
+    suggest_name: bool,
     protected: Option<Protected>,
 }
 
@@ -125,6 +128,9 @@ pub(super) fn register(
     if n != 1 {
         return Err(Error::OperationConflict);
     }
+    if mini.is_some() {
+        tx.execute("INSERT INTO username_prompts VALUES(?)", [id])?;
+    }
     tx.execute(
         "INSERT INTO address_claims VALUES(?,?,1,NULL,0)",
         params![name, id],
@@ -176,6 +182,9 @@ fn read(tx: &Transaction<'_>, owner: &str, now: i64) -> Result<Profile> {
         remaining: u8::from(spent.is_none_or(|v| v < year)),
         next_reset_at,
         observed_at: now,
+        suggest_name: tx
+            .prepare("SELECT 1 FROM username_prompts WHERE owner_id=?")?
+            .exists([owner])?,
         protected,
     })
 }
@@ -263,6 +272,7 @@ fn apply(
         "UPDATE address_profiles SET spent_year=?,revision=revision+1 WHERE owner_id=?",
         params![prior.year, owner],
     )?;
+    tx.execute("DELETE FROM username_prompts WHERE owner_id=?", [owner])?;
     // Fence in-flight password checks, including a complete A -> B -> A cycle.
     if tx.execute(
         "UPDATE accounts SET email=?1||'@dn7.cn',login_epoch=login_epoch+1
@@ -289,6 +299,28 @@ async fn profile(App(state): App<State>, session: Session) -> Result<Json<Profil
     session
         .coordinated(&state, |tx, user, _, now, _| {
             expire(tx, now)?;
+            read(tx, &user.id, now).map(Json)
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Skip {}
+
+async fn dismiss(
+    App(state): App<State>,
+    session: Session,
+    Revision(version): Revision,
+    Payload(_): Payload<Skip>,
+) -> Result<Json<Profile>> {
+    session
+        .coordinated(&state, move |tx, user, _, now, _| {
+            expire(tx, now)?;
+            if read(tx, &user.id, now)?.revision != version {
+                return Err(Error::VersionConflict);
+            }
+            tx.execute("DELETE FROM username_prompts WHERE owner_id=?", [&user.id])?;
             read(tx, &user.id, now).map(Json)
         })
         .await

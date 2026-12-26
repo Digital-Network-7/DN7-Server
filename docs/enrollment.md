@@ -26,7 +26,8 @@ Use the origin, session and error controls in the [browser API](api.md). Paths a
 
 Use 3–32 ASCII letters, digits, dots, underscores or hyphens. Start and end with a letter or digit. Consecutive dots and reserved names are rejected. The service normalizes ASCII case and supplies the fixed `@dn7.cn` suffix.
 
-- `GET /account/name` returns `{name,revision,year,remaining,next_reset_at,observed_at,protected}`. Times use UTC seconds. A protected name is null or `{name,expires_at,can_restore}`.
+- `GET /account/name` returns `{name,revision,year,remaining,next_reset_at,observed_at,suggest_name,protected}`. Times use UTC seconds. A protected name is null or `{name,expires_at,can_restore}`.
+- For an automatically assigned name, the Web App may offer a change on first entry. To skip, send an empty JSON object to `POST /account/name/dismiss` with the CSRF token and quoted revision. This records the choice without spending the allowance or changing address ownership.
 - `PUT /account/name` needs the session CSRF token, a quoted revision in `If-Match`, and `{current_password,change}`. For a rename use `{action:"rename",name}`. To release an earlier protected name, ask for confirmation and include its exact value in `change.release`. To return to it use `{action:"restore",name}`.
 - One rename is available per calendar year starting January 1 at 00:00 in Beijing. Unused changes do not accumulate. The previous name is protected for exactly 30 days, with a single return. A return consumes the current year's allowance, including after New Year. No repeated swap is allowed.
 - Before changes, warn about external systems still using an old address. Only the current address can sign in. No personal mail is forwarded during the protection period. Old mail and assets follow the permanent ID. On a stale revision (412), expired proof (400), conflict (409), or uncertain response, read the profile again before acting. Never silently confirm release of a different name.

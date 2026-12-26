@@ -26,7 +26,8 @@
 
 使用 3–32 位英文字母、数字、点、下划线和连字符，首尾为字母或数字，不能连续使用点或选择系统保留名。服务端转小写并添加固定后缀 `@dn7.cn`。
 
-- `GET /account/name` 返回 `{name,revision,year,remaining,next_reset_at,observed_at,protected}`。时间为 UTC 整秒。保护记录为空或 `{name,expires_at,can_restore}`。
+- `GET /account/name` 返回 `{name,revision,year,remaining,next_reset_at,observed_at,suggest_name,protected}`。时间为 UTC 整秒。保护记录为空或 `{name,expires_at,can_restore}`。
+- 当 `suggest_name` 为真时，首次进入 WebApp 可改名或跳过。跳过时向 `POST /account/name/dismiss` 发送空 JSON 对象、CSRF 令牌和带引号的版本号。重复跳过不扣次数，也不改变地址归属。
 - `PUT /account/name` 需要会话 CSRF 令牌、带引号的版本头 `If-Match` 和请求体 `{current_password,change}`。改名提交 `{action:"rename",name}`，若需提前释放更早的旧名，提示用户确认并在 `change.release` 中提交确切旧名。换回提交 `{action:"restore",name}`。
 - 北京时间每年 1 月 1 日零点获得一次改名机会，不累积。旧名保护 30 × 24 小时，期间可换回一次。换回后当年不能再改，跨年换回占用新年度机会，不可循环换回。
 - 提交前提醒迁移外部绑定。仅当前地址可用于登录，保护期内不转发个人信件，历史邮件和资产随 UID 保留。遇到版本过期、冲突、凭证失效或响应不明，重新读取资料再操作，不得静默确认释放其他名称。

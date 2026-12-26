@@ -225,6 +225,21 @@ async fn mini_uses_a_verified_subject_and_a_random_short_name() {
     assert!(mail.try_recv().is_err());
     let mini = json_req(&app, request("POST", login), code("login"), 200).await;
     assert_eq!(mini.value["user"]["email"], reply.value["email"]);
+    let browser = mini.browser();
+    let profile = empty(&app, browser.request("GET", "account/name"), 200).await;
+    assert_eq!(profile.value["suggest_name"], true);
+    for _ in 0..2 {
+        let skipped = json_req(
+            &app,
+            browser.change("POST", "account/name/dismiss", 1),
+            json!({}),
+            200,
+        )
+        .await;
+        assert_eq!(skipped.value["suggest_name"], false);
+        assert_eq!(skipped.value["remaining"], 1);
+        assert_eq!(skipped.value["revision"], 1);
+    }
     let change =
         json!({"change":{"action":"rename","name":"frommini"},"current_password":PASSWORD});
     json_req(
