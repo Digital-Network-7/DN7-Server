@@ -1,20 +1,75 @@
 //! Encrypted snapshot plus incremental archive from actual ledger operations.
 use super::*;
 use crate::store::clock::Reading;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
-    Settled,
+    Settled(u64),
     InFlight,
     Uncertain,
     Conflicting,
 }
 
+// The portable Rust test remains self-contained. The full CI rehearsal
+// additionally checks the operator's Python reader against real writer rows.
+fn check_age_report(state: State, path: &std::path::Path) {
+    if std::env::var_os("DN7_TEST_RETENTION_REPORT").is_none() {
+        return;
+    }
+    let file = path.join("control.sqlite3");
+    let before = std::fs::read(&file).unwrap();
+    let report = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/report-metering-retention.py"
+            ),
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        report.status.success(),
+        "retention rehearsal failed for {state:?}"
+    );
+    assert!(report.stderr.is_empty());
+    let view: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    let reason = match state {
+        // The original fixture closes the control one second after the
+        // last checkpoint. No time may be inferred until another tick.
+        State::Settled(0) => "time_unproven",
+        State::Settled(60) => "within_window",
+        State::Settled(_) => "age_met_only",
+        State::InFlight => "unsettled",
+        State::Uncertain => "unknown_writes",
+        State::Conflicting => "conflict_or_orphaned",
+    };
+    for (label, count) in [("receipts", 2), ("renewals", 1)] {
+        assert_eq!(view[label]["total"], count);
+        assert_eq!(
+            view[label][reason], count,
+            "classification for {state:?}: {view}"
+        );
+        assert_eq!(
+            view[label]["age_met_only"],
+            if reason == "age_met_only" { count } else { 0 }
+        );
+    }
+    assert_eq!(view["automatic_deletion"], false);
+    assert_eq!(view["archive_coverage_checked"], false);
+    assert_eq!(std::fs::read_dir(path).unwrap().count(), 1);
+    assert_eq!(before, std::fs::read(file).unwrap());
+}
+
 #[test]
 fn restored_ledger_preserves_replay_proofs_reservations_and_closed_generations() {
     for state in [
-        State::Settled,
+        State::Settled(0),
+        State::Settled(60),
+        State::Settled(260_040),
         State::InFlight,
         State::Uncertain,
         State::Conflicting,
@@ -26,11 +81,12 @@ fn restored_ledger_preserves_replay_proofs_reservations_and_closed_generations()
                 tx.execute("INSERT INTO accounts(id,email,password_hash,created_at) VALUES(?,'restore@example.invalid','test',0)", [owner.to_string()]).unwrap();
                 let b = spec(owner);
                 let a = request(peer());
-                Clock::start(
+                let start = Instant::now();
+                let mut clock = Clock::start(
                     &tx,
                     Reading {
                         wall: MONTH,
-                        mono: Instant::now(),
+                        mono: start,
                     },
                 )
                 .unwrap();
@@ -49,11 +105,22 @@ fn restored_ledger_preserves_replay_proofs_reservations_and_closed_generations()
                 ledger.report(last).unwrap();
                 ledger.report(old).unwrap();
                 match state {
-                    State::Settled => {
+                    State::Settled(seconds) => {
                         let proof = returned(&g, 1, 7, 6);
                         ledger.settle(proof).unwrap();
                         ledger.settle(proof).unwrap();
                         disconnect(&tx, a.control, MONTH + 1).unwrap();
+                        for t in (60..=seconds).step_by(60) {
+                            clock
+                                .tick(
+                                    &tx,
+                                    Reading {
+                                        wall: MONTH + t as i64,
+                                        mono: start + Duration::from_secs(t),
+                                    },
+                                )
+                                .unwrap();
+                        }
                     }
                     State::Conflicting => assert_eq!(
                         ledger.report(report(&g, &a, 1, 3, 3, false)),
@@ -77,11 +144,16 @@ fn restored_ledger_preserves_replay_proofs_reservations_and_closed_generations()
                 );
                 assert_eq!(
                     before.reserved,
-                    if state == State::Settled { 0 } else { 587 }
+                    if matches!(state, State::Settled(_)) {
+                        0
+                    } else {
+                        587
+                    }
                 );
                 tx.commit().unwrap();
                 (b, a, g, key, renewed.expires_at.unix_millis(), before, last)
             },
+            |stopped| check_age_report(state, stopped),
             |(b, a, g, key, expires, before, last), db, rows| {
                 let tx = db.transaction().unwrap();
                 assert_eq!(totals(&tx, &b), before);

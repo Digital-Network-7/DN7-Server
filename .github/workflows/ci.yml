@@ -76,7 +76,8 @@ jobs:
         run: |
           set -eu
           cargo clippy --features backup --all-targets --frozen -- -D warnings
-          cargo test --features backup --lib --frozen
+          python3 -B scripts/test-metering-retention.py
+          DN7_TEST_RETENTION_REPORT=1 cargo test --features backup --lib --frozen
           cargo build --frozen --bin dn7-server
           cargo build --features backup --bin dn7-backup --frozen
           python3 -B scripts/test-backup.py --bin-dir target/debug

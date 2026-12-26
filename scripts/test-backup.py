@@ -220,6 +220,17 @@ def exercise(root, binaries):
     require(checkpoint.read_bytes() == original, "no overwrite of index")
     new_copy = root / "metering-snapshot"
     restore(live, new_copy)
+    tool = Path(__file__).with_name("report-metering-retention.py")
+    before_report = fixture["snapshot"](new_copy)
+    run = subprocess.run([sys.executable, "-I", "-B", tool, new_copy / "control.sqlite3"],
+                         stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+    require(run.returncode == 0 and not run.stderr, "retention report on actual full restore")
+    result = json.loads(run.stdout)
+    for kind, total in zip(("receipts", "renewals"), counts[:2]):
+        require(result[kind]["total"] == result[kind]["unsettled"] == total, "outstanding details")
+    require(not result["archive_coverage_checked"] and not result["automatic_deletion"]
+            and before_report == fixture["snapshot"](new_copy), "read-only age report")
+    print("Passed read-only retention scan on a closed restored metering ledger.")
     pieces = impaired / "incremental"
     pieces.mkdir(mode=0o700)
     for item in reversed(batches):

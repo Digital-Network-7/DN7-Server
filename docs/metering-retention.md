@@ -58,6 +58,28 @@ The 16-byte `source_id` in `meter_archive_source` identifies a database and cont
 
 The capacity script separately advances the boundary once per short-task group. With event IDs starting at 1, the seal table took 4, 16 and 112 KiB for 1, 365 and 4,096 seals. These totals are separate from the table above. Larger IDs and page fill can change them. The number of seals depends on nonempty closures, including recovery after interruptions.
 
+## Read-only retention report
+
+Run the [age scan](../scripts/report-metering-retention.py) on a **closed, isolated schema 31 full restore** before starting Server. It scans all rows and checks schema history, integrity, final receipts and monthly reservations. Use the canonical absolute path of a private directory containing only the restored `control.sqlite3`. The command rejects links, sidecars and WAL format. A failed check returns an error instead of partial counts. Run it away from the live database.
+
+```sh
+python3 -B scripts/report-metering-retention.py "$RESTORED_DIRECTORY/control.sqlite3" --hours 72
+```
+
+The minimum is 72 hours and can only increase. `receipts` and `renewals` count actual detail rows. For each stream the following groups add up to `total`.
+
+| Group | Why a row belongs here |
+| --- | --- |
+| `conflict_or_orphaned`, `unknown_writes`, `unsettled` | A dispute, unresolved delivery or incomplete settlement still applies. |
+| `control_open` | The original control can still present a receipt. |
+| `time_unproven` | The restored clock cannot yet establish age. A close just after the last persisted clock reading can produce this result. |
+| `within_window` | At least one clock falls short of the required interval. |
+| `age_met_only` | Both recorded clocks meet the age window plus the 60-second checkpoint margin and any remaining lease or cooldown. |
+
+A result of `age_met_only` is useful for sizing. It cannot authorize deletion. `archive_coverage_checked` and `automatic_deletion` stay false. A [separate index check](backup.md#verify-a-complete-indexed-metering-prefix) verifies only the chosen prefix. Comparing totals alone cannot link these rows to individual verified batches.
+
+Run `python3 -B scripts/test-metering-retention.py` for synthetic snapshots. Use `DN7_TEST_RETENTION_REPORT=1 cargo test --frozen --features backup --lib restored_ledger_preserves` for the Rust writer and Python report on restored data. Both need Python 3.9+ with SQLite support for the migrations and JSON functions under `trusted_schema=OFF`.
+
 ## Future retention requirements
 
 Keep one year of daily totals by default and monthly totals permanently. Retain task and allocation bindings, final reports, file limits, withdrawals, return proofs and cooldowns.

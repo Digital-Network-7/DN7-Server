@@ -58,6 +58,28 @@
 
 容量脚本用短任务样本逐组推进水位，单独测量封组表。事件号从 1 开始，1、365、4,096 条标识分别占 4、16、112 KiB。该开销未计入上表。较大的事件号和页填充率会影响结果。实际封组次数取决于有新增事件的封闭操作，包括中断后的恢复。
 
+## 只读保留统计
+
+在隔离还原的第 31 版全库快照上运行[统计脚本](../scripts/report-metering-retention.py)，此时不要启动 Server。脚本扫描全库，核对迁移历史、完整性、终态回执和月度预留。使用规范绝对路径，私有目录内只能有还原出的 `control.sqlite3`。拒绝链接、旁文件和 WAL 格式，检查失败时不给出部分统计。不要在业务库上执行。
+
+```sh
+python3 -B scripts/report-metering-retention.py "$RESTORED_DIRECTORY/control.sqlite3" --hours 72
+```
+
+保留时间最少 72 小时，只能延长。回执 `receipts` 和续租 `renewals` 分别统计实际明细行数，下列分类互斥，合计为各自的 `total`。
+
+| 分类 | 依据 |
+| --- | --- |
+| `conflict_or_orphaned`、`unknown_writes`、`unsettled` | 争议或孤立份额、未知写入、其他尚未完成结算的份额。 |
+| `control_open` | 原控制连接尚未永久关闭。 |
+| `time_unproven` | 快照的计时证据不足。控制连接在最近一次计时落盘之后关闭也属于这一类。 |
+| `within_window` | 可信 UTC 和累计经过时间至少有一项未满期。 |
+| `age_met_only` | 两项计时都已满足保留期、额外 60 秒检查点余量及延后的租约或冷却期。 |
+
+`age_met_only` 仅供估算容量，不授权删除。`archive_coverage_checked` 和 `automatic_deletion` 始终为 false。[独立索引核验](backup.zh-CN.md#按独立索引核验计量归档)仅证明所选范围内的批次连续。总数相等也无法证明每一条明细已被对应的有效批次收录。
+
+运行 `python3 -B scripts/test-metering-retention.py` 验证合成快照。运行 `DN7_TEST_RETENTION_REPORT=1 cargo test --frozen --features backup --lib restored_ledger_preserves` 检查 Rust 实际记账、还原和 Python 统计。需要 Python 3.9 以上版本，其 SQLite 须能执行全部迁移，并支持在 `trusted_schema=OFF` 下使用 JSON 函数。
+
 ## 将来启用保留策略的条件
 
 每日汇总建议保留一年，月账长期保留。持续保留任务与份额绑定、最终报告、文件上限、撤回痕迹、归还凭据及冷却时间。

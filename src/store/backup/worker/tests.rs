@@ -286,6 +286,7 @@ fn malformed_config_mixed_targets_and_unknown_commands_never_create_work() {
 // the ledger tests construct and evaluate business data.
 pub(crate) fn rehearse_ledger<T>(
     write: impl FnOnce(&mut Connection) -> T,
+    inspect_stopped: impl FnOnce(&std::path::Path),
     check: impl FnOnce(T, &mut Connection, &[Value]),
 ) {
     let tmp = Temp::new();
@@ -311,6 +312,7 @@ pub(crate) fn rehearse_ledger<T>(
         let target = Destination::new(&cfg, &records).unwrap();
         restore(&c, false, archive, target).unwrap();
     }
+    inspect_stopped(&recovered);
     let rows = fs::read_to_string(records.join("metering.jsonl"))
         .unwrap()
         .lines()
