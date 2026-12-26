@@ -268,14 +268,8 @@ async fn clients_receive_independent_network_rates_and_conservative_live_percent
     }
     // Optional handoff for the eight-project verifier. Only disposable owner
     // responses are written, never headers, credentials or live samples.
-    if let Some(output) = std::env::var_os("DN7_TEST_MONITOR_FIXTURE") {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(output)
-            .unwrap();
-        serde_json::to_writer(file, &json!({"devices":devices,"reports":reports})).unwrap();
-    }
+    export_fixture(
+        "DN7_TEST_MONITOR_FIXTURE",
+        &json!({"devices":devices,"reports":reports}),
+    );
 }

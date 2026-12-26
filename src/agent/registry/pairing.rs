@@ -232,12 +232,10 @@ impl Registry {
             return Ok(denied());
         };
         let replacement = candidate.replace;
-        if let Some(old) = replacement {
-            if !storage::owns(tx, login.account, old)? {
-                return Ok(denied());
-            }
-        } else if !storage::available(tx, login.account)? {
-            return Ok(Body::OwnerError(failure(FailureCode::Conflict)));
+        if let Some(old) = replacement
+            && !storage::owns(tx, login.account, old)?
+        {
+            return Ok(denied());
         }
         // The ownership queries above may block. Recheck both clocks and
         // the exact enrollment transport immediately before consuming.

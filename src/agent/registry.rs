@@ -123,11 +123,19 @@ impl Registry {
         now: i64,
     ) -> Result<()> {
         let account = owner.parse().map_err(|_| Error::Unavailable)?;
-        for (binding, _) in storage::devices(tx, owner)? {
-            if !storage::revoke(tx, account, binding, now)? {
-                return Err(Error::Unavailable);
+        // Every page belongs to the same transaction. The exclusive key
+        // still works after its row has just been revoked.
+        let mut start = String::new();
+        loop {
+            let page = storage::devices(tx, owner, &start, false)?;
+            for (binding, _) in page.items {
+                if !storage::revoke(tx, account, binding, now)? {
+                    return Err(Error::Unavailable);
+                }
+                self.retire(binding);
             }
-            self.retire(binding);
+            let Some(next) = page.next else { break };
+            start = next.to_string();
         }
         Ok(())
     }
@@ -168,21 +176,25 @@ impl Registry {
         (control.binding == binding && self.current(control)).then_some(reports)
     }
 
-    pub(super) fn devices(&self, tx: &Transaction<'_>, owner: &str) -> Result<Vec<Device>> {
-        let mut items = Vec::new();
-        for (binding, device_name) in storage::devices(tx, owner)? {
-            let online = self
-                .live
-                .get(&binding.agent_id)
-                .filter(|l| l.control.binding == binding && !l.event.is_closed());
-            items.push(Device {
-                binding,
-                device_name,
-                online: online.is_some(),
-                metrics: online.and_then(|l| l.metrics),
-            });
+    pub(super) fn online_bindings(&mut self) -> Vec<Binding> {
+        self.expire(Instant::now());
+        self.live
+            .values()
+            .map(|live| live.control.binding)
+            .collect()
+    }
+
+    pub(super) fn device(&self, (binding, device_name): (Binding, String)) -> Device {
+        let online = self
+            .live
+            .get(&binding.agent_id)
+            .filter(|l| l.control.binding == binding && !l.event.is_closed());
+        Device {
+            binding,
+            device_name,
+            online: online.is_some(),
+            metrics: online.and_then(|l| l.metrics),
         }
-        Ok(items)
     }
 
     fn retire(&mut self, binding: Binding) {

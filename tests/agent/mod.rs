@@ -18,6 +18,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
+mod directory;
 mod monitoring;
 mod routes;
 
@@ -28,6 +29,21 @@ const CONFIRM: &str = "agent/pairing/confirm";
 const REVOKE: &str = "agent/revoke";
 const WAIT: Duration = Duration::from_secs(3);
 const OWNER: &str = "agent-owner@example.invalid";
+
+/// Tests may export synthetic response bodies to the local interoperability
+/// harness. Never include headers, cookies, credentials or raw user requests.
+fn export_fixture(variable: &str, value: &Value) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(path) = std::env::var_os(variable) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer(file, value).unwrap();
+    }
+}
 
 struct Slot {
     id: Uuid,

@@ -42,6 +42,12 @@ All paths below are relative to `/api/v1/agent`. Use the [authenticated same-ori
 | `POST /pairing/confirm` | Send `pairing.confirm` with both reviewed IDs and `confirm: true`. Consume the challenge once in the same browser login. |
 | `POST /revoke` | Send `agent.revoke` with the exact `device_id` and `agent_id`. Revocation stays available even if the Agent listener is disabled. |
 
+A listener's 128 trusted slots limit concurrent provisioning on that listener. An account may retain any number of bindings, including installations from earlier configurations. Suspension revokes all of them in one transaction.
+
+Both GETs return up to 128 bindings ordered by canonical device ID. Only a nonfinal page adds `next_cursor`, the last device ID on that page. Pass the same `?after=<device_id>` to both calls. The anchor can disappear without breaking pagination. Use `?from=<device_id>` for an inclusive starting point after pairing. Restart from the first page to see earlier changes. The views are independent observations. Match both IDs and never infer readiness for missing or replaced rows.
+
+For a bounded list of active controls across pages, use `?online=1` on both GETs. Recheck readiness and authorization at the time of a request. Each GET accepts at most one selector. Use lowercase hyphenated UUIDv4 values. Older clients with a strict single-page decoder must update before managing a larger directory.
+
 On the device, send `pairing.start` and keep that socket open. A code lasts at most five minutes and a preview at most 90 seconds. Each minute allows eight lookups per account and 120 globally. Compare the full pairing ID and displayed device name on both screens. Show any existing installation that will be replaced and require a separate confirmation.
 
 HTTP 200 indicates success. An owner denial, conflict or rate limit returns `owner.error` with 403, 409 or 429. Honor `retry_after_ms` on busy responses. Malformed or mismatched envelopes, authentication failures, CSRF failures and service errors use the [ordinary HTTP error body](api.md). After an interrupted confirmation, refresh the device list before taking another action.

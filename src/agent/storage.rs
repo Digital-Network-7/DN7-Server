@@ -1,10 +1,10 @@
 //! Only durable authorization belongs here. Pairing, preview challenges,
 //! metrics and control connections are bounded to their live transports.
-use super::{CAPACITY, fresh, policy::Installation};
+use super::{fresh, policy::Installation};
 use crate::error::{Error, Result};
 use dn7_protocol::{
     agent::v1::{Binding, BrowserContext},
-    types::{AccountId, RequestId},
+    types::{AccountId, DeviceId, RequestId},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -64,14 +64,6 @@ pub(super) fn unused(
             installation.control.key,
             installation.enrollment.key
         ],
-        |r| r.get(0),
-    )?)
-}
-
-pub(super) fn available(tx: &Transaction<'_>, owner: AccountId) -> Result<bool> {
-    Ok(tx.query_row(
-        "SELECT COUNT(*)<? FROM agent_bindings WHERE owner_id=? AND revoked_at IS NULL",
-        params![CAPACITY, owner.to_string()],
         |r| r.get(0),
     )?)
 }
@@ -167,25 +159,72 @@ pub(super) fn revoke(
     )? == 1)
 }
 
-pub(super) fn devices(tx: &Transaction<'_>, owner: &str) -> Result<Vec<(Binding, String)>> {
-    let mut statement = tx.prepare(
+// This bounds one owner response, independently of the trusted slot budget.
+const PAGE_SIZE: usize = 128;
+
+pub(super) struct Page {
+    pub items: Vec<(Binding, String)>,
+    pub next: Option<DeviceId>,
+}
+
+pub(super) fn devices(
+    tx: &Transaction<'_>,
+    owner: &str,
+    start: &str,
+    inclusive: bool,
+) -> Result<Page> {
+    let mut statement = tx.prepare_cached(
         "SELECT device_id,agent_id,device_name FROM agent_bindings
-      WHERE owner_id=? AND revoked_at IS NULL ORDER BY device_id",
+         WHERE owner_id=?1 AND revoked_at IS NULL AND device_id>=?2
+           AND (?3 OR device_id<>?2)
+         ORDER BY device_id LIMIT ?4",
     )?;
-    let mut rows = statement.query([owner])?;
-    let mut list = Vec::new();
+    let mut rows = statement.query(params![owner, start, inclusive, PAGE_SIZE + 1])?;
+    let mut items = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let agent: String = row.get(1)?;
-        let device_id = id.parse().map_err(|_| Error::Unavailable)?;
-        let agent_id = agent.parse().map_err(|_| Error::Unavailable)?;
-        list.push((
-            Binding {
-                device_id,
-                agent_id,
-            },
-            row.get(2)?,
-        ));
+        let binding = Binding {
+            device_id: id.parse().map_err(|_| Error::Unavailable)?,
+            agent_id: agent.parse().map_err(|_| Error::Unavailable)?,
+        };
+        items.push((binding, row.get(2)?));
     }
-    Ok(list)
+    let next = if items.len() > PAGE_SIZE {
+        items.truncate(PAGE_SIZE);
+        items.last().map(|(binding, _)| binding.device_id)
+    } else {
+        None
+    };
+    Ok(Page { items, next })
+}
+
+/// Look up only the bounded set of live controls. Do not scan a possibly
+/// large offline directory to find the devices eligible for a request.
+pub(super) fn online(tx: &Transaction<'_>, owner: &str, controls: &[Binding]) -> Result<Page> {
+    let mut statement = tx.prepare_cached(
+        "SELECT device_name FROM agent_bindings
+         WHERE owner_id=? AND device_id=? AND agent_id=? AND revoked_at IS NULL",
+    )?;
+    let mut items = Vec::new();
+    for binding in controls {
+        let name = statement
+            .query_row(
+                params![
+                    owner,
+                    binding.device_id.to_string(),
+                    binding.agent_id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(name) = name {
+            items.push((*binding, name));
+        }
+    }
+    items.sort_unstable_by_key(|(binding, _)| *binding.device_id.as_uuid());
+    if items.len() > PAGE_SIZE {
+        return Err(Error::Unavailable);
+    }
+    Ok(Page { items, next: None })
 }

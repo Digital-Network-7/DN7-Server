@@ -1,5 +1,6 @@
 //! The signed-in browser is the only owner channel. Agent credentials cannot
 //! access this API and browser credentials never enter the Agent sockets.
+use super::{Registry, storage};
 use crate::{
     State,
     account::Session,
@@ -8,12 +9,13 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{FromRequest, Request, State as App},
+    extract::{FromRequest, RawQuery, Request, State as App},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use dn7_protocol::agent::v1::{Body, Direction, FailureCode, Message, decode, encode};
+use dn7_protocol::types::DeviceId;
 
 const PREVIEW: &str = "/api/v1/agent/pairing/preview";
 const CONFIRM: &str = "/api/v1/agent/pairing/confirm";
@@ -29,35 +31,97 @@ pub(crate) fn routes() -> Router<State> {
         .route(REVOKE, post(owner))
 }
 
-async fn devices(App(state): App<State>, session: Session) -> Result<Response> {
-    let (enabled, items) = session
-        .coordinated(&state, |tx, user, _, _, registry| {
-            Ok((
-                registry.agents.enabled(),
-                registry.agents.devices(tx, &user.id)?,
-            ))
-        })
-        .await?;
-    Ok(Json(serde_json::json!({"enabled":enabled,"items":items})).into_response())
+enum Selection {
+    After(String),
+    From(String),
+    Online,
 }
 
-async fn standby(App(state): App<State>, session: Session) -> Result<Response> {
-    let items = session
-        .coordinated(&state, |tx, user, _, _, registry| {
-            let bindings = super::storage::devices(tx, &user.id)?;
-            let mut items = Vec::with_capacity(bindings.len());
-            for (binding, _) in bindings {
-                let ready = registry.routes.ready(binding, &mut registry.agents);
-                items.push(serde_json::json!({
-                    "device_id": binding.device_id,
-                    "agent_id": binding.agent_id,
-                    "ready": ready
-                }));
-            }
-            Ok(items)
+impl Selection {
+    fn parse(raw: Option<String>) -> Result<Self> {
+        match raw.as_deref() {
+            None => Ok(Self::After(String::new())),
+            Some("online=1") => Ok(Self::Online),
+            Some(value) => match value.split_once('=') {
+                Some(("after", id)) => Ok(Self::After(web::canonical_id(id)?)),
+                Some(("from", id)) => Ok(Self::From(web::canonical_id(id)?)),
+                _ => Err(Error::InvalidInput),
+            },
+        }
+    }
+
+    fn list(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        owner: &str,
+        agents: &mut Registry,
+    ) -> Result<storage::Page> {
+        match self {
+            Self::After(id) => storage::devices(tx, owner, id, false),
+            Self::From(id) => storage::devices(tx, owner, id, true),
+            Self::Online => storage::online(tx, owner, &agents.online_bindings()),
+        }
+    }
+}
+
+// A response that fits on one page keeps the exact original shape.
+#[derive(serde::Serialize)]
+struct List<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    items: Vec<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<DeviceId>,
+}
+
+async fn devices(
+    App(state): App<State>,
+    session: Session,
+    RawQuery(raw): RawQuery,
+) -> Result<Response> {
+    let selection = Selection::parse(raw)?;
+    let data = session
+        .coordinated(&state, move |tx, user, _, _, registry| {
+            let agents = &mut registry.agents;
+            let page = selection.list(tx, &user.id, agents)?;
+            Ok(List {
+                enabled: Some(agents.enabled()),
+                items: page
+                    .items
+                    .into_iter()
+                    .map(|item| agents.device(item))
+                    .collect(),
+                next_cursor: page.next,
+            })
         })
         .await?;
-    Ok(Json(serde_json::json!({"items": items})).into_response())
+    Ok(Json(data).into_response())
+}
+
+async fn standby(
+    App(state): App<State>,
+    session: Session,
+    RawQuery(raw): RawQuery,
+) -> Result<Response> {
+    let selection = Selection::parse(raw)?;
+    let data = session
+        .coordinated(&state, move |tx, user, _, _, registry| {
+            let page = selection.list(tx, &user.id, &mut registry.agents)?;
+            let mut items = Vec::with_capacity(page.items.len());
+            for (binding, _) in page.items {
+                let ready = registry.routes.ready(binding, &mut registry.agents);
+                items.push(serde_json::json!({
+                    "device_id":binding.device_id, "agent_id":binding.agent_id, "ready":ready
+                }));
+            }
+            Ok(List {
+                enabled: None,
+                items,
+                next_cursor: page.next,
+            })
+        })
+        .await?;
+    Ok(Json(data).into_response())
 }
 
 struct Operation(Message);
