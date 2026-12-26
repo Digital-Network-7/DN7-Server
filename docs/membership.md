@@ -4,11 +4,15 @@
 
 A new account starts on Free. An administrator can grant time-limited personal access for testing. No payment, order, team role, lifetime plan or automatic renewal is involved. Paid access never confers operator privileges.
 
-| Tier | Monthly CNY | Yearly CNY | Combined high-speed limit | Metering priority |
+| Tier | Monthly CNY | Yearly CNY | Bandwidth | Scheduling |
 | --- | --- | --- | --- | --- |
-| Free | 0 | 0 | 10 Mbps | Third |
-| Pro | 0.99 | 9.90 | 30 Mbps | Second |
-| Ultra | 9.90 | 99.00 | 30 Mbps | First |
+| Free | 0 | 0 | High speed (10 Mbps) | Standard (third) |
+| Pro | 2.99 | 29.90 | Ultra speed (30 Mbps) | Priority (second) |
+| Ultra | 9.90 | 99.00 | Ultra speed (30 Mbps) | Priority (first) |
+
+Pro costs **CNY 0.99 per month or CNY 9.90 per year** through June 30, 2027, Beijing time. At 00:00 on July 1, 2027 (UTC+8), the regular prices above take effect. The annual price is ten times the monthly price. Server returns the effective prices in `monthly_fen` and `yearly_fen` on each request. Once the membership clock passes the cutoff, rolling back the system clock cannot restore the discount.
+
+Clients display only the labels. The values in parentheses give the combined upload and download limit and the actual scheduling order. Pro and Ultra both show “Priority”. Server assigns `priority` 1 to Ultra, 2 to Pro and 3 to Free.
 
 The optional [local Relay metering service](metering.md) uses this catalog to authorize aggregate rates and priority. It requires explicit monthly allowances. Terminal status and file progress cannot establish measured usage.
 

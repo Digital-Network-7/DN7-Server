@@ -27,11 +27,20 @@ pub(crate) struct Catalog {
     ultra: Limits,
 }
 
+// First second at the regular price, 2027-07-01 00:00:00 Beijing time (UTC+8).
+const PRO_DISCOUNT_END: i64 = 1_814_371_200;
+
 #[derive(Serialize)]
 pub(super) struct Offer {
-    plan: Plan,
+    #[serde(flatten)]
+    tier: Tier,
     monthly_fen: u32,
     yearly_fen: u32,
+}
+
+#[derive(Serialize)]
+struct Tier {
+    plan: Plan,
     speed_mbps: u32,
     priority: u8,
     #[serde(flatten)]
@@ -46,12 +55,12 @@ pub(crate) struct Policy {
 
 impl Catalog {
     pub(crate) fn policy(&self, plan: Plan) -> Option<Policy> {
-        let offer = self.offers().into_iter().find(|p| p.plan == plan)?;
+        let tier = self.tiers().into_iter().find(|p| p.plan == plan)?;
         Some(Policy {
-            bps: offer.speed_mbps * 1_000_000,
-            priority: offer.priority,
-            monthly: offer.limits.monthly_high_speed_bytes?.get(),
-            reduced_bps: offer.limits.overage_kbps.map(|value| value * 1_000),
+            bps: tier.speed_mbps * 1_000_000,
+            priority: tier.priority,
+            monthly: tier.limits.monthly_high_speed_bytes?.get(),
+            reduced_bps: tier.limits.overage_kbps.map(|value| value * 1_000),
         })
     }
     pub(crate) fn load(data: &Path) -> Result<Self> {
@@ -62,7 +71,7 @@ impl Catalog {
         }
         let raw = Files::open(data)?.read("membership.json")?;
         let catalog: Self = crate::json::read(&raw)?;
-        for item in catalog.offers() {
+        for item in catalog.tiers() {
             if item
                 .limits
                 .overage_kbps
@@ -73,19 +82,58 @@ impl Catalog {
         }
         Ok(catalog)
     }
-    pub(super) fn offers(&self) -> [Offer; 3] {
-        let offer = |plan, price, speed, priority, limits| Offer {
+    fn tiers(&self) -> [Tier; 3] {
+        let tier = |plan, speed_mbps, priority, limits| Tier {
             plan,
-            monthly_fen: price,
-            yearly_fen: price * 10,
-            speed_mbps: speed,
+            speed_mbps,
             priority,
             limits,
         };
         [
-            offer(Plan::Free, 0, 10, 3, self.free),
-            offer(Plan::Pro, 99, 30, 2, self.pro),
-            offer(Plan::Ultra, 990, 30, 1, self.ultra),
+            tier(Plan::Free, 10, 3, self.free),
+            tier(Plan::Pro, 30, 2, self.pro),
+            tier(Plan::Ultra, 30, 1, self.ultra),
         ]
+    }
+
+    pub(super) fn offers_at(&self, observed_at: i64) -> [Offer; 3] {
+        self.tiers().map(|tier| {
+            let monthly_fen = match tier.plan {
+                Plan::Free => 0,
+                Plan::Pro if observed_at < PRO_DISCOUNT_END => 99,
+                Plan::Pro => 299,
+                Plan::Ultra => 990,
+            };
+            Offer {
+                tier,
+                monthly_fen,
+                yearly_fen: monthly_fen * 10,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn pro_discount_ends_at_midnight_in_beijing() {
+        let db = Connection::open_in_memory().unwrap();
+        let catalog = Catalog::default();
+        for (instant, monthly, yearly) in [
+            ("2027-06-30T23:59:59+08:00", 99, 990),
+            ("2027-07-01T00:00:00+08:00", 299, 2990),
+            ("2027-07-01T00:00:01+08:00", 299, 2990),
+        ] {
+            let at = db
+                .query_row("SELECT unixepoch(?)", [instant], |r| r.get(0))
+                .unwrap();
+            let [free, pro, ultra] = catalog.offers_at(at);
+            assert_eq!((free.monthly_fen, free.yearly_fen), (0, 0));
+            assert_eq!((pro.monthly_fen, pro.yearly_fen), (monthly, yearly));
+            assert_eq!((ultra.monthly_fen, ultra.yearly_fen), (990, 9900));
+        }
     }
 }

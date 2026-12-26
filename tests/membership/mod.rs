@@ -4,10 +4,19 @@ use std::os::unix::fs::symlink;
 
 const PATH: &str = "account/membership";
 
-fn expected() -> Value {
+fn expected(data: &Data) -> Value {
+    let discounted: bool = data
+        .db()
+        .query_row(
+            "SELECT observed_at < unixepoch('2027-07-01T00:00:00+08:00') FROM membership_clock",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let (monthly, yearly) = if discounted { (99, 990) } else { (299, 2990) };
     json!([
         {"plan":"free","monthly_fen":0,"yearly_fen":0,"speed_mbps":10,"priority":3,"monthly_high_speed_bytes":null,"overage_kbps":null},
-        {"plan":"pro","monthly_fen":99,"yearly_fen":990,"speed_mbps":30,"priority":2,"monthly_high_speed_bytes":null,"overage_kbps":null},
+        {"plan":"pro","monthly_fen":monthly,"yearly_fen":yearly,"speed_mbps":30,"priority":2,"monthly_high_speed_bytes":null,"overage_kbps":null},
         {"plan":"ultra","monthly_fen":990,"yearly_fen":9900,"speed_mbps":30,"priority":1,"monthly_high_speed_bytes":null,"overage_kbps":null}
     ])
 }
@@ -21,13 +30,20 @@ async fn authenticated_public_catalog_has_exact_prices_and_unknown_usage() {
         .error("unauthorized");
     let user = register(&app, "local@example.invalid").await;
     let response = empty(&app, user.request("GET", PATH), 200).await.value;
-    let (start,month,end):(i64,i64,i64)=data.db().query_row(
-        "SELECT created_at,unixepoch('now','start of month'),unixepoch('now','start of month','+1 month') FROM accounts",
-        [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    let (start, month, end): (i64, i64, i64) = data
+        .db()
+        .query_row(
+            "SELECT created_at, unixepoch(observed_at,'unixepoch','start of month'),
+             unixepoch(observed_at,'unixepoch','start of month','+1 month')
+             FROM accounts CROSS JOIN membership_clock",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
     assert_eq!(
         response,
         json!({"plan":"free","revision":1,"starts_at":start,"ends_at":null,
-        "plans":expected(),"period":{"starts_at":month,"ends_at":end},"usage":null})
+        "plans":expected(&data),"period":{"starts_at":month,"ends_at":end},"usage":null})
     );
     empty(
         &app,
@@ -62,15 +78,15 @@ async fn explicit_limits_are_precise_and_unset_fields_stay_unknown() {
     fs::write(&config, limits.to_string()).unwrap();
     assert_eq!(
         empty(&app, alice.request("GET", PATH), 200).await.value["plans"],
-        expected()
+        expected(&data)
     );
     drop(app);
     let app = data.router();
-    let mut plans = expected();
+    let result = empty(&app, alice.request("GET", PATH), 200).await.value;
+    let mut plans = expected(&data);
     plans[0]["monthly_high_speed_bytes"] = json!("0");
     plans[1]["monthly_high_speed_bytes"] = json!("18446744073709551615");
     plans[1]["overage_kbps"] = json!(900);
-    let result = empty(&app, alice.request("GET", PATH), 200).await.value;
     assert_eq!(result["plans"], plans);
     assert!(result["usage"].is_null());
     drop(app);
@@ -222,7 +238,8 @@ async fn clock_regression_suspends_period_selection_and_keeps_the_membership_sha
         let sql = if table == "traffic_clock" {
             "UPDATE traffic_clock SET observed_ms=(unixepoch()+600)*1000"
         } else {
-            "UPDATE membership_clock SET observed_at=unixepoch()+600"
+            "UPDATE membership_clock SET observed_at =
+             max(unixepoch()+600, unixepoch('2027-07-01T00:00:00+08:00'))"
         };
         data.db().execute(sql, []).unwrap();
         let history = empty(&app, user.request("GET", HISTORY), 200).await.value;
@@ -233,5 +250,6 @@ async fn clock_regression_suspends_period_selection_and_keeps_the_membership_sha
         let overview = empty(&app, user.request("GET", PATH), 200).await.value;
         assert!(overview["period"].is_null() && overview["usage"].is_null());
         assert_eq!(overview["plan"], "free");
+        assert_eq!(overview["plans"], expected(&data));
     }
 }

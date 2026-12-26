@@ -143,10 +143,11 @@ pub(crate) async fn overview(App(state): App<State>, session: Session) -> Result
     session
         .coordinated(&state, |tx, user, _, now, registry| {
             let current = Membership::current(tx, &user.id)?;
-            let period = if !usage::trusted(tx, now)? {
-                None
+            let (period, observed_at) = if usage::trusted(tx, now)? {
+                (Some(period(tx, now)?), now)
             } else {
-                Some(period(tx, now)?)
+                // Keep the last observed price even when a rollback suspends usage.
+                (None, high_water(tx)?)
             };
             let usage = match &period {
                 Some(p) => usage::read(tx, &user.id, p.starts_at)?.map(|details| UsageSnapshot {
@@ -159,7 +160,7 @@ pub(crate) async fn overview(App(state): App<State>, session: Session) -> Result
                 membership: current,
                 period,
                 usage,
-                plans: registry.plans.offers(),
+                plans: registry.plans.offers_at(observed_at),
             }))
         })
         .await
