@@ -180,6 +180,15 @@ async fn replacing_meter_control_closes_data_plane_and_freezes_old_reservations(
     assert_ne!(m.control, new.control);
     ended(&mut m.socket).await;
     ended(&mut peer).await;
+    let closed = |control: v1::Control| {
+        rig.data.db().query_row(
+            "SELECT closed FROM meter_generations WHERE control_id=? AND relay_id=? AND instance_id=?",
+            [control.control_id.to_string(),control.relay_id.to_string(),control.instance_id.to_string()],
+            |r|r.get::<_,bool>(0),
+        ).unwrap()
+    };
+    assert!(closed(m.control));
+    assert!(!closed(new.control));
     assert!(rig.capabilities(&rig.alice).await.is_empty());
     assert_eq!(usage(&rig, &rig.alice).await["reserved_bytes"], "800");
     assert_eq!(history(&rig, &rig.alice).await["frozen_bytes"], "800");
@@ -193,11 +202,13 @@ async fn replacing_meter_control_closes_data_plane_and_freezes_old_reservations(
     let mut forged = another.allocation.scope;
     forged.allocation_id = g.allocation.scope.allocation_id;
     new.reject(Wire::Renew(forged)).await;
+    let latest = new.control;
     drop(new);
     ended(&mut current).await;
     assert!(rig.capabilities(&rig.alice).await.is_empty());
     assert_eq!(usage(&rig, &rig.alice).await["reserved_bytes"], "1000");
     assert_eq!(history(&rig, &rig.alice).await["frozen_bytes"], "1000");
+    assert!(closed(latest));
 }
 
 #[tokio::test]

@@ -376,7 +376,7 @@ fn disconnected_restarted_or_substituted_generations_never_reconcile_old_credit(
         if restart {
             recover(&tx).unwrap()
         } else {
-            disconnect(&tx, a.control).unwrap()
+            disconnect(&tx, a.control, N / 1000).unwrap()
         }
         let other = Control {
             control_id: id(),
@@ -401,6 +401,120 @@ fn disconnected_restarted_or_substituted_generations_never_reconcile_old_credit(
         );
         assert_eq!(totals(&tx, &b).reserved, 1000);
     }
+}
+
+#[test]
+fn a_closed_generation_cannot_replay_a_settled_share_or_reserve_another() {
+    for restart in [false, true] {
+        let (mut db, b) = db();
+        let tx = db.transaction().unwrap();
+        let a = request(peer());
+        let g = grant(&tx, &b, &a, N).unwrap();
+        let book = Ledger::at(&tx, a.control, N).unwrap();
+        let input = report(&g, &a, 1, 10, 8, true);
+        let receipt = returned(&g, 1, 10, 8);
+        book.report(input).unwrap();
+        book.settle(receipt).unwrap();
+        book.report(input).unwrap();
+        book.settle(receipt).unwrap();
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM meter_settlements", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        if restart {
+            recover(&tx).unwrap();
+        } else {
+            disconnect(&tx, a.control, N / 1000).unwrap();
+        }
+        assert_eq!(book.report(input), Err(denied(Denial::Expired)));
+        assert_eq!(book.settle(receipt), Err(denied(Denial::Expired)));
+        assert!(register(&tx, a.control).is_err());
+        assert_eq!(
+            grant(&tx, &b, &request(a.control), N + 61_000),
+            Err(denied(Denial::Expired))
+        );
+        assert_eq!(totals(&tx, &b).reserved, 0);
+        assert_eq!(totals(&tx, &b).known.high, 18);
+    }
+}
+
+#[test]
+fn disconnect_of_an_empty_control_is_permanent_even_after_another_startup() {
+    let (mut db, b) = db();
+    let tx = db.transaction().unwrap();
+    let control = peer();
+    disconnect(&tx, control, N / 1000).unwrap();
+    recover(&tx).unwrap();
+    assert_eq!(
+        grant(&tx, &b, &request(control), N),
+        Err(denied(Denial::Expired))
+    );
+    let next = Control {
+        control_id: id(),
+        ..control
+    };
+    grant(&tx, &b, &request(next), N).unwrap();
+    let wrong = Control {
+        instance_id: id(),
+        ..next
+    };
+    assert_eq!(
+        grant(&tx, &b, &request(wrong), N),
+        Err(denied(Denial::Forbidden))
+    );
+    assert_eq!(totals(&tx, &b).reserved, 600);
+}
+
+#[test]
+fn a_failed_settlement_observation_cannot_release_credit() {
+    let (mut db, b) = db();
+    let a = request(peer());
+    let tx = db.transaction().unwrap();
+    let g = grant(&tx, &b, &a, N).unwrap();
+    Ledger::at(&tx, a.control, N)
+        .unwrap()
+        .report(report(&g, &a, 1, 5, 1, true))
+        .unwrap();
+    tx.commit().unwrap();
+    let receipt = returned(&g, 1, 5, 1);
+    {
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER refuse BEFORE INSERT ON meter_settlements
+            BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            Ledger::at(&tx, a.control, N).unwrap().settle(receipt),
+            Err(Failure::Storage)
+        );
+    }
+    let tx = db.transaction().unwrap();
+    assert_eq!(totals(&tx, &b).reserved, 594);
+    assert!(active(&tx, g.scope).unwrap());
+    Ledger::at(&tx, a.control, N)
+        .unwrap()
+        .settle(receipt)
+        .unwrap();
+    assert_eq!(totals(&tx, &b).reserved, 0);
+}
+
+#[test]
+fn local_proof_for_a_never_polled_grant_still_works_after_disconnect() {
+    let (mut db, b) = db();
+    let tx = db.transaction().unwrap();
+    let a = request(peer());
+    let book = Ledger::at(&tx, a.control, N).unwrap();
+    let (_, pending) = book.reserve(&catalog(1000), &b, &a, END, None).unwrap();
+    disconnect(&tx, a.control, N / 1000).unwrap();
+    assert!(pending.unwrap().withdraw(&tx, N).unwrap().is_some());
+    assert_eq!(totals(&tx, &b).reserved, 0);
+    assert_eq!(
+        book.acquire(&catalog(1000), &b, &request(a.control), END),
+        Err(denied(Denial::Expired))
+    );
 }
 
 #[test]

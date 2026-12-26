@@ -52,6 +52,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0025_auxiliary_recovery.sql"),
     include_str!("../migrations/0026_mini_login_fences.sql"),
     include_str!("../migrations/0027_monitor_retention.sql"),
+    include_str!("../migrations/0028_metering_archive.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -496,6 +497,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     mod background;
+    mod metering;
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;

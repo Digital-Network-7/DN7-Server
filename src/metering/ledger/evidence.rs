@@ -48,6 +48,7 @@ impl Ledger<'_> {
     }
 
     pub fn report(&self, input: Report) -> Result<()> {
+        self.require_open()?;
         input.validate().map_err(|_| Denial::Conflict)?;
         let task = input.task;
         let share = self.load(task.scope)?;
@@ -151,6 +152,7 @@ impl Ledger<'_> {
     }
 
     pub fn settle(&self, receipt: Return) -> Result<()> {
+        self.require_open()?;
         receipt.validate().map_err(|_| Denial::Conflict)?;
         let share = self.load(receipt.scope)?;
         match share.phase {
@@ -206,6 +208,15 @@ impl Ledger<'_> {
         if self.tx.execute("UPDATE traffic_allocations SET phase='settled',receipt=?,
              rate_until_ms=min(rate_until_ms,?) WHERE allocation_id=? AND phase IN ('active','draining')",
              params![encode(&receipt)?,cooldown,share.id()])?!=1{return Err(Failure::Storage)}
+        let (wall, elapsed) = if self.trusted_time {
+            super::observation(self.tx, self.now / 1000)?
+        } else {
+            (None, None)
+        };
+        self.tx.execute(
+            "INSERT INTO meter_settlements(allocation_id,observed_wall,observed_elapsed) VALUES(?,?,?)",
+            params![share.id(),wall,elapsed],
+        )?;
         month.save(self.tx, share.owner, share.period)
     }
 }

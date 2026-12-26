@@ -71,6 +71,7 @@ impl Ledger<'_> {
     }
 
     fn member(&self, spec: &Budget) -> Result<Membership> {
+        self.require_open()?;
         if !self.trusted_time {
             return Err(Denial::Unavailable.into());
         }

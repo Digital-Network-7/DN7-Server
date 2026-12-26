@@ -4,8 +4,10 @@
 mod admission;
 mod delivery;
 mod evidence;
+mod generation;
 mod snapshot;
 pub(super) use delivery::Pending;
+pub(super) use generation::register;
 pub(crate) use snapshot::snapshot;
 #[cfg(test)]
 mod tests;
@@ -221,6 +223,9 @@ pub(super) fn advance(tx: &Transaction<'_>, ms: i64) -> error::Result<bool> {
 }
 
 pub(crate) fn recover(tx: &Transaction<'_>) -> error::Result<()> {
+    // The earlier authority might have stopped at any instant. Do not
+    // backdate closure from its last persisted clock or lease deadline.
+    tx.execute("UPDATE meter_generations SET closed=1 WHERE closed=0", [])?;
     tx.execute(
         "UPDATE traffic_allocations SET phase='orphaned'
         WHERE phase IN ('active','draining')",
@@ -229,7 +234,8 @@ pub(crate) fn recover(tx: &Transaction<'_>) -> error::Result<()> {
     Ok(())
 }
 
-pub(super) fn disconnect(tx: &Transaction<'_>, control: Control) -> error::Result<()> {
+pub(super) fn disconnect(tx: &Transaction<'_>, control: Control, wall: i64) -> error::Result<()> {
+    generation::close(tx, control, wall)?;
     tx.execute(
         "UPDATE traffic_allocations SET phase='orphaned'
         WHERE control_id=? AND phase IN ('active','draining')",
@@ -268,9 +274,29 @@ pub(super) struct Ledger<'tx> {
     now: i64,
     trusted_time: bool,
 }
+
+fn observation(tx: &Transaction<'_>, wall: i64) -> Result<(Option<i64>, Option<i64>)> {
+    let (trusted, last, elapsed) = tx
+        .prepare_cached(
+            "SELECT trusted,last_wall,elapsed FROM meter_retention_clock WHERE singleton=1",
+        )?
+        .query_row([], |r| {
+            Ok((
+                r.get::<_, bool>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+    Ok(if trusted && wall >= last && wall - last <= 60 {
+        (Some(wall), Some(elapsed))
+    } else {
+        (None, None)
+    })
+}
+
 impl<'tx> Ledger<'tx> {
     pub fn at(tx: &'tx Transaction<'tx>, control: Control, now: i64) -> Result<Self> {
-        let trusted_time = advance(tx, now)?;
+        let trusted_time = generation::observe(tx, control)? && advance(tx, now)?;
         Ok(Self {
             tx,
             control,

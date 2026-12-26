@@ -221,7 +221,7 @@ impl Registry {
         }
         self.links.remove(&control.instance_id);
         self.live.retain(|_, v| v.scope.control() != control);
-        ledger::disconnect(tx, control)?;
+        ledger::disconnect(tx, control, wall)?;
         match self
             .policies
             .get(&control.instance_id)
@@ -335,6 +335,7 @@ impl Registry {
                 .parse()
                 .map_err(|_| Error::Unavailable)?,
         };
+        ledger::register(tx, control)?;
         let (send, events) = mpsc::channel(128);
         let (stop, stopped) = watch::channel(());
         registry.links.insert(
