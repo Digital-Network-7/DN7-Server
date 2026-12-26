@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 const HOST: &str = "admin.localhost:5174";
 const ADMIN_ORIGIN: &str = "https://admin.localhost:5174";
+const SERVICES: &str = "X-DN7-Overview-Services";
 const PASSWORD: &str = "offline test credential";
 
 pub(super) async fn provision(data: &Data, username: &str, role: &str) {
@@ -89,6 +90,73 @@ impl Operator {
     pub(super) async fn overview(&self, app: &Router) -> Value {
         empty(app, self.req("GET", "overview"), 200).await.value
     }
+    pub(super) async fn services(&self, app: &Router) -> Value {
+        empty(app, self.req("GET", "overview").header(SERVICES, "1"), 200)
+            .await
+            .value
+    }
+}
+
+#[tokio::test]
+async fn service_overview_is_explicit_private_and_backward_compatible() {
+    let (_data, app, admin, _server, lead) = setup(&[("viewer", "observer")]).await;
+    let path = "overview";
+    empty(
+        &app,
+        Request::builder()
+            .uri("/admin/v1/overview")
+            .header(SERVICES, "1"),
+        404,
+    )
+    .await;
+    empty(&admin, admin_req("GET", path).header(SERVICES, "1"), 401).await;
+    let user = register(&app, "viewer@example.invalid").await;
+    empty(
+        &admin,
+        admin_req("GET", path)
+            .header(SERVICES, "1")
+            .header(header::COOKIE, &user.cookie),
+        401,
+    )
+    .await;
+    let viewer = Operator::login(&admin, "viewer").await;
+    let mut old = viewer.overview(&admin).await;
+    assert_eq!(old.as_object().unwrap().len(), 4);
+    assert_eq!(
+        old["agents"],
+        json!({"configured":false,"online":0,"bound":0})
+    );
+    let extended = viewer.services(&admin).await;
+    old["updated_at"] = extended["updated_at"].clone();
+    old["file_relay"] = json!({"configured":false,"connected":false});
+    old["agents"]["pairing_available"] = json!(false);
+    assert_eq!(extended, old);
+    for bad in ["0", "2", "1, 1", ""] {
+        empty(&admin, viewer.req("GET", path).header(SERVICES, bad), 400).await;
+    }
+    empty(
+        &admin,
+        viewer
+            .req("GET", path)
+            .header(SERVICES, "1")
+            .header(SERVICES, "1"),
+        400,
+    )
+    .await;
+    empty(&admin, viewer.req("GET", "overview?services=1"), 400).await;
+    let events = empty(&admin, lead.req("GET", "audit"), 200).await;
+    // Both formats retain the existing successful overview polling policy.
+    let history = events.value["items"].as_array().unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|e| e["action"] == "login" && e["actor_id"] == viewer.id)
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|e| e["action"] == "overview" && e["outcome"] == "ok")
+    );
 }
 
 async fn setup(

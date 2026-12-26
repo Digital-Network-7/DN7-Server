@@ -130,6 +130,36 @@ struct Rig {
     admin: Option<Router>,
     service: JoinHandle<std::io::Result<()>>,
 }
+
+#[tokio::test]
+async fn service_overview_separates_file_relay_connectivity_from_terminal_control() {
+    let rig = Rig::build(json!(["download"]), true).await;
+    let admin = rig.admin.as_ref().unwrap();
+    let lead = crate::admin::Operator::login(admin, "lead").await;
+    let legacy = lead.overview(admin).await;
+    assert!(legacy.get("file_relay").is_none());
+    assert_eq!(legacy["relay"]["configured"], false);
+    let off = lead.services(admin).await;
+    assert_eq!(
+        off["file_relay"],
+        json!({"configured":true,"connected":false})
+    );
+    let peer = rig.online().await;
+    let online = lead.services(admin).await;
+    assert_eq!(online["relay"], legacy["relay"]);
+    assert_eq!(
+        online["file_relay"],
+        json!({"configured":true,"connected":true})
+    );
+    drop(peer);
+    timeout(WAIT, async {
+        while lead.services(admin).await["file_relay"]["connected"] != false {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
 impl Drop for Rig {
     fn drop(&mut self) {
         self.service.abort()

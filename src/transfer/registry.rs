@@ -142,6 +142,10 @@ impl Registry {
         (!self.failed && policy.validity.live(now) && !link.events.is_closed())
             .then_some((policy, link))
     }
+    /// File control connectivity is independent of terminal control and admission.
+    pub(crate) fn connection_status(&self) -> (bool, bool) {
+        (self.policy.is_some(), self.live(Instant::now()).is_some())
+    }
     pub(crate) fn needs_maintenance(&self) -> bool {
         self.failed
             || !self.active.is_empty()

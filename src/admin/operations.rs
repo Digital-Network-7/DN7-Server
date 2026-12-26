@@ -8,12 +8,12 @@ use super::{
 use crate::{
     State,
     error::{Error, Result},
-    web::{After, Id, Payload, Revision},
+    web::{After, Id, Payload, Revision, one},
 };
 use axum::{
     Json,
     extract::{Query, State as App},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -37,9 +37,19 @@ fn page<T>(mut items: Vec<T>, id: impl FnOnce(&T) -> String) -> Page<T> {
     Page { items, next_cursor }
 }
 
-pub(super) async fn overview(App(state): App<State>, admin: Admin) -> Result<Json<Value>> {
+pub(super) async fn overview(
+    App(state): App<State>,
+    admin: Admin,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    // The original operator client rejects any additional fields.
+    let services = match one(&headers, "x-dn7-overview-services")? {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => return Err(Error::InvalidInput),
+    };
     let result = admin
-        .authorize(&state, Event::new(Action::Overview), |tx, registry, now, _, _| {
+        .authorize(&state, Event::new(Action::Overview), move |tx, registry, now, _, _| {
             let (active, suspended): (i64, i64) = tx.query_row(
                 "SELECT COUNT(*) FILTER(WHERE suspended=0),COUNT(*) FILTER(WHERE suspended=1)
           FROM accounts",
@@ -55,12 +65,19 @@ pub(super) async fn overview(App(state): App<State>, admin: Admin) -> Result<Jso
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             let (configured, connected) = registry.terminals.connection_status();
-            Ok(json!({
+            let control = registry.agents.enabled();
+            let mut view = json!({
               "updated_at":now,
               "accounts":{"active":active,"suspended":suspended},
               "relay":{"configured":configured,"connected":connected,"ready":ready,"pending":pending,"closing":closing},
-              "agents":{"configured":registry.agents.enabled(),"bound":bound,"online":registry.agents.online_count()}
-            }))
+              "agents":{"configured":control,"bound":bound,"online":registry.agents.online_count()}
+            });
+            if services {
+                let (configured, connected) = registry.transfers.connection_status();
+                view["file_relay"] = json!({"configured":configured, "connected":connected});
+                view["agents"]["pairing_available"] = json!(control && registry.agents.pairing_available(tx)?);
+            }
+            Ok(view)
         })
         .await?;
     Ok(Json(result))

@@ -162,6 +162,21 @@ impl Registry {
         self.policy.values().any(|s| s.pairing_validity().live(now))
     }
 
+    /// A new start requires an unused installation with both credentials.
+    /// Pending confirmations can still complete when no extra slot is free.
+    pub(crate) fn pairing_available(&self, tx: &Transaction<'_>) -> Result<bool> {
+        let now = Instant::now();
+        for (slot, installation) in &self.policy {
+            if !self.enrollments.contains_key(slot)
+                && installation.pairing_validity().live(now)
+                && storage::unused(tx, *slot, installation)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn fence(&mut self) {
         self.events.clear();
         self.live.clear();
@@ -380,6 +395,7 @@ mod tests {
         ));
         assert!(registry.enrollments.is_empty());
         assert!(!registry.pairing_enabled());
+        assert!(!registry.pairing_available(&tx).unwrap());
         let (active, _receiver) = oneshot::channel();
         let request = Register {
             binding,
@@ -392,6 +408,15 @@ mod tests {
             Body::Registered(_)
         ));
         assert!(registry.device((binding, "Fixture".into())).online);
+        assert!(!registry.pairing_available(&tx).unwrap());
+        // A fresh installation ID cannot make an already consumed key reusable.
+        let recycled = Installation {
+            enrollment: pin(1, valid),
+            control: pin(9, valid),
+        };
+        registry.policy.insert(fresh().unwrap(), recycled);
+        assert!(registry.pairing_enabled());
+        assert!(!registry.pairing_available(&tx).unwrap());
         assert!(
             registry.enabled(),
             "an enabled=false response with online devices is invalid for V1 clients"

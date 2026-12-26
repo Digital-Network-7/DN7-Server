@@ -879,6 +879,60 @@ async fn duplicate_or_reassigned_credentials_do_not_restore_access() {
 }
 
 #[tokio::test]
+async fn service_overview_distinguishes_live_control_from_capacity_for_new_pairing() {
+    let config = Config::new();
+    fs::write(
+        config.path.0.join("agent.json"),
+        json!({"listen":config.listen,"installations":[config.slots[0].id]}).to_string(),
+    )
+    .unwrap();
+    let (rig, admin) = Rig::configured(true, config, None).await;
+    let admin = admin.unwrap();
+    let operator = crate::admin::Operator::login(&admin, "lead").await;
+    assert_eq!(
+        operator.services(&admin).await["agents"],
+        json!({"configured":true,"bound":0,"online":0,"pairing_available":true})
+    );
+    let (mut peer, pending) = rig.start(0).await;
+    assert_eq!(
+        operator.services(&admin).await["agents"]["pairing_available"],
+        false
+    );
+    let preview = rig.preview(&pending, None).await;
+    let result = rig
+        .action(&rig.owner, CONFIRM, confirmation(&preview), 200)
+        .await;
+    assert_eq!(
+        read(&mut peer, Direction::EnrollmentReply).await["type"],
+        "pairing.bound"
+    );
+    let binding = &result["binding"];
+    let (_socket, _) = rig.connect(0, binding, false).await;
+    assert_eq!(
+        operator.services(&admin).await["agents"],
+        json!({"configured":true,"bound":1,"online":1,"pairing_available":false})
+    );
+    assert_eq!(
+        operator.overview(&admin).await["agents"],
+        json!({"configured":true,"bound":1,"online":1})
+    );
+    let info = empty(&rig.app, rig.owner.request("GET", "auth/me"), 200).await;
+    operator
+        .state(
+            &admin,
+            info.value["user"]["id"].as_str().unwrap(),
+            1,
+            true,
+            204,
+        )
+        .await;
+    assert_eq!(
+        operator.services(&admin).await["agents"],
+        json!({"configured":true,"bound":0,"online":0,"pairing_available":false})
+    );
+}
+
+#[tokio::test]
 async fn admin_suspension_retires_agent_and_resuming_needs_a_new_credential() {
     let (rig, admin) = Rig::build(true).await;
     let admin = admin.unwrap();
