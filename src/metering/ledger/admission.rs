@@ -308,8 +308,20 @@ impl Ledger<'_> {
                     "INSERT INTO traffic_tasks(allocation_id,kind,task_id,max_bytes) VALUES(?,?,?,?)",
                     params![id, kind(input.kind), input.task_id.to_string(),max_bytes.map(|n|n.get().to_be_bytes())],
                 )?;
+                // Even if SQLite exhausts positive row IDs and proposes a
+                // random lower key, new tasks must stay out of legacy scans.
+                let row = self.tx.last_insert_rowid();
+                let legacy: i64 = self
+                    .tx
+                    .prepare_cached(
+                        "SELECT legacy_task FROM meter_archive_source WHERE singleton=1",
+                    )?
+                    .query_row([], |r| r.get(0))?;
+                if row <= legacy {
+                    return Err(Failure::Storage);
+                }
                 Some(Pending::new(
-                    self.tx.last_insert_rowid(),
+                    row,
                     dn7_protocol::metering::v1::Task {
                         scope: grant.scope,
                         kind: input.kind,
@@ -385,6 +397,7 @@ impl Ledger<'_> {
                 end
             ],
         )?;
+        self.archive_renewal(&id, key)?;
         // A constrained renewal (operator drain or shorter certificate)
         // cannot release the reservation backing an earlier, longer grant.
         if end <= previous_end {

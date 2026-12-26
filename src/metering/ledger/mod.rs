@@ -2,6 +2,7 @@
 //! the existing exclusive SQLite owner's transaction. Business rejections may
 //! persist a freeze. Storage errors always abort the entire transaction.
 mod admission;
+mod archive;
 mod delivery;
 mod evidence;
 mod generation;

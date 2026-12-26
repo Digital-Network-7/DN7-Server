@@ -1,5 +1,6 @@
 //! Deterministic account and task races under the same SQLite transactions
 //! and schema as the control service. Times are explicit Unix milliseconds.
+mod archive;
 use super::*;
 use crate::{membership::Catalog, metering::policy::Budget};
 use dn7_protocol::{
@@ -601,6 +602,19 @@ fn full_unsigned_counters_and_sequence_are_preserved_exactly() {
     journal.report(input).unwrap();
     journal.settle(returned(&g, 1, u64::MAX - 1, 1)).unwrap();
     assert_eq!(totals(&tx, &b).known.high, u64::MAX);
+    let raw: String = tx
+        .query_row("SELECT totals FROM meter_daily", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(decode::<Counts>(&raw).unwrap(), totals(&tx, &b).known);
+    assert!(
+        tx.query_row(
+            "SELECT records=2 AND last_sequence=x'ffffffffffffffff'
+        FROM meter_archive_events WHERE kind='receipt'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
 }
 
 #[test]

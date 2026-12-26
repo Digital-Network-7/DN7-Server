@@ -148,6 +148,7 @@ impl Ledger<'_> {
         {
             return Err(Failure::Storage);
         }
+        self.archive_receipt(&share, row, seq, delta)?;
         month.save(self.tx, share.owner, share.period)
     }
 
@@ -208,11 +209,7 @@ impl Ledger<'_> {
         if self.tx.execute("UPDATE traffic_allocations SET phase='settled',receipt=?,
              rate_until_ms=min(rate_until_ms,?) WHERE allocation_id=? AND phase IN ('active','draining')",
              params![encode(&receipt)?,cooldown,share.id()])?!=1{return Err(Failure::Storage)}
-        let (wall, elapsed) = if self.trusted_time {
-            super::observation(self.tx, self.now / 1000)?
-        } else {
-            (None, None)
-        };
+        let (wall, elapsed) = self.observation()?;
         self.tx.execute(
             "INSERT INTO meter_settlements(allocation_id,observed_wall,observed_elapsed) VALUES(?,?,?)",
             params![share.id(),wall,elapsed],
