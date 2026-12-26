@@ -316,22 +316,43 @@ async fn secure(
     session
         .coordinated(state, move |tx, user, hash, _, _| {
             proof.check(tx, &user)?;
-            let changed = tx.execute(
-                "UPDATE accounts
-                 SET login_epoch=login_epoch+1, password_hash=coalesce(?1,password_hash)
-                 WHERE id=?2 AND login_epoch<9007199254740991",
-                params![next, user.id],
-            )?;
-            if changed != 1 {
-                return Err(Error::OperationConflict);
+            match next {
+                Some(phc) => retire_all(tx, &user.id, Some(&phc)),
+                None => retire(tx, &user.id, None, Some(hash.as_ref())),
             }
-            tx.execute(
-                "DELETE FROM browser_sessions WHERE owner_id=?1 AND (?2 OR token_hash<>?3)",
-                params![user.id, next.is_some(), hash.as_ref()],
-            )?;
-            Ok(())
         })
         .await
+}
+
+/// Revoke all ordinary sessions and fence password verification already in
+/// the worker pool. Call in the very same transaction as the account change.
+pub(crate) fn retire_all(
+    tx: &Transaction<'_>,
+    owner: &str,
+    replacement: Option<&str>,
+) -> Result<()> {
+    retire(tx, owner, replacement, None)
+}
+
+fn retire(
+    tx: &Transaction<'_>,
+    owner: &str,
+    replacement: Option<&str>,
+    keep: Option<&[u8]>,
+) -> Result<()> {
+    let changed = tx.execute(
+        "UPDATE accounts SET login_epoch=login_epoch+1, password_hash=coalesce(?1,password_hash)
+         WHERE id=?2 AND login_epoch<9007199254740991",
+        params![replacement, owner],
+    )?;
+    if changed != 1 {
+        return Err(Error::OperationConflict);
+    }
+    tx.execute(
+        "DELETE FROM browser_sessions WHERE owner_id=?1 AND (?2 IS NULL OR token_hash<>?2)",
+        params![owner, keep],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

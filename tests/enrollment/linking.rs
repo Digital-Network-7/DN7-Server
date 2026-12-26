@@ -469,6 +469,17 @@ async fn link_and_revocation_commit_once_together_despite_contention_or_storage_
     let mut lab = Lab::new().await;
     let owner = lab.register("cove").await;
     let peer = lab.login("cove").await;
+    let generation = |lab: &Lab| {
+        lab.db
+            .db()
+            .query_row(
+                "SELECT login_epoch FROM accounts WHERE email='cove@dn7.cn'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let before = generation(&lab);
     let app = lab.app.clone();
     let no_csrf = |route| request("POST", route).header(header::COOKIE, &owner.cookie);
     json_req(&app, no_csrf(BEGIN), begin(), 403)
@@ -510,6 +521,7 @@ async fn link_and_revocation_commit_once_together_despite_contention_or_storage_
             false
         );
     }
+    assert_eq!(generation(&lab), before);
     let send = || {
         app.clone().oneshot(
             owner
@@ -523,6 +535,9 @@ async fn link_and_revocation_commit_once_together_despite_contention_or_storage_
     let mut codes = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
     codes.sort();
     assert_eq!(codes, [204, 401]);
+    // A password check accepted before linking may still be running in
+    // the hashing pool. It must fail the final credential version check.
+    assert_eq!(generation(&lab), before + 1);
     for browser in [&owner, &peer] {
         empty(&app, browser.request("GET", STATUS), 401).await;
     }

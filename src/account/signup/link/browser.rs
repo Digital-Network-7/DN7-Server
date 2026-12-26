@@ -332,7 +332,7 @@ pub(super) async fn confirm(
                 "DELETE FROM signup_challenges WHERE mini_subject=?",
                 [&pending.subject],
             )?;
-            tx.execute("DELETE FROM browser_sessions WHERE owner_id=?", [&user.id])?;
+            security::retire_all(tx, &user.id, None)?;
             Ok(true)
         })
         .await?;
