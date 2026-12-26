@@ -1,4 +1,5 @@
 use super::*;
+mod fleet;
 use dn7_protocol::placement::v1::{
     self as plan,
     Direction::{AgentDown, AgentUp},

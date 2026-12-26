@@ -1,5 +1,5 @@
-//! Static approval joins one immutable enrollment slot to one separately
-//! authenticated standby peer on the trusted Relay.
+//! Each local Relay has a separate listener and approved installation map.
+//! Nothing in an Agent frame supplies a host, CA, node partition or key.
 use super::{Registry, placement::Retirement};
 use crate::{
     agent,
@@ -7,6 +7,7 @@ use crate::{
     terminal, transfer,
     transport::{self, Files, Keys, Validity},
 };
+use dn7_policy::networks::Region;
 use dn7_protocol::{
     route::v1::{self, InstanceId, PeerId},
     types::{RelayId, RequestId},
@@ -17,6 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::Path,
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize)]
@@ -25,11 +27,21 @@ struct Config {
     relay_id: RelayId,
     instance_id: InstanceId,
     standby: String,
-    #[serde(default, deserialize_with = "explicit_end")]
+    #[serde(default, deserialize_with = "explicit")]
     expires_at: Option<u64>,
+    #[serde(default, deserialize_with = "explicit")]
+    region: Option<Region>,
+    #[serde(default)]
+    alternates: Vec<RelayId>,
     control: SocketAddr,
     #[serde(deserialize_with = "crate::json::objects")]
     peers: Vec<Peer>,
+}
+
+fn explicit<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -37,12 +49,45 @@ struct Config {
 struct Peer {
     installation_id: RequestId,
     peer_id: PeerId,
+    #[serde(default, deserialize_with = "path_measurement")]
+    path: Option<Measurement>,
 }
 
-fn explicit_end<'de, D: serde::Deserializer<'de>>(
+/// A comparable operator measurement for this installation and this node.
+/// Never treat the Server-to-Relay handshake as the device's end-to-end RTT.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Measurement {
+    rtt_us: u32,
+    observed_ms: i64,
+    valid_until_ms: i64,
+}
+
+fn path_measurement<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> std::result::Result<Option<u64>, D::Error> {
-    u64::deserialize(d).map(Some)
+) -> std::result::Result<Option<Measurement>, D::Error> {
+    crate::json::object(d).map(Some)
+}
+
+impl Measurement {
+    fn sample(&self) -> Result<Option<(Duration, Validity)>> {
+        if !(1..=60_000_000).contains(&self.rtt_us)
+            || self.observed_ms <= 0
+            || self.valid_until_ms > 253_402_300_799_999
+            || !(1..=300_000).contains(&self.valid_until_ms.saturating_sub(self.observed_ms))
+        {
+            return Err(Error::InvalidInput);
+        }
+        let now = Instant::now();
+        let ms = crate::capacity::now_ms()?;
+        if ms < self.observed_ms || ms >= self.valid_until_ms {
+            return Ok(None);
+        }
+        Ok(Some((
+            Duration::from_micros(self.rtt_us.into()),
+            Validity::milliseconds(ms, self.valid_until_ms, now)?,
+        )))
+    }
 }
 
 pub(super) struct Policy {
@@ -50,11 +95,22 @@ pub(super) struct Policy {
     pub instance_id: InstanceId,
     pub url: String,
     pub validity: Validity,
+    pub region: Option<Region>,
     pub peers: HashMap<RequestId, PeerId>,
+    samples: HashMap<RequestId, (Duration, Validity)>,
     pub key: hmac::Key,
 }
 
-pub(crate) type Transport = transport::Transport<()>;
+impl Policy {
+    pub fn latency(&self, slot: RequestId, now: Instant) -> Option<Duration> {
+        self.samples
+            .get(&slot)
+            .filter(|(_, v)| v.live(now))
+            .map(|(rtt, _)| *rtt)
+    }
+}
+
+pub(crate) type Transport = transport::Transport<RelayId>;
 
 pub(crate) fn load(
     dir: &Path,
@@ -63,42 +119,93 @@ pub(crate) fn load(
     agent_address: SocketAddr,
     terminals: &terminal::Registry,
     transfers: &transfer::Registry,
-) -> Result<(Registry, Transport)> {
-    let files = Files::open(dir)?;
-    let cfg: Config = crate::json::read(&files.read("routes.json")?)?;
-    let instance = cfg.instance_id.to_string();
-    let url = format!("wss://{}{}", cfg.standby, v1::STANDBY_PATH);
-    let standby = v1::standby_endpoint(&url).map_err(|_| Error::InvalidInput)?;
-    let addresses = [cfg.control, standby];
-    if cfg.peers.is_empty()
-        || cfg.peers.len() > agents.len()
-        || cfg.control == standby
-        || addresses.contains(&agent_address)
-        || !terminals.compatible(&instance, &addresses, std::iter::empty())
-        || !transfers.compatible(&instance, &addresses)
-    {
+) -> Result<(Registry, Vec<Transport>)> {
+    let primary = Files::open(dir)?;
+    let mut root: Config = crate::json::read(&primary.read("routes.json")?)?;
+    let first = root.relay_id;
+    let alternates = std::mem::take(&mut root.alternates);
+    if alternates.len() > 98 {
         return Err(Error::InvalidInput);
     }
-    let mut peers = HashMap::new();
+    let multi = !alternates.is_empty();
+    let mut primary = Some(root);
+    let mut policies = HashMap::new();
+    let mut transports = Vec::new();
+    let mut addresses = HashSet::from([agent_address]);
+    let mut instances = HashSet::new();
     let mut ids = HashSet::new();
-    for peer in cfg.peers {
-        let slot = peer.installation_id;
-        if !agents.contains_key(&slot) {
+    let mut partitions = HashMap::new();
+    for id in std::iter::once(first).chain(alternates) {
+        if policies.contains_key(&id) {
             return Err(Error::InvalidInput);
         }
-        if !ids.insert(peer.peer_id) || peers.insert(slot, peer.peer_id).is_some() {
+        // No input other than a canonical typed UUID can select a child.
+        let path = if id == first {
+            dir.to_owned()
+        } else {
+            dir.join(id.to_string())
+        };
+        let files = Files::open(&path)?;
+        let cfg: Config = match primary.take() {
+            Some(profile) => profile,
+            None => crate::json::read(&files.read("routes.json")?)?,
+        };
+        if cfg.relay_id != id
+            || (id != first && !cfg.alternates.is_empty())
+            || (multi && cfg.region.is_none())
+            || !instances.insert(cfg.instance_id)
+        {
             return Err(Error::InvalidInput);
         }
+        let instance = cfg.instance_id.to_string();
+        let url = format!("wss://{}{}", cfg.standby, v1::STANDBY_PATH);
+        let standby = v1::standby_endpoint(&url).map_err(|_| Error::InvalidInput)?;
+        let pair = [cfg.control, standby];
+        if cfg.peers.is_empty()
+            || cfg.peers.len() > agents.len()
+            || !addresses.insert(cfg.control)
+            || !addresses.insert(standby)
+            || !terminals.compatible(&instance, &pair, std::iter::empty())
+            || !transfers.compatible(&instance, &pair)
+        {
+            return Err(Error::InvalidInput);
+        }
+        let mut peers = HashMap::new();
+        let mut samples = HashMap::new();
+        for peer in cfg.peers {
+            let slot = peer.installation_id;
+            if !agents.contains_key(&slot)
+                || !ids.insert(peer.peer_id)
+                || peers.insert(slot, peer.peer_id).is_some()
+                || partitions
+                    .insert(slot, cfg.region)
+                    .is_some_and(|prior| prior != cfg.region)
+            {
+                return Err(Error::InvalidInput);
+            }
+            if let Some(sample) = peer.path
+                && let Some(path) = sample.sample()?
+            {
+                samples.insert(slot, path);
+            }
+        }
+        let (endpoint, validity) =
+            transport::relay_as(&files, cfg.control, keys, v1::CONTROL_PATH, id)?;
+        policies.insert(
+            id,
+            Policy {
+                retirement: Retirement::new(id, cfg.expires_at)?,
+                instance_id: cfg.instance_id,
+                url,
+                peers,
+                region: cfg.region,
+                samples,
+                validity,
+                key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
+                    .map_err(|_| Error::Unavailable)?,
+            },
+        );
+        transports.push(endpoint);
     }
-    let (transport, validity) = transport::relay(&files, cfg.control, keys, v1::CONTROL_PATH)?;
-    let policy = Policy {
-        retirement: Retirement::new(cfg.relay_id, cfg.expires_at)?,
-        instance_id: cfg.instance_id,
-        url,
-        peers,
-        validity,
-        key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
-            .map_err(|_| Error::Unavailable)?,
-    };
-    Ok((Registry::new(policy), transport))
+    Ok((Registry::new(first, policies), transports))
 }

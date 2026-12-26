@@ -1,6 +1,6 @@
 //! Relay placement for new admissions. This is a recommendation, never a
 //! grant. Existing sessions stay with their issuing Relay and lease.
-//! The single-Relay controller has no fleet telemetry or dispatch path yet.
+//! A shared comparator is also used by the authenticated standby authority.
 use dn7_protocol::types::RelayId;
 use std::{
     collections::HashMap,
@@ -78,28 +78,32 @@ pub fn select_new(
     candidates: &HashMap<RelayId, Candidate>,
     now: Instant,
 ) -> Option<RelayId> {
-    let prefer_beijing = origin == Origin::MainlandChina;
-    if prefer_beijing
-        && candidates
-            .get(&beijing_r01)
-            .is_some_and(|node| node.eligible(now) && node.latency(now).is_none())
-    {
-        // Without a fresh baseline no alternative can prove it is faster.
-        return Some(beijing_r01);
-    }
-
-    candidates
+    let samples = candidates
         .iter()
-        .filter(|(_, node)| node.eligible(now))
-        .min_by_key(|(id, node)| {
-            let latency = node.latency(now);
-            (
-                latency.is_none(),
-                latency,
-                !(prefer_beijing && **id == beijing_r01),
-                node.peak_load_basis_points,
-                *id.as_uuid(),
-            )
-        })
-        .map(|(id, _)| *id)
+        .filter(|(_, c)| c.eligible(now))
+        .map(|(id, c)| (*id, c.latency(now), c.peak_load_basis_points));
+    choose(
+        samples,
+        (origin == Origin::MainlandChina).then_some(beijing_r01),
+    )
+}
+
+/// Inputs have already passed the admission checks of the relevant role.
+/// An unmeasured alternative cannot displace a preferred Beijing node.
+pub(crate) fn choose(
+    candidates: impl Iterator<Item = (RelayId, Option<Duration>, u16)>,
+    preferred: Option<RelayId>,
+) -> Option<RelayId> {
+    let mut best = None;
+    for (id, latency, load) in candidates {
+        let favored = preferred == Some(id);
+        if favored && latency.is_none() {
+            return Some(id);
+        }
+        let key = (latency.is_none(), latency, !favored, load, *id.as_uuid());
+        if best.is_none_or(|(previous, _)| key < previous) {
+            best = Some((key, id));
+        }
+    }
+    best.map(|(_, id)| id)
 }

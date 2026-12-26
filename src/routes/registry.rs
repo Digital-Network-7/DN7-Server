@@ -6,13 +6,15 @@ use crate::{
     error::{Error, Result},
     transport::{Gate, Validity},
 };
+use dn7_policy::binding::Binding as Placement;
 use dn7_protocol::{
     agent::v1::{AgentId, Binding, Control},
     placement::v1::{self as plan, State},
     route::v1::{Body, Message, RelayControlId, Route, Wait},
-    types::RequestId,
+    types::{RelayId, RequestId},
 };
 use rusqlite::Transaction;
+mod selection;
 use std::{collections::HashMap, num::NonZeroU32, str::FromStr, time::Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -65,6 +67,7 @@ impl Sender {
 struct Client {
     control: Control,
     slot: RequestId,
+    offered: Option<Placement>,
     sender: Sender,
 }
 struct Relay {
@@ -74,10 +77,11 @@ struct Relay {
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    policy: Option<Policy>,
+    policies: HashMap<RelayId, Policy>,
+    preferred: Option<RelayId>,
     node: crate::node::Window,
     clients: HashMap<AgentId, Client>,
-    relay: Option<Relay>,
+    relays: HashMap<RelayId, Relay>,
     active: HashMap<AgentId, Grant>,
     outbox: Vec<(Route, Audience)>,
     failed: bool,
@@ -109,18 +113,18 @@ pub(crate) struct StandbyGate {
 }
 
 impl Registry {
-    pub(crate) fn relay_id(&self) -> Option<dn7_protocol::types::RelayId> {
-        self.policy.as_ref().map(|p| p.retirement.node().relay)
+    pub(crate) fn relay_id(&self) -> Option<RelayId> {
+        self.preferred
     }
-    pub(super) fn new(policy: Policy) -> Self {
+    pub(super) fn new(preferred: RelayId, policies: HashMap<RelayId, Policy>) -> Self {
         Self {
-            policy: Some(policy),
+            preferred: Some(preferred),
+            policies,
             ..Self::default()
         }
     }
-
     pub(crate) fn fence(&mut self) {
-        self.relay = None;
+        self.relays.clear();
         self.clients.clear();
         self.active.clear();
         self.outbox.clear();
@@ -129,7 +133,10 @@ impl Registry {
     pub(crate) fn reset(&mut self, tx: &Transaction<'_>) -> Result<()> {
         self.fence();
         journal::recover(tx)?;
-        if let Some(policy) = &mut self.policy {
+        for (&id, policy) in &self.policies {
+            placement::remember(tx, id, policy.region)?;
+        }
+        for policy in self.policies.values_mut() {
             policy
                 .retirement
                 .recover(tx, crate::capacity::now_ms()? as u64 / 1000)?;
@@ -140,10 +147,10 @@ impl Registry {
     pub(crate) fn needs_maintenance(&self) -> bool {
         self.failed
             || self
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.retirement.node().expires_at.is_some())
-            || self.relay.is_some()
+                .policies
+                .values()
+                .any(|p| p.retirement.node().expires_at.is_some())
+            || !self.relays.is_empty()
             || !self.clients.is_empty()
             || !self.active.is_empty()
     }
@@ -161,11 +168,11 @@ impl Registry {
                 self.clients.remove(&id);
             }
             if audience != Audience::Agent
-                && self.relay.as_ref().is_some_and(|r| {
+                && self.relays.get(&route.relay_id).is_some_and(|r| {
                     r.id == route.relay_control_id && r.sender.events.try_send(route).is_err()
                 })
             {
-                self.relay = None;
+                self.relays.remove(&route.relay_id);
             }
         }
     }
@@ -178,8 +185,8 @@ impl Registry {
     fn connected(&self, route: Route) -> bool {
         self.attached(route.control).is_some()
             && self
-                .relay
-                .as_ref()
+                .relays
+                .get(&route.relay_id)
                 .is_some_and(|r| r.id == route.relay_control_id && r.sender.live())
     }
     fn stop(&mut self, tx: &Transaction<'_>, id: AgentId, audience: Audience) -> Result<()> {
@@ -190,8 +197,14 @@ impl Registry {
         }
         Ok(())
     }
-    fn stop_all(&mut self, tx: &Transaction<'_>) -> Result<()> {
-        for id in self.active.keys().copied().collect::<Vec<_>>() {
+    fn stop_node(&mut self, tx: &Transaction<'_>, relay: RelayId) -> Result<()> {
+        let ids = self
+            .active
+            .iter()
+            .filter(|(_, grant)| grant.route().relay_id == relay)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in ids {
             self.stop(tx, id, Audience::Agent)?;
         }
         Ok(())
@@ -206,17 +219,11 @@ impl Registry {
         if self.failed {
             return self.reset(tx);
         }
-        if let Some(policy) = &mut self.policy {
+        for policy in self.policies.values_mut() {
             policy.retirement.maintain(tx)?;
         }
         self.clients.retain(|_, client| client.sender.live());
-        if self
-            .relay
-            .as_ref()
-            .is_some_and(|relay| !relay.sender.live())
-        {
-            self.relay = None;
-        }
+        self.relays.retain(|_, relay| relay.sender.live());
         let mut expired = Vec::new();
         for (id, grant) in &mut self.active {
             let route = grant.route();
@@ -227,8 +234,8 @@ impl Registry {
                 eligible
                     && grant.valid()
                     && self
-                        .relay
-                        .as_ref()
+                        .relays
+                        .get(&route.relay_id)
                         .is_some_and(|r| r.id == route.relay_control_id)
                     && client.control == route.control
                     && agents.current(route.control)
@@ -263,7 +270,7 @@ impl Registry {
         control: Control,
         validity: Validity,
     ) -> Result<Option<Channel>> {
-        if self.policy.is_none() {
+        if self.policies.is_empty() {
             return Ok(None);
         }
         let id = control.binding.agent_id;
@@ -274,67 +281,48 @@ impl Registry {
             Client {
                 control,
                 slot,
+                offered: None,
                 sender,
             },
         );
         Ok(Some(channel))
     }
 
-    pub(super) fn connect(&mut self, tx: &Transaction<'_>) -> Result<(RelayControlId, Channel)> {
+    pub(super) fn connect(
+        &mut self,
+        tx: &Transaction<'_>,
+        identity: RelayId,
+    ) -> Result<(RelayControlId, Channel)> {
         let policy = self
-            .policy
-            .as_ref()
-            .filter(|p| p.retirement.restrict(p.validity).is_some())
+            .policies
+            .get(&identity)
             .ok_or(Error::RelayUnavailable)?;
-        let (sender, channel) = Sender::open(
-            policy
-                .retirement
-                .restrict(policy.validity)
-                .ok_or(Error::RelayUnavailable)?,
-            policy.peers.len() * 2,
-        );
+        let validity = policy
+            .retirement
+            .restrict(policy.validity)
+            .ok_or(Error::RelayUnavailable)?;
+        let (sender, channel) = Sender::open(validity, policy.peers.len() * 2);
         let id = fresh()?;
-        self.stop_all(tx)?;
-        self.relay = Some(Relay { id, sender });
+        self.stop_node(tx, identity)?;
+        self.relays.insert(identity, Relay { id, sender });
         Ok((id, channel))
     }
 
-    pub(super) fn disconnect(&mut self, tx: &Transaction<'_>, id: RelayControlId) -> Result<()> {
-        if self.relay.as_ref().is_some_and(|r| r.id == id) {
-            self.relay = None;
-            self.stop_all(tx)?;
+    pub(super) fn disconnect(
+        &mut self,
+        tx: &Transaction<'_>,
+        identity: RelayId,
+        id: RelayControlId,
+    ) -> Result<()> {
+        if self.relays.get(&identity).is_some_and(|r| r.id == id) {
+            self.relays.remove(&identity);
+            self.stop_node(tx, identity)?;
         }
         Ok(())
     }
 
-    /// Reads and legacy allocation share the same per-device decision. A
-    /// missing or unavailable node never clears the last accepted revision.
-    fn schedule(
-        &self,
-        tx: &Transaction<'_>,
-        client: &Client,
-    ) -> Result<Option<dn7_policy::binding::Binding>> {
-        let (Some(policy), Some(relay)) = (&self.policy, &self.relay) else {
-            return Ok(None);
-        };
-        if !self.node.admitting()
-            || !relay.sender.live()
-            || !policy.peers.contains_key(&client.slot)
-            || policy.retirement.restrict(policy.validity).is_none()
-        {
-            return Ok(None);
-        }
-        let device = client.control.binding.device_id;
-        let previous = placement::get(tx, device)?;
-        let current = policy.retirement.node();
-        if previous.is_some_and(|p| p.current.relay != current.relay) {
-            return Ok(None);
-        }
-        placement::publish(tx, device, previous, current, None).map(Some)
-    }
-
     pub(crate) fn placement(
-        &self,
+        &mut self,
         tx: &Transaction<'_>,
         agents: &mut agent::Registry,
         expected: Control,
@@ -347,12 +335,17 @@ impl Registry {
         if !agents.authorized(tx, client.slot, expected)? {
             return Err(Error::Forbidden);
         }
-        let binding = self.schedule(tx, client)?;
+        let observed_ms = crate::capacity::now_ms()? as u64;
+        let binding = self.schedule(tx, client, observed_ms / 1000)?;
+        self.clients
+            .get_mut(&expected.binding.agent_id)
+            .ok_or(Error::Forbidden)?
+            .offered = binding;
         Ok(plan::Message {
             request_id: request.request_id,
             body: plan::Body::State(State {
                 control: expected,
-                observed_ms: crate::capacity::now_ms()? as u64,
+                observed_ms,
                 binding,
             }),
         })
@@ -368,21 +361,33 @@ impl Registry {
             return Ok(None);
         }
         let id = control.binding.agent_id;
-        let (Some(client), Some(relay), Some(policy)) =
-            (self.attached(control), &self.relay, &self.policy)
+        let Some(client) = self.attached(control) else {
+            return Ok(None);
+        };
+        if self.active.contains_key(&id)
+            || (self.policies.len() > 1 && client.offered.is_none())
+            || !agents.authorized(tx, client.slot, control)?
+        {
+            return Ok(None);
+        }
+        let now = crate::capacity::now_ms()? as u64 / 1000;
+        let Some(plan) = self.schedule(tx, client, now)? else {
+            return Ok(None);
+        };
+        if self.policies.len() > 1 && Some(plan) != client.offered {
+            return Ok(None);
+        }
+        let Some(target) = selection::target(plan, now)? else {
+            return Ok(None);
+        };
+        let (Some(policy), Some(relay)) = (self.policies.get(&target), self.relays.get(&target))
         else {
             return Ok(None);
         };
         let Some(&peer_id) = policy.peers.get(&client.slot) else {
             return Ok(None);
         };
-        if self.active.contains_key(&id)
-            || !relay.sender.live()
-            || !agents.authorized(tx, client.slot, control)?
-        {
-            return Ok(None);
-        }
-        if self.schedule(tx, client)?.is_none() {
+        if !relay.sender.live() {
             return Ok(None);
         }
         let Some(route_epoch) = journal::next(tx, client.slot)? else {
@@ -427,8 +432,24 @@ impl Registry {
         if !self.connected(route) || !agents.authorized(tx, client.slot, route.control)? {
             return Ok(None);
         }
-        let Some(policy) = &self.policy else {
+        let Some(policy) = self.policies.get(&route.relay_id) else {
             return Ok(None);
+        };
+        // Re-check the exact offered assignment at both proof boundaries.
+        // Existing leases can drain until their own hard lifetime.
+        let proving = if matches!(body, Body::Redeem(_) | Body::Confirm(_)) {
+            let now = crate::capacity::now_ms()? as u64 / 1000;
+            let Some(plan) = placement::get(tx, route.control.binding.device_id)? else {
+                return Ok(None);
+            };
+            if selection::target(plan, now)? != Some(route.relay_id)
+                || (self.policies.len() > 1 && client.offered != Some(plan))
+            {
+                return Ok(None);
+            }
+            Some(plan)
+        } else {
+            None
         };
         let Some(grant) = self.active.get_mut(&id).filter(|g| g.route() == route) else {
             return Ok(None);
@@ -447,6 +468,14 @@ impl Registry {
                     return Ok(None);
                 }
                 journal::advance(tx, route, "redeemed", "ready")?;
+                let plan = proving.ok_or(Error::Unavailable)?;
+                if plan.current.relay != route.relay_id {
+                    let next = plan
+                        .successor
+                        .filter(|p| *p == policy.retirement.node())
+                        .ok_or(Error::Unavailable)?;
+                    placement::publish(tx, plan.device, Some(plan), next, None)?;
+                }
                 Body::Ready(route)
             }
             Body::Refresh(renew) | Body::Renew(renew) => {
@@ -534,7 +563,7 @@ impl Registry {
             permission.until = permission.until.min(agents.presence_deadline(control)?);
             let partner = match &body {
                 Body::Assigned(_) | Body::Ready(_) | Body::Refreshed(_) => {
-                    &self.relay.as_ref()?.sender
+                    &self.relays.get(&route.relay_id)?.sender
                 }
                 Body::Granted(_) | Body::Renewed(_) => {
                     &self.clients.get(&control.binding.agent_id)?.sender

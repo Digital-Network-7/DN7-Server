@@ -20,7 +20,7 @@ pub struct Controller {
     relay: Option<(TcpListener, terminal::Transport)>,
     agents: Option<(TcpListener, agent::Transport)>,
     files: Option<(TcpListener, transfer::Transport)>,
-    routes: Option<(TcpListener, routes::Transport)>,
+    routes: Vec<(TcpListener, routes::Transport)>,
     metering: Option<(TcpListener, metering::Transport)>,
 }
 
@@ -80,10 +80,10 @@ impl Controller {
             }
         };
         let (standby, routes) = match routes {
-            None => (routes::Registry::default(), None),
+            None => (routes::Registry::default(), Vec::new()),
             Some(dir) => {
                 let agent_address = agents.as_ref().ok_or(StartupError::Routes)?.1.address;
-                let (registry, endpoint) = routes::load(
+                let (registry, endpoints) = routes::load(
                     dir,
                     &mut keys,
                     &policy,
@@ -92,10 +92,25 @@ impl Controller {
                     &transfers,
                 )
                 .map_err(|_| StartupError::Routes)?;
-                let listener = TcpListener::bind(endpoint.address)
-                    .await
-                    .map_err(|_| StartupError::Routes)?;
-                (registry, Some((listener, endpoint)))
+                // Existing data-plane budgets and cost journals cover one
+                // physical node. Never project one node's allowance onto a
+                // separate Relay. This multi-listener path is standby only.
+                if endpoints.len() > 1
+                    && (node_budget.is_some()
+                        || relay.is_some()
+                        || files.is_some()
+                        || metering.is_some())
+                {
+                    return Err(StartupError::Routes);
+                }
+                let mut listeners = Vec::with_capacity(endpoints.len());
+                for endpoint in endpoints {
+                    let listener = TcpListener::bind(endpoint.address)
+                        .await
+                        .map_err(|_| StartupError::Routes)?;
+                    listeners.push((listener, endpoint));
+                }
+                (registry, listeners)
             }
         };
         let (traffic, metering) = match metering {
@@ -176,12 +191,7 @@ impl Controller {
                     None=>std::future::pending().await,
                 }
             }=>result,
-            result=async {
-                match self.routes {
-                    Some((listener,transport))=>routes::run(self.db.clone(),listener,transport).await,
-                    None=>std::future::pending().await,
-                }
-            }=>result,
+            result=routes::run(self.db.clone(),self.routes)=>result,
             result=async {
                 match self.metering {
                     Some((listener,transport))=>metering::run(self.db.clone(),listener,transport).await,

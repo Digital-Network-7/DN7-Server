@@ -336,6 +336,18 @@ pub(crate) fn relay(
     keys: &mut Keys,
     path: &'static str,
 ) -> Result<(Transport<()>, Validity)> {
+    relay_as(files, address, keys, path, ())
+}
+
+/// Bind identity to the authenticated listener profile. Wire input cannot
+/// choose the node that owns a particular socket.
+pub(crate) fn relay_as<R: Copy + Send + Sync + 'static>(
+    files: &Files,
+    address: SocketAddr,
+    keys: &mut Keys,
+    path: &'static str,
+    role: R,
+) -> Result<(Transport<R>, Validity)> {
     let ca = files.read("control-ca.der")?;
     let server = files.read("control.der")?;
     let peer = files.read("instance.der")?;
@@ -343,7 +355,7 @@ pub(crate) fn relay(
         .intersect(Validity::read(&server)?)
         .intersect(Validity::read(&peer)?);
     let mut transport = Transport::new(address, keys, ca, server, files.read("control.key")?)?;
-    transport.pin(keys, peer, path, ())?;
+    transport.pin(keys, peer, path, role)?;
     Ok((transport, validity))
 }
 

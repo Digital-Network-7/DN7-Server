@@ -12,6 +12,16 @@ Add an optional positive UTC second `expires_at` to the Server’s `routes.json`
 
 Migration 0020 preserves the logical device ID, monotonically increasing binding revision, Relay identifiers and retirement times. Repeat reads and process restarts keep the same revision. Credentials and lease epochs follow the separate Route V1 protocol. The control link, tickets and renewals expire no later than the retirement boundary. A missing successor leaves a warning window for the last 48 hours and stops standby at expiry. Enrollment and heartbeat remain independent.
 
+## Same-region standby handover
+
+In an isolated standby authority, set `region` to `mainland` or `overseas` and list approved Relay UUIDs in `alternates` on the primary Server profile. Place each additional profile in a private child directory named exactly after its UUID, with the same five files below, a matching `relay_id`, an explicit region and separate keys, listener, standby address, instance and peer IDs. One installation can only be approved in one partition. Each node ID retains its operator partition across restarts. This designation does not establish the Agent’s private network egress location.
+
+Multi-node standby requires a placement-aware client. Every listener authenticates its Relay independently. A failure or reconnect invalidates only the grants issued to that exact generation. The first eligible node stays bound to the device. For mainland profiles, designate Beijing as the root. An alternative must have lower comparable latency to displace an eligible Beijing node at first selection. Optionally include a trusted operator `path` object on a peer with `rtt_us`, `observed_ms` and `valid_until_ms`. Use the same measurement method across peers. Samples expire in at most five minutes. Unknown or expired measurements confer no speed advantage.
+
+A connected, authorized replacement must outlive the retiring node. At 48 hours remaining, the Agent reads its plan and initiates a new standby. Server checks the live control generation and the offered revision again. Only a successful challenge confirmation commits the new binding and advances the route journal in the same database transaction. An interrupted proof cannot publish the replacement. After restart, the new assignment remains in force. A disconnected Relay before cutover can suspend new grants. This path does not implement emergency failover.
+
+Multi-node operation currently covers **standby only**. Server refuses this configuration together with terminal, transfer, metering or single physical budget listeners. Their data-plane policies still refer to one physical Relay. No bytes from a terminal, file or private network can traverse standby. Use `cargo test --frozen --test api agent::routes` for proof, rollback, partition and isolation checks.
+
 ## Configure the three peers
 
 Start with the [local Agent setup](agents.md). Leave `--routes-dir` unset to retain the original Agent V1 decoder. Enabling standby also requires `--agent-dir`. Keep each role's directory outside the repository with mode `0700`. Server reads the following files from its own standby directory.

@@ -19,18 +19,30 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(30);
 
-pub(crate) async fn run(db: Store, listener: TcpListener, transport: Transport) -> io::Result<()> {
-    transport.run(db, listener, 8, connection).await
+pub(crate) async fn run(db: Store, listeners: Vec<(TcpListener, Transport)>) -> io::Result<()> {
+    if listeners.is_empty() {
+        return std::future::pending().await;
+    }
+    // Keep every listener owned by the Controller. A failed listener stops
+    // the service and drops the remaining tasks without detaching workers.
+    let mut running = listeners
+        .into_iter()
+        .map(|(listener, transport)| transport.run(db.clone(), listener, 8, connection))
+        .collect::<futures_util::stream::FuturesUnordered<_>>();
+    running
+        .next()
+        .await
+        .unwrap_or_else(|| Err(io::Error::other("standby listeners closed")))
 }
 
 async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Result<()> {
-    let (socket, ()) = timeout(TIMEOUT, transport.accept(io, v1::MAX_BYTES)).await??;
+    let (socket, identity) = timeout(TIMEOUT, transport.accept(io, v1::MAX_BYTES)).await??;
     let (epoch, channel) = db
-        .coordinated(|tx, _, registry| registry.routes.connect(tx))
+        .coordinated(move |tx, _, registry| registry.routes.connect(tx, identity))
         .await
         .map_err(|_| "standby unavailable")?;
     let result = serve(&db, epoch, channel, socket).await;
-    db.coordinated(move |tx, _, registry| registry.routes.disconnect(tx, epoch))
+    db.coordinated(move |tx, _, registry| registry.routes.disconnect(tx, identity, epoch))
         .await
         .map_err(|_| "standby closed")?;
     result

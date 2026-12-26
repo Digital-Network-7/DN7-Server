@@ -4,6 +4,7 @@ use crate::{
     error::{Error, Result},
     transport::Validity,
 };
+use dn7_policy::networks::Region;
 use dn7_policy::{
     MAX_TIME,
     binding::{Binding, Node},
@@ -11,6 +12,41 @@ use dn7_policy::{
 use dn7_protocol::types::{DeviceId, RelayId};
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::time::Instant;
+
+pub(super) fn partition(tx: &Transaction<'_>, relay: RelayId) -> Result<Option<Region>> {
+    let name: Option<String> = tx
+        .query_row(
+            "SELECT region FROM route_partitions WHERE relay_id=?",
+            [relay.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match name.as_deref() {
+        Some("mainland") => Ok(Some(Region::Mainland)),
+        Some("overseas") => Ok(Some(Region::Overseas)),
+        None => Ok(None),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+/// Configuration changes cannot move a published node across partitions.
+pub(super) fn remember(tx: &Transaction<'_>, relay: RelayId, region: Option<Region>) -> Result<()> {
+    if let Some(saved) = partition(tx, relay)? {
+        if Some(saved) != region {
+            return Err(Error::InvalidInput);
+        }
+    } else if let Some(region) = region {
+        let value = match region {
+            Region::Mainland => "mainland",
+            Region::Overseas => "overseas",
+        };
+        changed(tx.execute(
+            "INSERT INTO route_partitions(relay_id,region) VALUES(?,?)",
+            params![relay.to_string(), value],
+        )?)?;
+    }
+    Ok(())
+}
 
 pub(super) struct Retirement {
     node: Node,
