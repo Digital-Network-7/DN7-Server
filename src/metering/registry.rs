@@ -2,6 +2,8 @@
 //! current metering generation can change its journal. Disconnecting the
 //! meter also withdraws the corresponding business connection.
 mod boundary;
+#[cfg(test)]
+mod pressure;
 use super::{
     Service,
     ledger::{self, Failure, Ledger},
@@ -319,10 +321,13 @@ impl Registry {
             if stopped || now >= item.until || !item.validity.live(now) {
                 ledger::drain(tx, item.scope)?
             }
-            if !ledger::active(tx, item.scope)? {
-                self.outbox.push(item.scope)
-            }
         }
+        // Include both the durable changes made by this transaction and
+        // every deadline or node-driven drain above before publishing stops.
+        self.outbox.extend(ledger::inactive(
+            tx,
+            self.live.values().map(|item| item.scope),
+        )?);
         for scope in &self.outbox {
             self.live.remove(&scope.allocation_id);
         }

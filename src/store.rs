@@ -503,6 +503,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
 mod tests {
     mod background;
     mod metering;
+    mod pressure;
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;

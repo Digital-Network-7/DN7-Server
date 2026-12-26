@@ -101,6 +101,81 @@ fn denied(code: Denial) -> Failure {
 }
 
 #[test]
+fn active_scan_skips_history_and_unrelated_controls() {
+    use rusqlite::StatementStatus;
+
+    let (mut db, b) = db();
+    let tx = db.transaction().unwrap();
+    let control = peer();
+    let share = grant(&tx, &b, &request(control), N).unwrap();
+    tx.execute_batch(
+        "WITH RECURSIVE rows(i) AS (
+        VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<4224
+    )
+    INSERT INTO traffic_allocations(
+        allocation_id,owner_id,period,control_id,phase,permission,totals,expires_ms,rate_until_ms)
+    SELECT 'fixture-'||i,owner_id,period,'other-'||i,
+           CASE WHEN i<=4096 THEN 'orphaned' ELSE 'active' END,
+           permission,totals,expires_ms,rate_until_ms
+    FROM traffic_allocations CROSS JOIN rows;",
+    )
+    .unwrap();
+    let mut scan = tx.prepare(ACTIVE_FOR_CONTROL).unwrap();
+    let ids = scan
+        .query_map([control.control_id.to_string()], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ids, [share.scope.allocation_id.to_string()]);
+    assert_eq!(scan.get_status(StatementStatus::FullscanStep), 0);
+}
+
+#[test]
+fn active_scan_retains_only_the_matching_generation_after_a_revocation() {
+    let (mut db, a) = db();
+    let tx = db.transaction().unwrap();
+    let b = spec(id());
+    tx.execute(
+        "INSERT INTO accounts(id,email,password_hash,created_at)
+         VALUES(?,'b@example.invalid','fixture',0)",
+        [b.owner_id.to_string()],
+    )
+    .unwrap();
+    let peer = peer();
+    let first = grant(&tx, &a, &request(peer), N).unwrap().scope;
+    let other = grant(&tx, &b, &request(peer), N).unwrap().scope;
+    let absent = Scope {
+        allocation_id: id(),
+        ..first
+    };
+    let stale = Scope {
+        control_id: id(),
+        ..first
+    };
+    let check = |scope| {
+        let retired = inactive(&tx, [scope, other, absent])
+            .unwrap()
+            .collect::<std::collections::HashSet<_>>();
+        for s in [scope, other, absent] {
+            assert_eq!(retired.contains(&s), !active(&tx, s).unwrap());
+        }
+        assert!(!retired.contains(&other));
+        assert!(retired.contains(&absent));
+        retired.contains(&scope)
+    };
+    assert!(!check(first));
+    assert!(check(stale));
+    tx.execute(
+        "UPDATE accounts SET suspended=1 WHERE id=?",
+        [a.owner_id.to_string()],
+    )
+    .unwrap();
+    assert!(check(first));
+}
+
+#[test]
 fn simultaneous_tasks_reuse_one_share_and_renewal_is_time_only() {
     let (mut db, b) = db();
     let tx = db.transaction().unwrap();

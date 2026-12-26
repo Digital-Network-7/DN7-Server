@@ -284,6 +284,37 @@ fn message(kind: &str, payload: Value) -> Value {
     json!({"v":1,"type":kind,"request_id":Uuid::new_v4(),"payload":payload})
 }
 
+/// Preserve a real pairing when the test restarts with the file and terminal roles.
+pub(super) struct Paired(Rig, Value);
+impl Paired {
+    pub async fn prepare() -> Self {
+        let mut rig = Rig::new().await;
+        let binding = rig.bind(0, None).await;
+        rig.service.abort();
+        let _ = (&mut rig.service).await;
+        rig.app = Router::new();
+        Self(rig, binding)
+    }
+    pub fn data(&self) -> &Data {
+        &self.0.data
+    }
+    pub fn config(&self) -> &Data {
+        &self.0.config.path
+    }
+    pub async fn connect(&self) -> (Socket, Value) {
+        self.0.connect(0, &self.1, false).await
+    }
+    pub async fn heartbeat(peer: &mut Socket, control: &Value, seq: u64) {
+        let reply = rpc(
+            peer,
+            "agent.heartbeat",
+            json!({"control":control,"seq":seq.to_string()}),
+        )
+        .await;
+        assert_eq!(reply["type"], "agent.received");
+    }
+}
+
 fn owner_message(path: &str, payload: Value) -> Value {
     message(
         match path {

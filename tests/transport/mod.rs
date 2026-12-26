@@ -95,8 +95,12 @@ pub(super) async fn dial(
 
 /// Provision real browser-owned metadata to test both independent control roles.
 pub(super) async fn asset(app: &Router, hostname: &str) -> (Browser, Value) {
+    asset_for(app, hostname, "owner@example.invalid").await
+}
+
+pub(super) async fn asset_for(app: &Router, hostname: &str, email: &str) -> (Browser, Value) {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-    let alice = register(app, "owner@example.invalid").await;
+    let alice = register(app, email).await;
     let owner = empty(app, alice.request("GET", "auth/me"), 200).await.value["user"]["id"].clone();
     let name = json_req(app, alice.request("POST", "identities"), identity(), 201)
         .await

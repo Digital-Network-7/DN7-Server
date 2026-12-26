@@ -61,7 +61,7 @@ impl Relay {
         transport::dial(self.control, identity, path).await
     }
 
-    async fn open(&self) -> Socket {
+    pub(super) async fn open(&self) -> Socket {
         timeout(WAIT, self.dial(&self.identity, "/relay/v1/control"))
             .await
             .unwrap()
@@ -191,7 +191,7 @@ async fn read(peer: &mut Socket) -> Down {
     control::decode_server(text.as_bytes()).unwrap()
 }
 
-async fn exchange(peer: &mut Socket, up: Up) -> Down {
+pub(super) async fn exchange(peer: &mut Socket, up: Up) -> Down {
     let packet = control::encode_relay(&up).unwrap();
     peer.send(Message::text(String::from_utf8(packet).unwrap()))
         .await
@@ -213,7 +213,7 @@ fn redeem(issued: &http::Issued) -> Up {
     }))
 }
 
-async fn accept(peer: &mut Socket, issued: &http::Issued) -> Accepted {
+pub(super) async fn accept(peer: &mut Socket, issued: &http::Issued) -> Accepted {
     let up = redeem(issued);
     let Up::Redeem(ref r) = up else {
         unreachable!()
@@ -257,7 +257,7 @@ fn progress(grant: &Accepted, state: SessionState, seq: u64) -> Correlated<Progr
     })
 }
 
-fn renewal(grant: &Accepted, seq: u64) -> Up {
+pub(super) fn renewal(grant: &Accepted, seq: u64) -> Up {
     Up::Renew(message(Renew {
         session_id: grant.session_id,
         session_lease_id: grant.session_lease_id,
@@ -265,7 +265,7 @@ fn renewal(grant: &Accepted, seq: u64) -> Up {
     }))
 }
 
-async fn advance(peer: &mut Socket, grant: &Accepted, state: SessionState, seq: u64) {
+pub(super) async fn advance(peer: &mut Socket, grant: &Accepted, state: SessionState, seq: u64) {
     let p = progress(grant, state, seq);
     assert_eq!(exchange(peer, Up::Progress(p)).await, Down::Progressed(p));
 }

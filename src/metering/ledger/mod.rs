@@ -261,7 +261,43 @@ pub(super) fn drain(tx: &Transaction<'_>, scope: Scope) -> error::Result<()> {
     Ok(())
 }
 
-pub(super) fn active(tx: &Transaction<'_>, scope: Scope) -> error::Result<bool> {
+const ACTIVE_FOR_CONTROL: &str =
+    "SELECT allocation_id FROM traffic_allocations INDEXED BY one_meter_share
+     WHERE control_id=? AND phase='active'";
+
+/// Use one indexed lookup per live control generation. The partial index
+/// excludes history and only the bounded in-memory grants need scratch space.
+pub(super) fn inactive(
+    tx: &Transaction<'_>,
+    scopes: impl IntoIterator<Item = Scope>,
+) -> error::Result<impl Iterator<Item = Scope>> {
+    use std::collections::HashMap;
+    let mut by_control = HashMap::new();
+    for scope in scopes {
+        by_control
+            .entry(scope.control_id)
+            .or_insert_with(HashMap::new)
+            .insert(scope.allocation_id.to_string(), scope);
+    }
+    let mut stmt = tx.prepare_cached(ACTIVE_FOR_CONTROL)?;
+    for (control, missing) in &mut by_control {
+        let mut rows = stmt.query([control.to_string()])?;
+        while let Some(row) = rows.next()? {
+            let id = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| error::Error::Unavailable)?;
+            missing.remove(id);
+            if missing.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(by_control.into_values().flat_map(HashMap::into_values))
+}
+
+#[cfg(test)]
+fn active(tx: &Transaction<'_>, scope: Scope) -> error::Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM traffic_allocations WHERE
         allocation_id=? AND control_id=? AND phase='active')",
