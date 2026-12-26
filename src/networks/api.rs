@@ -48,7 +48,7 @@ fn current(tx: &Transaction<'_>, uid: &str) -> Result<i64> {
 fn snapshot(tx: &Transaction<'_>, uid: &str, now: i64) -> Result<Snapshot> {
     let revision = current(tx, uid)?;
     let membership = Membership::current(tx, uid)?;
-    let plan = tier(membership.plan);
+    let plan = membership.plan.entitlement();
     let mut items = items(tx, uid)?;
     let active = items.iter().filter(|i| i.state == Status::Eligible).count();
     let notice_days = if forecast(&mut items, membership)? {
@@ -118,7 +118,7 @@ async fn create(
     let name = validation::label(&input.name, 1, 48)?;
     let key = name.to_lowercase();
     change(&state, session, version, move |tx, uid, now| {
-        let plan = tier(Membership::current(tx, uid)?.plan);
+        let plan = Membership::current(tx, uid)?.plan.entitlement();
         if !plan.permits(input.region) {
             return Err(Error::NetworkRegion);
         }

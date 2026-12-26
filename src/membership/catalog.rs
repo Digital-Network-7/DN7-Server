@@ -83,17 +83,29 @@ impl Catalog {
         Ok(catalog)
     }
     fn tiers(&self) -> [Tier; 3] {
-        let tier = |plan, speed_mbps, priority, limits| Tier {
-            plan,
-            speed_mbps,
-            priority,
-            limits,
-        };
-        [
-            tier(Plan::Free, 10, 3, self.free),
-            tier(Plan::Pro, 30, 2, self.pro),
-            tier(Plan::Ultra, 30, 1, self.ultra),
-        ]
+        const PLANS: [Plan; 3] = [Plan::Free, Plan::Pro, Plan::Ultra];
+        // Both public Mbps and the V1 u32 bits/s field must be exact.
+        const {
+            let mut i = 0;
+            while i < PLANS.len() {
+                let rate = PLANS[i].entitlement().peak_bps();
+                assert!(rate > 0 && rate <= u32::MAX as u64 && rate.is_multiple_of(1_000_000));
+                i += 1;
+            }
+        }
+        PLANS.map(|plan| {
+            let policy = plan.entitlement();
+            Tier {
+                plan,
+                speed_mbps: policy.peak_bps() as u32 / 1_000_000,
+                priority: policy.priority(),
+                limits: match plan {
+                    Plan::Free => self.free,
+                    Plan::Pro => self.pro,
+                    Plan::Ultra => self.ultra,
+                },
+            }
+        })
     }
 
     pub(super) fn offers_at(&self, observed_at: i64) -> [Offer; 3] {
@@ -117,6 +129,31 @@ impl Catalog {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn catalog_and_traffic_grants_match_the_core_policy() {
+        use dn7_policy::networks::Tier as Entitlement;
+        let limits = Limits {
+            monthly_high_speed_bytes: Some(ByteCount::new(123)),
+            overage_kbps: Some(1000),
+        };
+        let catalog = Catalog {
+            free: limits,
+            pro: limits,
+            ultra: limits,
+        };
+        let expected = [Entitlement::Free, Entitlement::Pro, Entitlement::Ultra];
+        for (offer, policy) in catalog.offers_at(0).into_iter().zip(expected) {
+            let tier = offer.tier;
+            let traffic = catalog.policy(tier.plan).unwrap();
+            assert_eq!(u64::from(tier.speed_mbps) * 1_000_000, policy.peak_bps());
+            assert_eq!(tier.priority, policy.priority());
+            assert_eq!(u64::from(traffic.bps), policy.peak_bps());
+            assert_eq!(traffic.priority, policy.priority());
+            assert_eq!(traffic.monthly, 123);
+            assert_eq!(traffic.reduced_bps, Some(1_000_000));
+        }
+    }
 
     #[test]
     fn pro_discount_ends_at_midnight_in_beijing() {

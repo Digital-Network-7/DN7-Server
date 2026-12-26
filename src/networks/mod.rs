@@ -7,7 +7,7 @@ pub(crate) use api::routes;
 
 use crate::{
     error::{Error, Result},
-    membership::{self, Membership, Plan},
+    membership::{self, Membership},
 };
 use dn7_policy::{
     DAY,
@@ -16,13 +16,6 @@ use dn7_policy::{
 use rusqlite::{Row, Transaction, params};
 use serde::Serialize;
 
-pub(crate) fn tier(plan: Plan) -> Tier {
-    match plan {
-        Plan::Free => Tier::Free,
-        Plan::Pro => Tier::Pro,
-        Plan::Ultra => Tier::Ultra,
-    }
-}
 fn region_name(r: Region) -> &'static str {
     match r {
         Region::Mainland => "mainland",
@@ -156,7 +149,7 @@ fn reconcile(tx: &Transaction<'_>, uid: &str, now: i64) -> Result<()> {
         r.get::<_, bool>(0)
     })?;
     let mut list = items(tx, uid)?;
-    let next = states(&list, tier(member.plan))?;
+    let next = states(&list, member.plan.entitlement())?;
     for (item, state) in list.iter_mut().zip(next) {
         if state != item.state || item.disabled != disabled {
             let changed = tx.execute(

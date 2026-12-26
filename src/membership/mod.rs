@@ -22,6 +22,15 @@ pub(crate) enum Plan {
 }
 
 impl Plan {
+    pub(crate) const fn entitlement(self) -> dn7_policy::networks::Tier {
+        use dn7_policy::networks::Tier;
+        match self {
+            Self::Free => Tier::Free,
+            Self::Pro => Tier::Pro,
+            Self::Ultra => Tier::Ultra,
+        }
+    }
+
     pub(crate) fn read(raw: &str) -> Result<Self> {
         match raw {
             "free" => Ok(Self::Free),
