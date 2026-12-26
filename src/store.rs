@@ -814,6 +814,20 @@ mod tests {
     }
 
     #[test]
+    fn bundled_sqlite_is_patched_and_preserves_checked_unsigned_values() {
+        // RUSTSEC-2026-0459. Also verify the library linked at runtime.
+        assert!(rusqlite::version_number() >= 3_054_000);
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let roundtrip = |n| db.query_row("SELECT ?1", [n], |r| r.get::<_, u64>(0));
+        assert_eq!(roundtrip(i64::MAX as u64).unwrap(), i64::MAX as u64);
+        assert!(roundtrip(i64::MAX as u64 + 1).is_err());
+        assert!(
+            db.query_row("SELECT -1", [], |r| r.get::<_, usize>(0))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn migration_is_repeatable_and_detects_changed_or_newer_history() {
         let root = Temp::new();
         let mut db = connect(&root.0).unwrap();
