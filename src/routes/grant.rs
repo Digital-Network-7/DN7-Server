@@ -218,6 +218,17 @@ mod tests {
     }
 
     #[test]
+    fn fractionally_issued_grants_end_before_the_control_deadline() {
+        let end = UNIX_EPOCH + Duration::from_secs(10);
+        let issued = end - Duration::from_micros(9_123_500);
+        let whole = NonZeroU32::new(9_123).unwrap();
+        assert_eq!(
+            deadline(issued, whole).unwrap(),
+            end - Duration::from_millis(1)
+        );
+    }
+
+    #[test]
     fn ticket_checks_independent_absolute_and_monotonic_bounds() {
         for bound in 0..3 {
             let (key, mut grant, open) = fixture();

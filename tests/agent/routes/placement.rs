@@ -168,7 +168,27 @@ async fn an_active_standby_expires_without_an_agent_poll_or_a_client_clock() {
         .await;
     check(&rig, &binding, false).await;
     expect_revoked(&mut agent, &active).await;
-    closed(&mut relay).await;
+    // Issued leases are truncated to whole milliseconds. Maintenance may
+    // retire the grant just before the control socket reaches its own hard
+    // deadline. Accept only that exact unsolicited stop, then require EOF
+    // within the original timeout. No extra reply can follow it.
+    timeout(WAIT, async {
+        let mut end = relay.next().await;
+        if let Some(Ok(Frame::Text(ref raw))) = end {
+            let frame = route::decode(Flow::RelayDown, raw.as_bytes()).unwrap();
+            assert!(frame.request_id.is_none());
+            assert!(matches!(frame.body, route::Body::Stop(_)));
+            let record: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(record["payload"], active);
+            end = relay.next().await;
+        }
+        assert!(matches!(
+            end,
+            None | Some(Err(_)) | Some(Ok(Frame::Close(_)))
+        ));
+    })
+    .await
+    .unwrap();
     let blocked = snapshot(&mut agent, &control).await;
     assert_eq!(blocked["current"]["relay"], standby.config["relay_id"]);
     assert_eq!(blocked["current"]["expires_at"], expires);
