@@ -70,6 +70,22 @@ Watch `attention`, `health`, `disk_low`, `overdue_full`, per-stream `awaiting_re
 
 Sizes use MiB. The example caps one plaintext backup at 8192, reserves 1024 of free space and stops a read if the WAL grows by more than 256. Allow space for the active database, WAL, plaintext staging, encrypted artifacts, readback and backlog. The worker uses the [SQLite online backup API](https://www.sqlite.org/backup.html) in roughly 1 MiB steps with yields and a ten-minute read limit. Each incremental batch is capped at 256 MiB, one million records and a 90-second capture window. Each read burst covers at most 64 groups. Timeout or failed validation preserves the original data and the last committed cursor.
 
+### Interrupted transfers and blocked queues
+
+Keep a copy of the spool and key before upgrading a worker. The first writer migrates a recognized queue transactionally after checking its identity and configured destination. Older workers cannot open the upgraded queue. Read-only status leaves an older queue unchanged.
+
+- Require [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) on both PUT and multipart completion. Test the provider with disposable data first. A conflict requires a full matching readback. An unknown gateway error or bare 404 cannot authorize a re-upload.
+- If completion was interrupted, the worker first tries to restore the remote object against the authenticated local manifest and queue digest, even when the local payload is missing. A confirmed `InvalidPart` can restart part submission under the same upload ID. A confirmed `NoSuchUpload` can restart the upload. For disappearance after an acknowledged upload, two explicit `NoSuchKey` observations at least 60 seconds apart are required. Before re-staging, the payload and manifest must both be absent remotely and the local copy must restore successfully.
+- Check each stream's `oldest_pending`, including its batch, phase, `first_missing_ms`, `repair_attempts` and `repair_blocked`. More than ten queued batches or a pending head older than a day raises attention with remote sync enabled. Check `schedule_state` and `last_verified_created_ms` as well. A recent upload of an old snapshot may still leave a recovery gap.
+- After one automatic repair, repeated loss returns `repair_required`. Preserve the queue and artifacts. Check the endpoint, lifecycle policy, available space, missing parts and any existing proof. A matching object can still settle by readback. If the cause is fixed, grant one more repair to the exact blocked head using the values from `oldest_pending.batch`.
+
+```sh
+dn7-backup permit-repair "$CONFIG" full "$CREATED_MS" "$BATCH_ID"
+dn7-backup sync "$CONFIG"
+```
+
+Use `metering` for the other stream. The permit makes no network request and clears no history. The next sync must collect evidence again. Never skip a batch, overwrite an unfamiliar object, or use this status to authorize deletion.
+
 ### Changing the size limit
 
 Check `building` and `awaiting_remote` before reducing `max_mib`. Finish pending work where possible. Stored byte counts describe encrypted files and cannot tell you the required plaintext limit.
@@ -82,7 +98,7 @@ Upgrade Server and the worker together. [Schema 31](../migrations/0031_metering_
 
 New metering JSONL headers use format 2. For batches ending at an event, the authenticated manifest records the first seal covering that event in `inventory.range.seal`, including its `through_event` and `id`. Multiple batches can share one seal. Before extending the archive, the worker checks that identity in the source and verifies the last frame. A mismatch stops incremental capture with `integrity`. Keep both histories isolated and reconcile the missing records. A seal proves neither settlement nor eligibility for deletion.
 
-The encrypted container and queue schema remain unchanged. Keep the original queue, keys and destination for status checks, uploads of existing artifacts and recovery. The worker can still restore format 1 archives from schemas 28–30. If the last archived cursor already reached events without a seal, further incremental capture returns `schema`. Start a separate queue in an empty private directory with a new remote prefix and export from the beginning. Reconcile overlapping evidence before using it. An upgrade cannot retroactively establish which database branch produced an old batch.
+The encrypted container format is unchanged. The queue now tracks bounded transfer recovery. Keep the original queue, keys and destination for status checks, uploads of existing artifacts and recovery. The worker can still restore format 1 archives from schemas 28–30. If the last archived cursor already reached events without a seal, further incremental capture returns `schema`. Start a separate queue in an empty private directory with a new remote prefix and export from the beginning. Reconcile overlapping evidence before using it. An upgrade cannot retroactively establish which database branch produced an old batch.
 
 ## Verification and recovery
 
@@ -100,5 +116,17 @@ dn7-backup restore-remote "$CONFIG" metering "$ARCHIVE_MS" "$ARCHIVE_ID" "$OTHER
 ```
 
 Both commands accept either kind. A full restore produces `control.sqlite3`. A metering restore produces `metering.jsonl` for reconciliation. The worker never merges rows or starts Server. With different filesystems the private target parent holds the temporary plaintext. Inspect it after an interrupted restore. Never run broad wildcard cleanup.
+
+### If the database and backup catalog are both lost
+
+Leave damaged files untouched. From independent records, select the exact environment, dataset, key, kind, creation time in milliseconds and batch UUID. Copy just `UUID.blob` and `UUID.manifest` into a separate private directory, substituting the bare UUID. The directory and files may be read-only (0500 and 0400). Reject links, additional files and mixed batches.
+
+Use a private recovery configuration with the same identifiers and sufficient limits. Its `source` can be missing. Pre-create an empty private `state` directory and omit S3. Select a new directory under a separate private parent with room for the plaintext.
+
+```sh
+dn7-backup restore-pair "$CONFIG" full "$CREATED_MS" "$BATCH_ID" "$PAIR_DIRECTORY" "$NEW_DIRECTORY"
+```
+
+This explicit path never reads or recreates a queue, contacts storage or starts Server. The other commands never fall back to it. Check for `verification=single_pair` and compare the returned batch, schema and contents with independent records. A single `metering` batch returns `chain_verified=false`. Check adjacent authenticated manifests, seals, cursors and the underlying ledger before relying on continuity. Preserve the original files and audit evidence. After interruption, inspect the private output parent for staging files.
 
 **Keep the restored authority isolated.** Backups preserve access as of capture. Reconcile later revocations, password and key changes, session state, accounting corrections, frozen reservations and upload history. Preserve separate copies of installation material, mail keys, configuration, the backup catalog and any other required files. The database backup excludes those files. Verify the restored dataset against the exact release and reconcile missing transactions before considering service cutover. Never run two authorities for the same live dataset.
