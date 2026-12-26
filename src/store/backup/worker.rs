@@ -123,11 +123,9 @@ fn client(cfg: &Config) -> Result<s3::Client> {
     )
 }
 
-fn health<T>(db: &Connection, task: &str, ts: i64, result: Result<T>) -> Result<T> {
-    let error = result
-        .as_ref()
-        .err()
-        .map(|e| serde_json::to_string(e).map_err(|_| Error::Integrity))
+pub(super) fn health(db: &Connection, task: &str, ts: i64, failure: Option<Error>) -> Result<()> {
+    let error = failure
+        .map(|e| serde_json::to_string(&e).map_err(|_| Error::Integrity))
         .transpose()?;
     db.execute(
         "INSERT INTO health(task,checked_ms,success_ms,last_error,failures)
@@ -136,7 +134,14 @@ fn health<T>(db: &Connection, task: &str, ts: i64, result: Result<T>) -> Result<
         last_error=?3,failures=CASE WHEN ?3 IS NULL THEN 0 ELSE min(health.failures+1,1000000) END",
         params![task,ts,error]
     )?;
-    result
+    Ok(())
+}
+
+pub(super) fn remote_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Full => "send_full",
+        Kind::Metering => "send_metering",
+    }
 }
 
 fn send_pending(c: &Catalog<'_>, kind: Kind) -> Result<Option<Batch>> {
@@ -168,23 +173,24 @@ fn cycle(c: &Catalog<'_>, action: &str, now: i64) -> Result<Value> {
         if !force && action != "run" {
             continue;
         }
-        let start = if force || c.pending(Some(kind), true)?.is_some() {
-            Ok(true)
-        } else {
-            due(c, kind, now)
-        };
-        if matches!(start, Ok(false)) {
+        // A manual capture can be useful during a scheduling outage, but
+        // cannot repair a future automatic watermark. Reaping a reservation
+        // alone proves neither a successful capture nor an empty window.
+        let schedule = due(c, kind, now);
+        if !force && schedule == Ok(false) && c.pending(Some(kind), true)?.is_none() {
             continue;
         }
-        match health(
-            &c.db,
-            label(kind),
-            now,
-            start.and_then(|_| local(c, kind, now, force)),
-        ) {
-            Ok(Some(batch)) => built.push(batch),
-            Ok(None) => (),
+        match local(c, kind, now, force) {
+            Ok(captured) => {
+                if let Some(batch) = captured {
+                    built.push(batch);
+                }
+                if captured.is_some() || (!force && schedule == Ok(true)) || schedule.is_err() {
+                    health(&c.db, label(kind), now, schedule.err())?;
+                }
+            }
             Err(e) => {
+                health(&c.db, label(kind), now, Some(e))?;
                 failure.get_or_insert(e);
             }
         }
@@ -193,15 +199,12 @@ fn cycle(c: &Catalog<'_>, action: &str, now: i64) -> Result<Value> {
     // being uploaded. Keep separate health for each remote queue.
     if action == "sync" || (action == "run" && c.config.remote().is_ok()) {
         c.config.remote()?;
-        for (kind, task) in [(Kind::Metering, "send_metering"), (Kind::Full, "send_full")] {
-            if c.pending(Some(kind), false)?.is_none() {
-                continue;
-            }
-            let result = send_pending(c, kind);
-            match health(&c.db, task, super::now_ms()?, result) {
+        for kind in [Kind::Metering, Kind::Full] {
+            match send_pending(c, kind) {
                 Ok(Some(batch)) => sent.push(batch),
                 Ok(None) => (),
                 Err(e) => {
+                    health(&c.db, remote_label(kind), super::now_ms()?, Some(e))?;
                     failure.get_or_insert(e);
                 }
             }

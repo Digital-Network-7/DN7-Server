@@ -281,13 +281,18 @@ impl<'a> Catalog<'a> {
     pub(super) fn verified(&self, b: Batch, now: i64) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         if tx.execute(
-            "UPDATE jobs SET phase=5,verified_ms=?,upload=NULL WHERE id=? AND phase=4",
-            params![now, b.id.as_bytes()],
+            "UPDATE jobs SET phase=5,verified_ms=?1,upload=NULL
+             WHERE id=?2 AND kind=?3 AND created_ms=?4 AND phase=4 AND seq=(
+                SELECT min(seq) FROM jobs WHERE kind=?3 AND phase BETWEEN 1 AND 4
+             )",
+            params![now, b.id.as_bytes(), b.kind as i64, b.created_ms],
         )? != 1
         {
             return Err(Error::Integrity);
         }
         tx.execute("DELETE FROM parts WHERE job=?", [b.id.as_bytes()])?;
+        // A crash must not leave a verified queue head reporting its old failure.
+        super::worker::health(&tx, super::worker::remote_label(b.kind), now, None)?;
         tx.commit()?;
         Ok(())
     }
