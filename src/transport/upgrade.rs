@@ -7,7 +7,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const LIMIT: usize = 8192;
+use dn7_protocol::handshake::MAX_UPGRADE_BYTES as LIMIT;
 
 struct Header {
     request: String,

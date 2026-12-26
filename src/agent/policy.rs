@@ -69,8 +69,16 @@ pub(crate) fn load(dir: &Path, keys: &mut Keys) -> Result<(Policy, Transport)> {
                 key: transport.pin(keys, cert, path, Peer { slot, role })?,
             })
         };
-        let enrollment = pin(Role::Enrollment, "enrollment", "/agent/v1/enrollment")?;
-        let control = pin(Role::Control, "control", "/agent/v1/control")?;
+        let enrollment = pin(
+            Role::Enrollment,
+            "enrollment",
+            dn7_protocol::handshake::ENROLLMENT_PATH,
+        )?;
+        let control = pin(
+            Role::Control,
+            "control",
+            dn7_protocol::handshake::AGENT_PATH,
+        )?;
         if slots
             .insert(
                 slot,

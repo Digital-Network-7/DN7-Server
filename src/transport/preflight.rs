@@ -12,7 +12,7 @@ use tokio::{net::TcpListener, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 pub(super) const HOST: &str = "api.dn7.cn";
-const PATH: &str = "/relay/v1/preflight";
+use dn7_protocol::handshake::PREFLIGHT_PATH as PATH;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -10,7 +10,7 @@ mod validity;
 pub(crate) use validity::Validity;
 
 use crate::error::{Error, Result};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use dn7_protocol::handshake::{self, Peer};
 use ring::digest::{SHA256, digest};
 use std::{
     collections::{HashMap, HashSet},
@@ -360,39 +360,7 @@ pub(crate) fn relay_as<R: Copy + Send + Sync + 'static>(
 }
 
 fn valid(req: &Request, host: &str, path: &str) -> bool {
-    let headers = req.headers();
-    req.uri()
-        .path_and_query()
-        .is_some_and(|p| p.as_str() == path)
-        && req.uri().scheme().is_none()
-        && req.uri().authority().is_none()
-        && headers
-            .get_all("host")
-            .iter()
-            .map(|h| h.as_bytes())
-            .eq([host.as_bytes()])
-        && [
-            "connection",
-            "upgrade",
-            "sec-websocket-key",
-            "sec-websocket-version",
-        ]
-        .iter()
-        .all(|h| headers.get_all(*h).iter().count() == 1)
-        && STANDARD.decode_slice(&headers["sec-websocket-key"], &mut [0u8; 16]) == Ok(16)
-        && [
-            "origin",
-            "authorization",
-            "proxy-authorization",
-            "idempotency-key",
-            "cookie",
-            "sec-websocket-protocol",
-            "sec-websocket-extensions",
-            "transfer-encoding",
-            "content-length",
-        ]
-        .iter()
-        .all(|h| !headers.contains_key(*h))
+    handshake::valid(req, host, path, Peer::Machine)
 }
 
 #[cfg(test)]

@@ -24,7 +24,11 @@ pub(super) struct Policy {
 
 impl Policy {
     pub fn url(&self) -> String {
-        format!("wss://{}/ws/v1/terminal", self.terminal)
+        format!(
+            "wss://{}{}",
+            self.terminal,
+            dn7_protocol::handshake::TERMINAL_PATH
+        )
     }
 
     fn check(&self, origin: &str) -> Result<()> {
@@ -61,7 +65,11 @@ pub(super) fn load(
     let files = Files::open(dir)?;
     let policy: Policy = crate::json::read(&files.read("relay.json")?)?;
     policy.check(origin)?;
-    let (transport, validity) =
-        transport::relay(&files, policy.control, keys, "/relay/v1/control")?;
+    let (transport, validity) = transport::relay(
+        &files,
+        policy.control,
+        keys,
+        dn7_protocol::handshake::CONTROL_PATH,
+    )?;
     Ok((policy, transport, validity))
 }
