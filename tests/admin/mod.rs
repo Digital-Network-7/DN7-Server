@@ -61,7 +61,7 @@ impl Operator {
             id: result.value["operator"]["id"].as_str().unwrap().to_string(),
         }
     }
-    fn req(&self, method: &str, path: &str) -> Builder {
+    pub(super) fn req(&self, method: &str, path: &str) -> Builder {
         admin_req(method, path)
             .header(header::COOKIE, &self.cookie)
             .header("X-CSRF-Token", &self.csrf)
@@ -604,4 +604,23 @@ async fn network_overview_counts_only_aggregates_and_outstanding_withdrawals() {
         json!({"pending":2,"retrying":0,"acknowledged":0})
     );
     assert_eq!(after["mainland"]["eligible"], 0);
+}
+
+#[tokio::test]
+async fn placement_report_uses_only_the_audited_operator_listener() {
+    let (_data, app, admin, _server, _) = setup(&[("viewer", "observer")]).await;
+    let user = register(&app, "viewer@sample.invalid").await;
+    let path = "overview/placements";
+    empty(&admin, admin_req("GET", path), 401).await;
+    empty(
+        &admin,
+        admin_req("GET", path).header(header::COOKIE, &user.cookie),
+        401,
+    )
+    .await;
+    let viewer = Operator::login(&admin, "viewer").await;
+    let value = empty(&admin, viewer.req("GET", path), 200).await.value;
+    assert_eq!(value["nodes"], json!({"configured":0,"connected":0}));
+    assert!(value["next_handover_at"].is_null());
+    assert_eq!(value["ready"], 0);
 }

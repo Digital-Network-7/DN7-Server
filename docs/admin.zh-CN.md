@@ -48,6 +48,8 @@ target/debug/dn7-server --data-dir .local --admin-dir /path/to/private/admin
 | `POST /auth/login` 携带 `username` 和 `password` | 200，返回 `operator`、`csrf_token` 和 Unix 秒格式的 `expires_at` |
 | `GET /auth/me`、`POST /auth/logout` | 当前登录信息，退出成功后返回 204 |
 | `GET /overview` | 查询时的统计数量和控制连接状态 |
+| `GET /overview/placements` | Relay 在线数、待命就绪数、设备绑定状态与最近一次计划切换时间 |
+| `GET /overview/networks` | 私网分区资格统计与通知回执数量 |
 | `GET /node-budget`、`PUT /node-budget/snapshot`、`PUT /node-budget/mode` | [供应商流量停用线和节点控制](node-budget.zh-CN.md)，仅管理员可写 |
 | `GET /accounts`、`GET /operators`、`GET /audit` | `items` 最多 40 条，`next_cursor` 为后续游标或 null。用户与管理员使用 `after`，审计序号倒序使用 `before`。 |
 | `PUT /accounts/{id}/state` | 204，发送布尔值 `suspended`。 |
@@ -62,3 +64,7 @@ target/debug/dn7-server --data-dir .local --admin-dir /path/to/private/admin
 运行 `cargo test --frozen` 验证[管理员隔离和回滚](../tests/admin/mod.rs)、[独立进程启动](../tests/process.rs)、[终端撤销](../tests/terminal/mod.rs)及 [Agent 退役](../tests/agent/mod.rs)。
 
 仅系统管理员可以[查询及变更个人会员](membership.zh-CN.md)。每次操作须核对独立的权益版本，并明确原因、确认和幂等键。
+
+### 待命统计
+
+每个未撤销、账户未暂停的安装位只计入一种状态。未分配表示没有持久化绑定，未设退役时间表示当前绑定没有到期安排。已计划和待确认都需要已有获准且在线的接替节点，分别处于切换点前后。缺少接替节点表示原节点有退役时间且当前无可用的已下发替代方案。当前节点到期后优先计入已退役。就绪数另外统计已完成双侧确认的在线待命连接。两份只读统计均需私有管理会话并记录概览审计事件，不含联系方式、设备名、安装标识、节点地址或会话内容。

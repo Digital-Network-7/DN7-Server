@@ -14,6 +14,7 @@ use dn7_protocol::{
     types::{RelayId, RequestId},
 };
 use rusqlite::Transaction;
+mod report;
 mod selection;
 use std::{collections::HashMap, num::NonZeroU32, str::FromStr, time::Instant};
 use tokio::sync::{mpsc, watch};

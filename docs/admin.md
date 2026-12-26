@@ -48,6 +48,8 @@ Use paths relative to `/admin/v1`. UTF-8 JSON bodies are limited to 16 KiB. Logi
 | `POST /auth/login` with `username` and `password` | 200 with `operator`, `csrf_token`, `expires_at` (Unix seconds) |
 | `GET /auth/me`, `POST /auth/logout` | Current login or 204 after logout |
 | `GET /overview` | Counts and control connectivity at the observation time |
+| `GET /overview/placements` | Relay connectivity, ready standby count, device assignment states and earliest scheduled handover |
+| `GET /overview/networks` | Regional eligibility totals and delivery receipt counts |
 | `GET /node-budget`, `PUT /node-budget/snapshot`, `PUT /node-budget/mode` | [Provider limits and node admission](node-budget.md), administrator-only writes |
 | `GET /accounts`, `GET /operators`, `GET /audit` | `items` with up to 40 results and `next_cursor` or null. Use `after` for accounts and operators, `before` for descending audit sequences. |
 | `PUT /accounts/{id}/state` | 204. Send a boolean `suspended`. |
@@ -62,3 +64,7 @@ Account and access changes commit with their audit entries. Audit records includ
 Only an administrator can [review and change personal membership](membership.md). Each operation requires its own entitlement revision, reason, confirmation and idempotency key.
 
 Run `cargo test --frozen` for [operator isolation and rollback](../tests/admin/mod.rs), [process startup](../tests/process.rs), [terminal revocation](../tests/terminal/mod.rs) and [Agent retirement](../tests/agent/mod.rs).
+
+### Standby counts
+
+Each authorized, unsuspended installation belongs to one category. An unassigned installation has no durable decision. A stable assignment has no retirement deadline. Scheduled and awaiting confirmation require a live, approved successor and fall before and after the 48-hour boundary respectively. Missing replacement includes future retirements without a usable, published successor. Expired takes precedence once the current node reaches retirement. Ready is a separate observation of live, mutually confirmed standbys. Totals never contain contact details, device names, installation IDs, node addresses or session contents. Both read-only reports require a private operator session and generate overview audit events.

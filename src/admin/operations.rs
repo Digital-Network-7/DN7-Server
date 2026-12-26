@@ -358,3 +358,21 @@ pub(super) async fn network_overview(App(state): App<State>, admin: Admin) -> Re
         })
         .await
 }
+
+pub(super) async fn placement_overview(
+    App(state): App<State>,
+    admin: Admin,
+) -> Result<Json<Value>> {
+    admin
+        .authorize(
+            &state,
+            Event::new(Action::Overview),
+            |tx, registry, now, _, _| {
+                registry
+                    .routes
+                    .report(tx, &mut registry.agents, now)
+                    .map(Json)
+            },
+        )
+        .await
+}

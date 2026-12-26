@@ -197,6 +197,10 @@ impl Controller {
                 "/admin/v1/overview/networks",
                 get(operations::network_overview),
             )
+            .route(
+                "/admin/v1/overview/placements",
+                get(operations::placement_overview),
+            )
             .route("/admin/v1/node-budget", get(capacity::read))
             .route("/admin/v1/node-budget/snapshot", put(capacity::snapshot))
             .route("/admin/v1/node-budget/mode", put(capacity::mode))

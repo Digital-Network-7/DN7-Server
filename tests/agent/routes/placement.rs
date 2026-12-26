@@ -180,3 +180,42 @@ async fn an_active_standby_expires_without_an_agent_poll_or_a_client_clock() {
         "agent.received"
     );
 }
+
+#[tokio::test]
+async fn operator_report_exposes_only_aggregate_placement_health() {
+    const PATH: &str = "overview/placements";
+    let agents = Config::new();
+    let standby = Standby::new(&agents);
+    let mut config = standby.config.clone();
+    config["expires_at"] = json!(clock() + 3600);
+    configure(&standby, &config);
+    let (rig, admin) = Rig::configured(true, agents, Some(&standby.path)).await;
+    let admin = admin.unwrap();
+    let binding = rig.bind(0, None).await;
+    empty(
+        &rig.app,
+        Request::builder().uri("/admin/v1/overview/placements"),
+        404,
+    )
+    .await;
+    let operator = crate::admin::Operator::login(&admin, "lead").await;
+    let initial = empty(&admin, operator.req("GET", PATH), 200).await.value;
+    assert_eq!(initial["devices"]["unassigned"], 1);
+    assert_eq!(initial["ready"], 0);
+    assert_eq!(initial["nodes"], json!({"configured":1,"connected":0}));
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let mut relay = standby.open().await;
+    snapshot(&mut agent, &control).await;
+    establish(&mut agent, &mut relay, &control, 1).await;
+    let result = empty(&admin, operator.req("GET", PATH), 200).await.value;
+    assert!(result["updated_at"].as_u64().is_some());
+    assert_eq!(
+        result,
+        json!({
+            "updated_at":result["updated_at"],"next_handover_at":null,
+            "ready":1,"nodes":{"configured":1,"connected":1},
+            "devices":{"unassigned":0,"stable":0,"missing_replacement":1,
+                "awaiting_confirmation":0,"scheduled":0,"expired":0}
+        })
+    );
+}

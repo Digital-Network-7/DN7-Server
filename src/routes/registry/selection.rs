@@ -23,7 +23,7 @@ pub(super) fn target(plan: Placement, now: u64) -> Result<Option<RelayId>> {
 }
 
 impl Registry {
-    fn eligible(&self, slot: RequestId, id: RelayId) -> bool {
+    pub(super) fn eligible(&self, slot: RequestId, id: RelayId) -> bool {
         self.node.admitting()
             && self
                 .relays
