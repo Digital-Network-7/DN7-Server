@@ -212,3 +212,70 @@ async fn monitoring_records_only_fresh_authorized_pings_and_never_follows_replac
     assert_eq!(fresh["history"]["points"], json!(vec![Value::Null; 60]));
     assert!(fresh["last_sample_at"].is_null());
 }
+
+#[tokio::test]
+async fn clients_receive_independent_network_rates_and_conservative_live_percentages() {
+    // Two independent devices in the same list. A type error in either sample
+    // would otherwise hide both devices from a strict client.
+    let rig = Rig::new().await;
+    let mut peers = Vec::new();
+    let mut reports = Vec::new();
+    for (index, missing) in ["receive_bps", "send_bps"].into_iter().enumerate() {
+        let binding = rig.bind(index, None).await;
+        let url = path(&binding);
+        let (mut peer, control) = rig.connect(index, &binding, true).await;
+        json_req(
+            &rig.app,
+            rig.owner.change("PUT", &url, 1),
+            policy(true),
+            200,
+        )
+        .await;
+        let mut ping = sample(&control, "1");
+        ping["metrics"]["network"]
+            .as_object_mut()
+            .unwrap()
+            .remove(missing)
+            .unwrap();
+        ping["metrics"]["memory"] = json!({"total_bytes":"100000","available_bytes":"20001"});
+        assert_eq!(
+            rpc(&mut peer, "agent.heartbeat", ping).await["type"],
+            "agent.received"
+        );
+        let view = get(&rig, &url).await;
+        let point = &view["history"]["points"][59];
+        assert_eq!(point["memory_bp"], 7999);
+        assert!(point[missing].is_null());
+        assert_eq!(
+            point[if index == 0 {
+                "send_bps"
+            } else {
+                "receive_bps"
+            }],
+            if index == 0 { "1344" } else { "704" }
+        );
+        reports.push(view);
+        peers.push(peer);
+    }
+    let devices = rig.list(&rig.owner).await;
+    assert_eq!(devices["items"].as_array().unwrap().len(), 2);
+    for item in devices["items"].as_array().unwrap() {
+        let rates = &item["metrics"]["network"];
+        assert_ne!(
+            rates.get("receive_bps").is_some(),
+            rates.get("send_bps").is_some()
+        );
+    }
+    // Optional handoff for the eight-project verifier. Only disposable owner
+    // responses are written, never headers, credentials or live samples.
+    if let Some(output) = std::env::var_os("DN7_TEST_MONITOR_FIXTURE") {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(output)
+            .unwrap();
+        serde_json::to_writer(file, &json!({"devices":devices,"reports":reports})).unwrap();
+    }
+}
