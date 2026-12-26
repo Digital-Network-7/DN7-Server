@@ -273,3 +273,38 @@ async fn clients_receive_independent_network_rates_and_conservative_live_percent
         &json!({"devices":devices,"reports":reports}),
     );
 }
+
+#[tokio::test]
+async fn legacy_missing_point_cannot_leave_a_dangling_in_window_sample_time() {
+    let rig = Rig::new().await;
+    let binding = rig.bind(0, None).await;
+    let url = path(&binding);
+    let (mut peer, control) = rig.connect(0, &binding, true).await;
+    json_req(
+        &rig.app,
+        rig.owner.change("PUT", &url, 1),
+        policy(true),
+        200,
+    )
+    .await;
+    assert_eq!(
+        rpc(&mut peer, "agent.heartbeat", sample(&control, "1")).await["type"],
+        "agent.received"
+    );
+    // Model a pre-upgrade database whose original clock jump pruned an
+    // in-window sample while its last-sample timestamp remained.
+    assert_eq!(
+        rig.data
+            .db()
+            .execute(
+                "DELETE FROM agent_observations WHERE agent_id=?",
+                [binding["agent_id"].as_str().unwrap()],
+            )
+            .unwrap(),
+        1
+    );
+    let view = get(&rig, &url).await;
+    assert!(view["last_heartbeat_at"].is_number());
+    assert_eq!(view["last_sample_at"], Value::Null);
+    assert_eq!(view["history"]["points"], json!(vec![Value::Null; 60]));
+}

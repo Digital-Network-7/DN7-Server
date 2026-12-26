@@ -60,6 +60,7 @@ pub(super) struct Device {
 }
 
 pub(crate) struct Registry {
+    pub(crate) monitor: super::monitor::Clock,
     policy: Policy,
     origin: Instant,
     enrollments: HashMap<RequestId, pairing::Enrollment>,
@@ -77,6 +78,7 @@ fn failure(code: FailureCode) -> Failure {
 impl Registry {
     pub(crate) fn new(policy: Policy) -> Self {
         Self {
+            monitor: Default::default(),
             policy,
             origin: Instant::now(),
             enrollments: HashMap::new(),

@@ -2,6 +2,7 @@
 //! command, endpoint, provider meter or membership data enters this module.
 mod alerts;
 mod api;
+mod clock;
 mod history;
 mod record;
 #[cfg(test)]
@@ -12,6 +13,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 
 pub(super) use api::routes;
+pub(crate) use clock::Clock;
 pub(super) use record::Recorder;
 const DAY: i64 = 86_400;
 const RETENTION: i64 = 7 * DAY;
@@ -75,22 +77,25 @@ fn settings(tx: &Transaction<'_>, id: &str) -> Result<Option<Settings>> {
         .optional()?)
 }
 
-/// Reconcile deadlines even when no browser is connected. Keep pruning
-/// transactions bounded after downtime and filter by time on every read.
-pub(crate) fn tick(tx: &Transaction<'_>, now: i64) -> Result<()> {
-    alerts::tick(tx, now)?;
+// Limit the candidate set using the existing UTC indexes before filtering
+// by verified age. A large backlog must not cause an unbounded scan or write.
+fn prune(tx: &Transaction<'_>, now: i64, age: i64) -> Result<bool> {
     let before = now - RETENTION;
-    tx.prepare_cached(
-        "DELETE FROM agent_observations WHERE rowid IN
-        (SELECT rowid FROM agent_observations WHERE observed_at<? ORDER BY observed_at LIMIT 512)",
-    )?
-    .execute([before])?;
-    tx.prepare_cached(
-        "DELETE FROM agent_alerts WHERE rowid IN
-        (SELECT rowid FROM agent_alerts WHERE ended_at<? ORDER BY ended_at LIMIT 256)",
-    )?
-    .execute([before])?;
-    Ok(())
+    let samples = tx
+        .prepare_cached(
+            "DELETE FROM agent_observations WHERE rowid IN
+        (SELECT rowid FROM agent_observations WHERE observed_at<? ORDER BY observed_at LIMIT 512)
+        AND retained_since<(SELECT elapsed-? FROM agent_retention_clock WHERE singleton=1)",
+        )?
+        .execute([before, age])?;
+    let alerts = tx
+        .prepare_cached(
+            "DELETE FROM agent_alerts WHERE rowid IN
+        (SELECT rowid FROM agent_alerts WHERE ended_at<? ORDER BY ended_at LIMIT 256)
+        AND retained_since<(SELECT elapsed-? FROM agent_retention_clock WHERE singleton=1)",
+        )?
+        .execute([before, age])?;
+    Ok(samples == 512 || alerts == 256)
 }
 
 fn configure(

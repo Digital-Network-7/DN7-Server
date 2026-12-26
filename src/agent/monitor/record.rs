@@ -39,12 +39,20 @@ pub(in crate::agent) struct Recorder {
 impl Recorder {
     /// Only the registered connection that just accepted the heartbeat may
     /// call this. Never record an invalid sequence or a previous generation.
-    pub(in crate::agent) fn accept(
+    pub(in crate::agent) fn record(
         &mut self,
         tx: &Transaction<'_>,
-        now: i64,
+        clock: &Clock,
         ping: Heartbeat,
     ) -> Result<()> {
+        let Some(now) = clock.current() else {
+            *self = Self::default();
+            return Ok(());
+        };
+        self.accept(tx, now, ping)
+    }
+
+    pub(super) fn accept(&mut self, tx: &Transaction<'_>, now: i64, ping: Heartbeat) -> Result<()> {
         let id = ping.control.binding.agent_id.to_string();
         let Some(s) = settings(tx, &id)?.filter(|s| s.policy.enabled) else {
             *self = Self::default();
@@ -99,7 +107,8 @@ impl Recorder {
             });
             tx.prepare_cached(
                 "INSERT INTO agent_observations(agent_id,observed_at,cpu_bp,memory_bp,disk_bp,
-                receive_bps,send_bps,interval_start,received,sent) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                receive_bps,send_bps,interval_start,received,sent,retained_since) VALUES(?,?,?,?,?,?,?,?,?,?,
+                (SELECT elapsed FROM agent_retention_clock WHERE singleton=1))",
             )?
             .execute(params![
                 id,

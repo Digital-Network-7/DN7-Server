@@ -49,7 +49,13 @@ struct Change {
     confirm: bool,
 }
 
-fn authorize(tx: &Transaction<'_>, uid: &str, id: &str) -> Result<Binding> {
+fn authorize(
+    tx: &Transaction<'_>,
+    uid: &str,
+    id: &str,
+    clock: &Clock,
+    now: i64,
+) -> Result<Binding> {
     let device: String = tx
         .query_row(
             "SELECT device_id FROM agent_bindings
@@ -59,6 +65,10 @@ fn authorize(tx: &Transaction<'_>, uid: &str, id: &str) -> Result<Binding> {
         )
         .optional()?
         .ok_or(Error::NotFound)?;
+    if clock.current() != Some(now) {
+        return Err(Error::BrowserClockBehind);
+    }
+    time::issue(tx, now)?;
     Ok(Binding {
         device_id: device.parse().map_err(|_| Error::Unavailable)?,
         agent_id: id.parse().map_err(|_| Error::Unavailable)?,
@@ -80,12 +90,22 @@ fn snapshot(
     if current.is_some_and(|s| s.evaluated_at > now) {
         return Err(Error::BrowserClockBehind);
     }
+    // A pre-upgrade cleanup may have removed an in-window point without
+    // updating the marker. Keep legitimate older timestamps after aging out.
+    let mut last_sample = current.and_then(|s| s.last_sample);
+    if let Some(at) = last_sample.filter(|&at| at >= now - RETENTION) {
+        last_sample = tx
+            .prepare_cached(
+                "SELECT max(observed_at) FROM agent_observations WHERE agent_id=? AND observed_at<=?",
+            )?
+            .query_row(params![id, at], |r| r.get(0))?;
+    }
     Ok(Json(json!({
         "agent_id":binding.agent_id,"device_id":binding.device_id,
         "observed_at":now,"revision":revision,"policy":policy,
         "online":capability.is_some(),"capable":capability.unwrap_or(false),
         "last_heartbeat_at":current.and_then(|s|s.last_heartbeat),
-        "last_sample_at":current.and_then(|s|s.last_sample),
+        "last_sample_at":last_sample,
         "history":history::read(tx,&id,now,window.period)?,
         "alerts":alerts::list(tx,&id,now,window.cursor()?)?,
     })))
@@ -101,8 +121,7 @@ async fn read(
     window.cursor()?;
     session
         .coordinated(&state, move |tx, user, _, now, registry| {
-            let binding = authorize(tx, &user.id, &id)?;
-            time::issue(tx, now)?;
+            let binding = authorize(tx, &user.id, &id, &registry.agents.monitor, now)?;
             snapshot(tx, &mut registry.agents, binding, now, window)
         })
         .await
@@ -121,8 +140,7 @@ async fn update(
     }
     session
         .coordinated(&state, move |tx, user, _, now, registry| {
-            let binding = authorize(tx, &user.id, &id)?;
-            time::issue(tx, now)?;
+            let binding = authorize(tx, &user.id, &id, &registry.agents.monitor, now)?;
             let current = settings(tx, &id)?;
             if current.map_or(1, |s| s.revision) != revision {
                 return Err(Error::VersionConflict);

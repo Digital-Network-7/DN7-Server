@@ -164,12 +164,12 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
                 // Keep comparison state private to this socket. Only an accepted
                 // sequence can alter history. Publish it after the durable commit.
                 let (body, next) = db
-                    .coordinated(move |tx, now, registry| {
+                    .coordinated(move |tx, _, registry| {
                         let reply = registry.agents.heartbeat(control, heartbeat);
                         if matches!(reply, Body::Received(_))
                             && registry.agents.authorized(tx, peer.slot, control)?
                         {
-                            recorder.accept(tx, now, heartbeat)?;
+                            recorder.record(tx, &registry.agents.monitor, heartbeat)?;
                         }
                         Ok((reply, recorder))
                     })

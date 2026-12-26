@@ -1,6 +1,8 @@
 //! One SQLite owner with bounded admission. No database mutex or Argon2
 //! computation occupies an async worker. Every change is one transaction.
 
+pub(crate) mod clock;
+
 use crate::error::{Error, Result};
 use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
@@ -49,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0024_mini_links.sql"),
     include_str!("../migrations/0025_auxiliary_recovery.sql"),
     include_str!("../migrations/0026_mini_login_fences.sql"),
+    include_str!("../migrations/0027_monitor_retention.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -152,6 +155,10 @@ impl Store {
         crate::membership::observe(&tx, wall()?)?;
         crate::networks::tick(&tx, wall()?)?;
         crate::account::time::expire(&tx, wall()?)?;
+        registry
+            .agents
+            .monitor
+            .start(&tx, wall()?, Instant::now())?;
         // No operator credential outlives this authority process.
         tx.execute("DELETE FROM admin_sessions", [])?;
         tx.commit()?;
@@ -256,10 +263,11 @@ impl Store {
                         }
                     })?;
                 let observed = wall()?;
+                let monitor_at = Instant::now();
                 let before = tx.total_changes();
                 crate::account::time::expire(&tx, observed)?;
                 crate::networks::tick(&tx, observed)?;
-                crate::agent::monitor::tick(&tx, observed)?;
+                registry.agents.monitor.tick(&tx, observed, monitor_at)?;
                 let maintain = registry.needs_maintenance();
                 if maintain || tx.total_changes() != before {
                     if maintain {
@@ -524,6 +532,51 @@ mod tests {
             INSERT INTO admin_events(sequence,occurred_at,action,outcome,subject_id,previous,current)
             VALUES(91,456,'account.state','ok','old','active','suspended');").unwrap();
         db
+    }
+
+    #[test]
+    fn monitor_upgrade_preserves_consent_points_and_open_and_closed_episodes() {
+        let root = Temp::new();
+        let mut db = existing_accounts(&root);
+        for (index, migration) in MIGRATIONS[..26].iter().enumerate().skip(5) {
+            db.execute_batch(migration).unwrap();
+            let checksum = digest(&SHA256, migration.as_bytes());
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?,?)",
+                params![index + 1, checksum.as_ref()],
+            )
+            .unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO agent_bindings VALUES('slot','old','dev','installation','device',1,NULL);
+             INSERT INTO agent_monitors(agent_id,revision,enabled,cpu_percent,memory_percent,disk_percent,
+                evaluated_at,last_heartbeat,last_sample,heartbeat_due,sample_due)
+             VALUES('installation',5,1,80,90,95,900,900,900,990,990);
+             INSERT INTO agent_observations(agent_id,observed_at,memory_bp,disk_bp,receive_bps)
+             VALUES('installation',900,400,500,'18446744073709551615');
+             INSERT INTO agent_alerts(agent_id,serial,kind,started_at,ended_at,outcome)
+             VALUES('installation',1,'offline',600,700,'recovered');
+             INSERT INTO agent_alerts(agent_id,serial,kind,started_at,threshold_percent,observed_bp)
+             VALUES('installation',2,'cpu',880,80,8400);"
+        ).unwrap();
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        assert!(
+            db.query_row(
+                "SELECT enabled AND revision=5 AND next_alert=3 AND last_sample=900
+               AND elapsed=0 AND last_wall=900 AND o.retained_since=0
+               AND o.receive_bps='18446744073709551615' AND o.send_bps IS NULL
+             FROM agent_monitors JOIN agent_observations o USING(agent_id)
+             CROSS JOIN agent_retention_clock",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert!(db.query_row(
+            "SELECT count(*)=2 AND sum(ended_at IS NULL)=1 AND sum(retained_since)=0 FROM agent_alerts",
+            [], |r| r.get::<_,bool>(0)
+        ).unwrap());
     }
 
     #[test]

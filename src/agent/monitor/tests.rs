@@ -1,8 +1,10 @@
+mod time;
 use super::*;
 use dn7_protocol::agent::v1::Heartbeat;
 use history::Period;
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 const NOW: i64 = 1_900_000_000;
 const ID: &str = "7bb9f7c1-6032-4947-9ed7-000000000011";
@@ -16,7 +18,40 @@ fn database() -> Connection {
         "../../../migrations/0022_agent_monitoring.sql"
     ))
     .unwrap();
+    db.execute_batch(include_str!(
+        "../../../migrations/0027_monitor_retention.sql"
+    ))
+    .unwrap();
     db
+}
+
+// Advance both clocks in short steps for ordinary retention and alert tests.
+struct Timeline {
+    clock: Clock,
+    start: Instant,
+    wall: i64,
+}
+
+impl Timeline {
+    fn new(tx: &Transaction<'_>) -> Self {
+        let start = Instant::now();
+        let mut clock = Clock::default();
+        clock.start(tx, NOW, start).unwrap();
+        Self {
+            clock,
+            start,
+            wall: NOW,
+        }
+    }
+    fn advance(&mut self, tx: &Transaction<'_>, until: i64) -> Result<()> {
+        assert!(until >= self.wall);
+        while self.wall < until {
+            self.wall = (self.wall + 60).min(until);
+            let mono = self.start + Duration::from_secs((self.wall - NOW) as u64);
+            self.clock.tick(tx, self.wall, mono)?;
+        }
+        Ok(())
+    }
 }
 
 fn policy() -> Policy {
@@ -55,6 +90,7 @@ fn state(tx: &Transaction<'_>, t: i64) -> Value {
 fn consent_versions_clock_and_bursts_guard_history() {
     let mut db = database();
     let tx = db.transaction().unwrap();
+    let mut time = Timeline::new(&tx);
     let mut r = Recorder::default();
     r.accept(&tx, NOW, sample(1, None, 0)).unwrap();
     assert!(settings(&tx, ID).unwrap().is_none());
@@ -91,7 +127,7 @@ fn consent_versions_clock_and_bursts_guard_history() {
     configure(&tx, ID, 2, Policy::default(), NOW + 21).unwrap();
     r.accept(&tx, NOW + 45, sample(6, Some(10000), 500))
         .unwrap();
-    tick(&tx, NOW + 200).unwrap();
+    time.advance(&tx, NOW + 200).unwrap();
     let h = history::read(&tx, ID, NOW + 45, Period::Hour).unwrap();
     let last = &h["points"][59];
     assert_eq!(last["samples"], 2);
@@ -236,17 +272,18 @@ fn three_high_two_healthy_with_holes_and_threshold_changes() {
 fn missing_metrics_offline_recovery_and_retirement_have_distinct_outcomes() {
     let mut db = database();
     let tx = db.transaction().unwrap();
+    let mut time = Timeline::new(&tx);
     configure(&tx, ID, 1, policy(), NOW).unwrap();
     let mut r = Recorder::default();
     let mut ping = sample(1, None, 0);
     ping.metrics = None;
     r.accept(&tx, NOW + 30, ping).unwrap();
-    tick(&tx, NOW + 89).unwrap();
+    time.advance(&tx, NOW + 89).unwrap();
     assert_eq!(state(&tx, 89)["active"], json!([]));
-    tick(&tx, NOW + 90).unwrap();
+    time.advance(&tx, NOW + 90).unwrap();
     assert_eq!(state(&tx, 90)["active"][0]["kind"], "no_data");
-    tick(&tx, NOW + 120).unwrap();
-    tick(&tx, NOW + 130).unwrap();
+    time.advance(&tx, NOW + 120).unwrap();
+    time.advance(&tx, NOW + 130).unwrap();
     let a = state(&tx, 130);
     assert_eq!(a["recent"][0]["outcome"], "offline");
     assert_eq!(a["active"].as_array().unwrap().len(), 1);
@@ -258,12 +295,12 @@ fn missing_metrics_offline_recovery_and_retirement_have_distinct_outcomes() {
         Some(NOW + 230)
     );
     r.accept(&tx, NOW + 190, ping).unwrap();
-    tick(&tx, NOW + 231).unwrap();
+    time.advance(&tx, NOW + 231).unwrap();
     r.accept(&tx, NOW + 240, sample(4, None, 0)).unwrap();
     let a = state(&tx, 240);
     assert_eq!(a["recent"][0]["kind"], "no_data");
     assert_eq!(a["recent"][0]["outcome"], "recovered");
-    tick(&tx, NOW + 400).unwrap();
+    time.advance(&tx, NOW + 400).unwrap();
     tx.execute(
         "UPDATE agent_bindings SET revoked_at=? WHERE agent_id=?",
         params![NOW + 401, ID],
@@ -271,7 +308,10 @@ fn missing_metrics_offline_recovery_and_retirement_have_distinct_outcomes() {
     .unwrap();
     assert!(!settings(&tx, ID).unwrap().unwrap().policy.enabled);
     assert_eq!(state(&tx, 401)["recent"][0]["outcome"], "revoked");
-    tick(&tx, NOW + RETENTION + 402).unwrap();
+    time.advance(&tx, NOW + RETENTION + 402).unwrap();
+    assert_eq!(state(&tx, RETENTION + 402)["recent"], json!([]));
+    // Physical deletion also requires the independent checkpoint margin.
+    time.advance(&tx, NOW + RETENTION + 402 + 120).unwrap();
     for table in ["agent_alerts", "agent_observations"] {
         let rows: i64 = tx
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
@@ -284,10 +324,11 @@ fn missing_metrics_offline_recovery_and_retirement_have_distinct_outcomes() {
 fn paginated_alerts_preserve_active_episodes_and_hide_expired_rows_before_cleanup() {
     let mut db = database();
     let tx = db.transaction().unwrap();
+    let mut time = Timeline::new(&tx);
     configure(&tx, ID, 1, policy(), NOW).unwrap();
     for i in 0..24 {
         let start = NOW + i * 120;
-        tick(&tx, start + 90).unwrap();
+        time.advance(&tx, start + 90).unwrap();
         if i != 23 {
             Recorder::default()
                 .accept(&tx, start + 120, sample(1, None, 0))
@@ -312,8 +353,9 @@ fn paginated_alerts_preserve_active_episodes_and_hide_expired_rows_before_cleanu
 fn deadline_survives_clock_regression_between_sessions() {
     let mut db = database();
     let tx = db.transaction().unwrap();
+    let mut time = Timeline::new(&tx);
     configure(&tx, ID, 1, policy(), NOW).unwrap();
-    tick(&tx, NOW + 100).unwrap();
+    time.advance(&tx, NOW + 100).unwrap();
     let mut r = Recorder::default();
     r.accept(&tx, NOW + 80, sample(1, Some(9000), 20)).unwrap();
     assert!(matches!(
@@ -377,19 +419,20 @@ fn episode_cursors_are_installation_local_and_are_not_reused_after_pruning() {
     db.execute("INSERT INTO agent_bindings(agent_id) VALUES('another')", [])
         .unwrap();
     let tx = db.transaction().unwrap();
+    let mut time = Timeline::new(&tx);
     for id in [ID, "another"] {
         configure(&tx, id, 1, policy(), NOW).unwrap();
     }
-    tick(&tx, NOW + GRACE).unwrap();
+    time.advance(&tx, NOW + GRACE).unwrap();
     for id in [ID, "another"] {
         let a = alerts::list(&tx, id, NOW + GRACE, None).unwrap();
         assert_eq!(a["active"][0]["id"], "1");
         configure(&tx, id, 2, Policy::default(), NOW + GRACE + 1).unwrap();
     }
-    let next = NOW + RETENTION + GRACE + 2;
-    tick(&tx, next).unwrap();
+    let next = NOW + RETENTION + GRACE + 2 + 120;
+    time.advance(&tx, next).unwrap();
     configure(&tx, ID, 3, policy(), next).unwrap();
-    tick(&tx, next + GRACE).unwrap();
+    time.advance(&tx, next + GRACE).unwrap();
     assert_eq!(
         alerts::list(&tx, ID, next + GRACE, None).unwrap()["active"][0]["id"],
         "2"
