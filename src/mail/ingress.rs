@@ -63,8 +63,9 @@ impl Service {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    db.transaction(super::provision)
+                    timeout(Duration::from_secs(5), db.background(super::provision))
                         .await
+                        .map_err(|_| io::Error::other("mailbox reconciliation timed out"))?
                         .map_err(|_| io::Error::other("mailbox reconciliation failed"))?;
                 }
                 Some(completed) = workers.join_next() => {

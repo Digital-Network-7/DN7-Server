@@ -1,0 +1,149 @@
+//! Real writer admission, SQLite locks and the private inbox worker.
+use super::*;
+use crate::mail;
+use tokio::time::timeout;
+
+const SHORT: Duration = Duration::from_millis(100);
+const LIMIT: Duration = Duration::from_secs(3);
+
+fn inbox(root: &Temp) -> mail::Service {
+    fs::write(root.0.join("mail.key"), []).unwrap();
+    mail::Service::bind(&root.0, mail::Keys::temporary()).unwrap()
+}
+
+fn fixture() -> (Temp, Store) {
+    // Leave room for the socket name on systems with short sun_path.
+    let root = Temp(PathBuf::from("/tmp").join(format!("dn7-store-{}", Uuid::new_v4())));
+    let db = Store::open(&root.0).unwrap();
+    (root, db)
+}
+
+async fn lock_writer(db: &Store, root: &Temp) -> Connection {
+    let (done, ready) = oneshot::channel();
+    db.queue
+        .send(Box::new(move |conn, _| {
+            conn.busy_timeout(Duration::from_millis(3)).unwrap();
+            done.send(()).unwrap();
+        }))
+        .await
+        .unwrap();
+    ready.await.unwrap();
+    let blocker = Connection::open(root.0.join("control.sqlite3")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    blocker
+}
+
+#[tokio::test]
+async fn saturated_inbox_waits_for_admission_but_real_storage_faults_are_fatal() {
+    let (root, db) = fixture();
+    let slots = db
+        .queue
+        .reserve_many(db.queue.max_capacity())
+        .await
+        .unwrap();
+    // Ordinary requests still fail quickly and cannot grow the queue.
+    assert_eq!(db.transaction(|_, _| Ok(())).await, Err(Error::Unavailable));
+    let service = inbox(&root).run(db.clone());
+    tokio::pin!(service);
+    assert!(
+        timeout(SHORT, &mut service).await.is_err(),
+        "queue pressure stopped the inbox"
+    );
+    drop(slots);
+    assert!(timeout(SHORT, &mut service).await.is_err());
+    db.transaction(|tx, _| {
+        tx.execute_batch("DROP TABLE mailbox_queue")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let failure = timeout(LIMIT, service).await.unwrap().unwrap_err();
+    assert_eq!(failure.to_string(), "mailbox reconciliation failed");
+}
+
+#[tokio::test]
+async fn transient_contention_does_not_stop_mail_or_control_maintenance() {
+    let (root, db) = fixture();
+    let blocker = lock_writer(&db, &root).await;
+    let mail = inbox(&root).run(db.clone());
+    tokio::pin!(mail);
+    assert!(
+        timeout(SHORT, &mut mail).await.is_err(),
+        "transient write lock stopped the inbox"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert!(timeout(SHORT, &mut mail).await.is_err());
+    timeout(LIMIT, db.maintenance()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn control_retries_only_while_acquiring_the_initial_writer() {
+    let (root, db) = fixture();
+    let blocker = lock_writer(&db, &root).await;
+    let maintenance = db.maintenance();
+    tokio::pin!(maintenance);
+    assert!(
+        timeout(SHORT, &mut maintenance).await.is_err(),
+        "transient lock stopped the authority"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    timeout(LIMIT, maintenance).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn prolonged_pressure_cannot_disable_the_watchdog() {
+    let (root, db) = fixture();
+    let _slots = db
+        .queue
+        .reserve_many(db.queue.max_capacity())
+        .await
+        .unwrap();
+    let failure = timeout(Duration::from_secs(8), inbox(&root).run(db.clone()))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.to_string(), "mailbox reconciliation timed out");
+    assert!(!root.0.join("inbound.sock").exists());
+}
+
+#[tokio::test]
+async fn operation_errors_and_lost_workers_never_replay_a_job() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let (_root, db) = fixture();
+    fn failure(tx: &Transaction<'_>, _: i64) -> Result<()> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        tx.execute_batch("CREATE TABLE must_roll_back(id INTEGER)")?;
+        // An ambiguous BUSY after BEGIN must go through the permanent
+        // storage failure path, even if the outer timer still has time.
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        )
+        .into())
+    }
+    assert_eq!(
+        timeout(LIMIT, db.background(failure)).await.unwrap(),
+        Err(Error::Unavailable)
+    );
+    db.transaction(|tx, _| {
+        assert!(
+            !tx.prepare("SELECT 1 FROM sqlite_master WHERE name='must_roll_back'")?
+                .exists([])?
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let (queue, closed) = mpsc::channel(1);
+    drop(closed);
+    let stopped = Store {
+        queue,
+        authority: db.authority.clone(),
+    };
+    assert_eq!(
+        timeout(LIMIT, stopped.background(failure)).await.unwrap(),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+}

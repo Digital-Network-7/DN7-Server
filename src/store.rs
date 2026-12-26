@@ -200,7 +200,25 @@ impl Store {
     /// The timer occupies one bounded queue slot, even while the browser
     /// API is saturated. Its deadline belongs to the control service.
     pub(crate) async fn maintenance(&self) -> Result<()> {
-        self.enqueue(|_, _, _| Ok(()), true, |_, _, _| Ok(())).await
+        self.background(|_, _| Ok(())).await
+    }
+
+    /// One outstanding job per timer. Wait for bounded admission and retry
+    /// *only* an unsuccessful first BEGIN. Never replay an operation, an
+    /// intermediate transaction, a commit or an uncertain storage result.
+    pub(crate) async fn background(
+        &self,
+        operation: fn(&Transaction<'_>, i64) -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            match self
+                .enqueue(move |tx, now, _| operation(tx, now), true, |_, _, _| Ok(()))
+                .await
+            {
+                Err(Error::WriterBusy) => tokio::time::sleep(Duration::from_millis(50)).await,
+                result => return result,
+            }
+        }
     }
 
     async fn enqueue<T, F>(&self, operation: F, wait: bool, project: Projection<T>) -> Result<T>
@@ -220,7 +238,17 @@ impl Store {
                 // Capture one decision instant after acquiring the writer.
                 // A rejected request must not roll back an expired browser
                 // login, even if the authority has no attached Relay.
-                let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| {
+                        if wait
+                            && error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                        {
+                            Error::WriterBusy
+                        } else {
+                            Error::Unavailable
+                        }
+                    })?;
                 let observed = wall()?;
                 let before = tx.total_changes();
                 crate::account::time::expire(&tx, observed)?;
@@ -271,7 +299,7 @@ impl Store {
                 Ok(result)
             };
             let outcome = run();
-            if matches!(outcome, Err(Error::Unavailable)) {
+            if matches!(outcome, Err(Error::Unavailable | Error::WriterBusy)) {
                 // Never keep a volatile grant after a failed durable commit.
                 registry.terminals.fence();
                 registry.agents.fence();
@@ -453,6 +481,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod background;
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;

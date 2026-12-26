@@ -41,6 +41,8 @@ pub(crate) enum Error {
     PreconditionRequired,
     RateLimited,
     BrowserClockBehind,
+    /// Internal signal for background jobs before any transaction has begun.
+    WriterBusy,
     Unavailable,
 }
 
@@ -77,7 +79,9 @@ impl Error {
             UnsupportedMediaType => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"),
             PreconditionRequired => (StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
             RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-            Unavailable | BrowserClockBehind => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            Unavailable | BrowserClockBehind | WriterBusy => {
+                (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+            }
         }
     }
 }

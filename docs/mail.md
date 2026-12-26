@@ -52,3 +52,7 @@ Search supports the four folders, plus `all`, `unread` and `starred` for inbox a
 For an item already in trash, POST `/mail/messages/{id}/removal` with a new `operation_id`, current password and fresh TOTP `code`. Review the decision. POST `/mail/removals/{operation_id}` with `{message_id}` to commit. Both require the exact message revision in `If-Match`. A change or revocation before commit blocks the action. If the result is unclear, GET the same operation and reconcile it. Never start a second deletion as a retry. Committed messages are inaccessible and remain charged to storage until separate retention and destruction policies are approved.
 
 Run `cargo test --frozen --test api enrollment::` in an isolated environment. Public SMTP, MX changes, independent ownership replicas, a real provider, abuse handling, backup restore and final quotas still need separate review. Later work includes composing, replying, forwarding, attachment upload and download, custom folders, rules, aliases, IMAP and SMTP submission.
+
+## Background recovery
+
+Inbox reconciliation and authorization maintenance each wait for one slot on the bounded writer queue. During their five-second deadlines they retry a busy SQLite writer only before the first transaction starts. Request admission remains bounded and nonblocking. Contention still fences volatile grants. A lost writer, a failed operation or commit, a broken schema or a missed deadline stops the service. The next start reads the durable mailbox queue and checks current ownership again.
