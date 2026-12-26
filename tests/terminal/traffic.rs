@@ -65,6 +65,25 @@ async fn ended(peer: &mut Socket) {
 }
 
 #[tokio::test]
+async fn private_overview_observes_enabled_dates_before_meter_connects() {
+    let (rig, meter, admin) = launch().await;
+    let operator = super::super::admin::Operator::login(&admin, "lead").await;
+    let view = operator.health(&admin).await;
+    assert_eq!(view["health"]["metering_dates"], "active");
+    assert_eq!(
+        view["relay"],
+        json!({"configured":true, "connected":false, "pending":0, "ready":0, "closing":0})
+    );
+    assert_eq!(view["health"].get("terminal_admission"), Some(&Value::Null));
+    let _live = meter.open().await;
+    let _peer = rig.online().await;
+    let connected = operator.health(&admin).await;
+    assert_eq!(connected["relay"]["connected"], true);
+    assert_eq!(connected["health"]["terminal_admission"], "legacy");
+    assert_eq!(connected["health"]["metering_dates"], "active");
+}
+
+#[tokio::test]
 async fn exact_peer_and_meter_open_required_before_business_control() {
     let (rig, meter, _) = launch().await;
     assert!(rig.capabilities(&rig.alice).await.is_empty());

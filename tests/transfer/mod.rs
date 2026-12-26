@@ -147,6 +147,9 @@ async fn service_overview_separates_file_relay_connectivity_from_terminal_contro
     );
     let peer = rig.online().await;
     let online = lead.services(admin).await;
+    let summary = lead.health(admin).await;
+    assert_eq!(summary["health"]["file_admission"], "legacy");
+    assert!(summary["health"]["terminal_admission"].is_null());
     assert_eq!(online["relay"], legacy["relay"]);
     assert_eq!(
         online["file_relay"],

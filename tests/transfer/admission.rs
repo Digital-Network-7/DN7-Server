@@ -106,6 +106,11 @@ async fn local_stop_preserves_connected_status_and_the_other_service() {
         let services = lead.services(&admin).await;
         assert_eq!(services["relay"]["connected"], true);
         assert_eq!(services["file_relay"]["connected"], true);
+        assert!(services.get("health").is_none());
+        let summary = lead.health(&admin).await;
+        let state = |count: usize| if count > 0 { "ready" } else { "stopped" };
+        assert_eq!(summary["health"]["terminal_admission"], state(sessions));
+        assert_eq!(summary["health"]["file_admission"], state(transfers));
         for (path, count) in [("sessions", sessions), ("transfers", transfers)] {
             let resp = empty(
                 &app,

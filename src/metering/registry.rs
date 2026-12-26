@@ -131,6 +131,16 @@ impl Registry {
     pub(crate) fn dates_paused(&self) -> bool {
         self.retention.as_ref().is_some_and(ledger::Clock::paused)
     }
+    /// Sample inside the overview transaction. Its response can only be
+    /// returned after the same transaction has committed successfully.
+    pub(crate) fn dates_active(&self) -> Option<bool> {
+        self.enabled().then(|| {
+            self.pending_retention
+                .as_ref()
+                .or(self.retention.as_ref())
+                .is_some_and(|clock| !clock.paused())
+        })
+    }
     pub(crate) fn tick_archive(
         &mut self,
         tx: &Transaction<'_>,

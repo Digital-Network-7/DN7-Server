@@ -59,7 +59,12 @@ target/debug/dn7-server --data-dir .local --admin-dir /path/to/private/admin
 
 **暂停账户会结束其全部浏览器登录、撤销终端和文件访问并永久退役当前 Agent 绑定。** 恢复后保留已保存的主机，用户需要重新登录并重新配对新安装。旧设备凭据继续失效。
 
-在私有管理来源向 `GET /overview` 发送请求头 `X-DN7-Overview-Services: 1` 可查询分角色状态。私有反向代理应透传此请求头。省略请求头时保持原版响应。旧服务或过滤请求头的代理可能返回原版格式，此时扩展状态未知。两种响应沿用相同的管理员权限校验和 `no-store` 策略。
+在私有管理来源向 `GET /overview` 发送请求头 `X-DN7-Overview-Services: 1` 可查询分角色状态。私有反向代理应透传此请求头。省略请求头时保持原版响应。旧服务或过滤请求头的代理可能返回原版格式，此时扩展状态未知。所有响应沿用相同的管理员权限校验和 `no-store` 策略。
+
+同时透传上述请求头与 `X-DN7-Overview-Health: 1` 可查询 `health`。每个请求头只允许出现一次，值必须为 `1`。缺少任一项时沿用相应的旧格式，不返回 `health`，缺失的观测值应视为未知。
+
+- `terminal_admission` 和 `file_admission` 在对应控制连接断开时为 null。已连接但未协商上报时为 `legacy`，近期允许接单为 `ready`，满 15 秒未刷新为 `stale`，停止接单为 `stopped`，需重新认证连接才可恢复。实际接单还需满足权限、容量和额度要求。
+- `agent_history` 与 `metering_dates` 分别表示历史写入和计量日期归属的时间校验，取值为 `active` 或 `paused`。未配置计量时后者为 `disabled`。暂停时请核对 Server 的 UTC 时间和时钟同步，已确认的字节仍然计入用量。这两项不表示备份是否及时或 Agent 是否在采样。
 
 `relay` 表示终端控制连接。扩展字段 `file_relay` 单独报告文件控制服务的 `configured` 和 `connected`，连接状态不能替代业务准入判断。`agents.configured` 表示有可用的控制凭据，`online` 统计仍有效的已认证控制连接。扩展字段 `agents.pairing_available` 要求至少有一个从未使用、未在配对中的安装位，同时具备有效控制与登记凭据。该值反映查询时能否发起新配对。已有配对确认与控制连接分别遵守各自的有效期。
 

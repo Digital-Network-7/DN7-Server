@@ -43,11 +43,13 @@ pub(super) async fn overview(
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     // The original operator client rejects any additional fields.
-    let services = match one(&headers, "x-dn7-overview-services")? {
-        None => false,
-        Some(value) if value == "1" => true,
-        Some(_) => return Err(Error::InvalidInput),
+    let opted_in = |name: &str| match one(&headers, name)? {
+        None => Ok(false),
+        Some(value) if value == "1" => Ok(true),
+        Some(_) => Err(Error::InvalidInput),
     };
+    let services = opted_in("x-dn7-overview-services")?;
+    let health = opted_in("x-dn7-overview-health")?;
     let result = admin
         .authorize(&state, Event::new(Action::Overview), move |tx, registry, now, _, _| {
             let (active, suspended): (i64, i64) = tx.query_row(
@@ -64,7 +66,8 @@ pub(super) async fn overview(
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            let (configured, connected) = registry.terminals.connection_status();
+            let (configured, terminal) = registry.terminals.connection_status();
+            let connected = terminal.is_some();
             let control = registry.agents.enabled();
             let mut view = json!({
               "updated_at":now,
@@ -73,8 +76,17 @@ pub(super) async fn overview(
               "agents":{"configured":control,"bound":bound,"online":registry.agents.online_count()}
             });
             if services {
-                let (configured, connected) = registry.transfers.connection_status();
-                view["file_relay"] = json!({"configured":configured, "connected":connected});
+                let (configured, file) = registry.transfers.connection_status();
+                view["file_relay"] = json!({"configured":configured, "connected":file.is_some()});
+                if health {
+                    let phase = |active| if active { "active" } else { "paused" };
+                    view["health"] = json!({
+                        "agent_history": phase(!registry.agents.monitor.paused()),
+                        "metering_dates": registry.metering.dates_active().map_or("disabled", phase),
+                        "terminal_admission": terminal.map(|a| a.signal()),
+                        "file_admission": file.map(|a| a.signal()),
+                    });
+                }
                 view["agents"]["pairing_available"] = json!(control && registry.agents.pairing_available(tx)?);
             }
             Ok(view)

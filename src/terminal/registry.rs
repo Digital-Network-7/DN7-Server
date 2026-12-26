@@ -109,11 +109,12 @@ impl Registry {
             && approvals.all(|approval| policy.bindings.iter().all(|b| b.compatible(approval)))
     }
 
-    pub(crate) fn connection_status(&self) -> (bool, bool) {
-        (
-            self.policy.is_some(),
-            !self.failed && self.link.as_ref().is_some_and(|l| !l.events.is_closed()),
-        )
+    pub(crate) fn connection_status(&self) -> (bool, Option<&Admission>) {
+        let live = self
+            .link
+            .as_ref()
+            .filter(|l| !self.failed && !l.events.is_closed());
+        (self.policy.is_some(), live.map(|l| &l.admission))
     }
     pub(crate) fn dormant() -> Result<Self> {
         Self::new(None)

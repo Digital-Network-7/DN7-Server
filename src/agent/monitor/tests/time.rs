@@ -15,6 +15,7 @@ fn clock_displacement_blocks_history_for_hours_until_utc_returns_to_the_referenc
         let at = |t| time.start + Duration::from_secs(t);
         for t in (70..=21_600).step_by(10) {
             time.clock.tick(&tx, NOW + t + shift, at(t as u64)).unwrap();
+            assert!(time.clock.paused());
             assert_eq!(time.clock.current(), None);
         }
         recorder
@@ -28,6 +29,7 @@ fn clock_displacement_blocks_history_for_hours_until_utc_returns_to_the_referenc
         assert_eq!(state(&tx, 21_600)["active"], json!([]));
         let restored = NOW + 21_610;
         time.clock.tick(&tx, restored, at(21_610)).unwrap();
+        assert!(!time.clock.paused());
         assert_eq!(time.clock.current(), Some(restored));
         assert_eq!(elapsed(&tx), 60);
         recorder

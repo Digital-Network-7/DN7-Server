@@ -15,6 +15,17 @@ use tokio_tungstenite::tungstenite::Message;
 #[derive(Clone)]
 pub(crate) struct Admission(Option<Arc<Mutex<Last>>>);
 
+/// Observed on one connected generation. This is not an authorization,
+/// capacity check, lease or promise of available bandwidth.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Signal {
+    Legacy,
+    Ready,
+    Stale,
+    Stopped,
+}
+
 #[derive(Clone, Copy)]
 enum Last {
     Ready(Instant),
@@ -43,11 +54,27 @@ impl Admission {
     }
 
     fn allows_at(&self, now: Instant) -> bool {
-        let Some(last) = &self.0 else { return true };
-        last.lock().is_ok_and(|value| match *value {
-            Last::Ready(t) => now.checked_duration_since(t).is_some_and(|age| age < STALE),
-            Last::Stopped => false,
-        })
+        matches!(self.signal_at(now), Signal::Legacy | Signal::Ready)
+    }
+
+    pub(crate) fn signal(&self) -> Signal {
+        self.signal_at(Instant::now())
+    }
+
+    fn signal_at(&self, now: Instant) -> Signal {
+        let Some(last) = &self.0 else {
+            return Signal::Legacy;
+        };
+        let Ok(value) = last.lock() else {
+            return Signal::Stopped;
+        };
+        match *value {
+            Last::Ready(t) if now.checked_duration_since(t).is_some_and(|age| age < STALE) => {
+                Signal::Ready
+            }
+            Last::Ready(_) => Signal::Stale,
+            Last::Stopped => Signal::Stopped,
+        }
     }
 
     /// Consume only negotiated status. Everything else must still pass the
@@ -108,6 +135,11 @@ mod tests {
         assert!(!registry.allows_at(t - Duration::from_nanos(1)));
         assert!(registry.allows_at(t + STALE - Duration::from_nanos(1)));
         assert!(!incoming.observe_at("{}", t + STALE)?);
+        assert_eq!(
+            registry.signal_at(t + STALE - Duration::from_nanos(1)),
+            Signal::Ready
+        );
+        assert_eq!(registry.signal_at(t + STALE), Signal::Stale);
         assert!(!registry.allows_at(t + STALE));
         assert!(!registry.allows_at(t + STALE * 2));
         assert!(incoming.observe_at(State::Ready.wire(), t + STALE * 2)?);
@@ -126,6 +158,7 @@ mod tests {
         assert!(first.observe(State::Stopped.wire())?);
         for stopped in [&first, &closed] {
             assert!(!stopped.allows());
+            assert_eq!(stopped.signal(), Signal::Stopped);
             assert!(stopped.observe(State::Ready.wire())?);
             assert!(stopped.observe(State::Stopped.wire())?);
             assert!(!stopped.allows());

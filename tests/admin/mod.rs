@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 const HOST: &str = "admin.localhost:5174";
 const ADMIN_ORIGIN: &str = "https://admin.localhost:5174";
 const SERVICES: &str = "X-DN7-Overview-Services";
+const HEALTH: &str = "X-DN7-Overview-Health";
 const PASSWORD: &str = "offline test credential";
 
 pub(super) async fn provision(data: &Data, username: &str, role: &str) {
@@ -95,6 +96,67 @@ impl Operator {
             .await
             .value
     }
+    pub(super) async fn health(&self, app: &Router) -> Value {
+        empty(
+            app,
+            self.req("GET", "overview")
+                .header(SERVICES, "1")
+                .header(HEALTH, "1"),
+            200,
+        )
+        .await
+        .value
+    }
+}
+
+#[tokio::test]
+async fn clock_and_admission_health_require_the_private_opt_in_and_change_no_old_fields() {
+    let (_data, app, admin, _server, _) = setup(&[("observer", "observer")]).await;
+    let viewer = Operator::login(&admin, "observer").await;
+    let req = || viewer.req("GET", "overview").header(SERVICES, "1");
+    let mut original = viewer.services(&admin).await;
+    assert!(original.get("health").is_none());
+    let mut extended = viewer.health(&admin).await;
+    assert_eq!(
+        extended.as_object_mut().unwrap().remove("health"),
+        Some(json!({
+            "agent_history":"active",
+            "metering_dates":"disabled",
+            "terminal_admission": null,
+            "file_admission": null
+        }))
+    );
+    original["updated_at"] = extended["updated_at"].clone();
+    assert_eq!(original, extended);
+    let stripped = empty(
+        &admin,
+        viewer.req("GET", "overview").header(HEALTH, "1"),
+        200,
+    )
+    .await
+    .value;
+    assert!(stripped.get("health").is_none() && stripped.get("file_relay").is_none());
+    for value in ["0", "01", "1,1", "2", ""] {
+        empty(&admin, req().header(HEALTH, value), 400).await;
+    }
+    empty(&admin, req().header(HEALTH, "1").header(HEALTH, "1"), 400).await;
+    empty(
+        &admin,
+        admin_req("GET", "overview")
+            .header(SERVICES, "1")
+            .header(HEALTH, "1"),
+        401,
+    )
+    .await;
+    empty(
+        &app,
+        Request::builder()
+            .uri("/admin/v1/overview")
+            .header(SERVICES, "1")
+            .header(HEALTH, "1"),
+        404,
+    )
+    .await;
 }
 
 #[tokio::test]

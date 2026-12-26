@@ -67,6 +67,7 @@ fn clock_rollback_does_not_accept_a_displaced_wall() {
     let tx = db.transaction().unwrap();
     registry.tick_archive(&tx, wall + 6, at(1)).unwrap();
     assert_eq!(clock(&tx), (0, false));
+    assert_eq!(registry.dates_active(), Some(false));
     tx.rollback().unwrap();
     registry.fence();
     for second in [1, 2] {
@@ -83,8 +84,10 @@ fn clock_rollback_does_not_accept_a_displaced_wall() {
         let tx = db.transaction().unwrap();
         registry.tick_archive(&tx, wall + t, at(t as u64)).unwrap();
         assert_eq!(clock(&tx), (if t == 64 { 60 } else { 0 }, t >= 4));
+        assert_eq!(registry.dates_active(), Some(t >= 4));
         tx.commit().unwrap();
         registry.committed();
+        assert_eq!(registry.dates_active(), Some(t >= 4));
     }
 }
 

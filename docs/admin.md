@@ -57,7 +57,12 @@ Use paths relative to `/admin/v1`. UTF-8 JSON bodies are limited to 16 KiB. Logi
 
 Account and operator access PUTs require the listed version in a quoted `If-Match` header, `confirm: true` and a `reason` of `review`, `security` or `request`. Requesting operators cannot change their own roles or disable themselves. Refresh before retrying an interrupted action.
 
-On the private operator origin, send `X-DN7-Overview-Services: 1` with `GET /overview` for additional service observations. Forward this header through the private proxy. Omitting it preserves the original response. Older servers or proxies can return the original shape, where the additional states are unknown. Both formats use the same operator authorization and `no-store` policy.
+On the private operator origin, send `X-DN7-Overview-Services: 1` with `GET /overview` for additional service observations. Forward this header through the private proxy. Omitting it preserves the original response. Older servers or proxies can return the original shape, where the additional states are unknown. All overview formats use the same operator authorization and `no-store` policy.
+
+Forward both this header and `X-DN7-Overview-Health: 1` to request `health`. Each supplied option must occur once with value `1`. If either header is missing, the corresponding older format omits `health`. Missing observations are unknown.
+
+- `terminal_admission` and `file_admission` are null when disconnected. A connected service reports `legacy` when status was never negotiated, `ready` for a fresh positive report, `stale` after 15 seconds without one, or `stopped` until a new authenticated connection. Other authorization, capacity and budget checks still apply.
+- `agent_history` and `metering_dates` report `active` or `paused` for their respective time checks. The latter reports `disabled` without metering. A pause calls for checking Server UTC and clock synchronization. Confirmed bytes remain accounted for. These fields say nothing about backup freshness or whether an Agent is sampling.
 
 `relay` describes terminal control. The extended `file_relay` reports its own `configured` and `connected` flags. Connectivity alone does not grant admission. `agents.configured` describes control credential availability and `online` counts live, authenticated controls. The extended `agents.pairing_available` requires an unused installation with valid control and enrollment credentials and no pending pairing. This is a point-in-time check for a new pairing start. Existing confirmations and controls have independent lifetimes.
 
