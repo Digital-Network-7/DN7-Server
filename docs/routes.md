@@ -60,6 +60,8 @@ The Relay authenticates at `/relay/v1/routes`. The assigned standby URL uses WSS
 
 ## Browser status
 
+This endpoint follows the same [owner paging rules](agents.md) as the device list. Pass the same selector to both endpoints. Match both IDs even when the two responses have different page boundaries.
+
 Use the current [same-origin account session](api.md#account) to request `GET /api/v1/agent/routes`. A successful HTTP 200 response lists the owner's active bindings.
 
 ```json

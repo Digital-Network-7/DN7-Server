@@ -42,7 +42,7 @@ All paths below are relative to `/api/v1/agent`. Use the [authenticated same-ori
 | `POST /pairing/confirm` | Send `pairing.confirm` with both reviewed IDs and `confirm: true`. Consume the challenge once in the same browser login. |
 | `POST /revoke` | Send `agent.revoke` with the exact `device_id` and `agent_id`. Revocation stays available even if the Agent listener is disabled. |
 
-A listener's 128 trusted slots limit concurrent provisioning on that listener. An account may retain any number of bindings, including installations from earlier configurations. Suspension revokes all of them in one transaction.
+A listener's 128 trusted slots limit concurrent provisioning on that listener. The enabled flag reports availability of the control service. Pairing separately requires valid enrollment and control certificates for the same slot. An account may retain any number of bindings, including installations from earlier configurations. Suspension revokes all of them in one transaction.
 
 Both GETs return up to 128 bindings ordered by canonical device ID. Only a nonfinal page adds `next_cursor`, the last device ID on that page. Pass the same `?after=<device_id>` to both calls. The anchor can disappear without breaking pagination. Use `?from=<device_id>` for an inclusive starting point after pairing. Restart from the first page to see earlier changes. The views are independent observations. Match both IDs and never infer readiness for missing or replaced rows.
 

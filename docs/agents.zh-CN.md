@@ -42,7 +42,7 @@ cargo run --frozen -- --data-dir .local --agent-dir /path/to/private/server
 | `POST /pairing/confirm` | 以 `pairing.confirm` 发送已核对的配对和预览 ID，以及 `confirm: true`。挑战只能由发起预览的登录使用一次。 |
 | `POST /revoke` | 以 `agent.revoke` 发送准确的 `device_id` 与 `agent_id`。关闭 Agent 监听器后仍可撤销。 |
 
-一个监听器最多配置 128 个可信安装槽位。账号累计绑定数量不限，之前配置下的离线设备仍归原账号所有。停用账号时在同一事务中撤销所有绑定。
+一个监听器最多配置 128 个可信安装槽位。enabled 标记表示控制服务可用。新配对仍需同一槽位的配对和控制证书同时有效。账号累计绑定数量不限，之前配置下的离线设备仍归原账号所有。停用账号时在同一事务中撤销所有绑定。
 
 两项 GET 按规范设备 ID 排序，每批至多 128 台。仅在还有下一批时返回 `next_cursor`，值是本批最后一个设备 ID。两项请求使用相同的 `?after=<device_id>`，即使游标所在设备已撤销也可继续。配对后可用 `?from=<device_id>` 从指定设备开始读取。要查看游标之前新加入的设备，请从首批刷新。两次读取相互独立，必须同时匹配设备和安装 ID。缺失或被替换的设备不能沿用原待命状态。
 

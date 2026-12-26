@@ -141,7 +141,7 @@ impl Registry {
             self.retire(binding);
             return Ok(Body::RevokeConfirmed(binding));
         }
-        if !self.enabled() {
+        if !self.pairing_enabled() {
             return Ok(denied());
         }
         let login = storage::context(tx, owner, token_hash)?;

@@ -90,6 +90,7 @@ async fn devices(
                     .items
                     .into_iter()
                     .map(|item| agents.device(item))
+                    .filter(|device| !matches!(selection, Selection::Online) || device.online)
                     .collect(),
                 next_cursor: page.next,
             })

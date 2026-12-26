@@ -39,12 +39,22 @@ struct Live {
     event: oneshot::Sender<Body>,
 }
 
+impl Live {
+    fn online(&mut self, origin: Instant, now: Instant) -> bool {
+        !self.event.is_closed()
+            && self.validity.live(now)
+            && self
+                .presence
+                .is_online(now.saturating_duration_since(origin))
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Device {
     #[serde(flatten)]
     binding: Binding,
     device_name: String,
-    online: bool,
+    pub(super) online: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     metrics: Option<Metrics>,
 }
@@ -105,15 +115,14 @@ impl Registry {
     pub(crate) fn current(&mut self, control: Control) -> bool {
         self.live
             .get_mut(&control.binding.agent_id)
-            .is_some_and(|live| {
-                live.control == control
-                    && !live.event.is_closed()
-                    && live.validity.live(Instant::now())
-                    && live.presence.is_online(self.origin.elapsed())
-            })
+            .is_some_and(|live| live.control == control && live.online(self.origin, Instant::now()))
     }
-    pub(crate) fn online_count(&self) -> usize {
-        self.live.values().filter(|v| !v.event.is_closed()).count()
+    pub(crate) fn online_count(&mut self) -> usize {
+        let now = Instant::now();
+        self.live
+            .values_mut()
+            .map(|live| usize::from(live.online(self.origin, now)))
+            .sum()
     }
 
     pub(crate) fn retire_owner(
@@ -139,7 +148,14 @@ impl Registry {
         }
         Ok(())
     }
+    // Availability describes the control service. A shorter-lived
+    // enrollment credential cannot disable an already bound control.
     pub(crate) fn enabled(&self) -> bool {
+        let now = Instant::now();
+        self.policy.values().any(|s| s.control.validity.live(now))
+    }
+
+    fn pairing_enabled(&self) -> bool {
         let now = Instant::now();
         self.policy.values().any(|s| s.pairing_validity().live(now))
     }
@@ -163,10 +179,7 @@ impl Registry {
                 .is_some_and(|s| s.pairing_validity().live(now))
                 && enrollment.active(now)
         });
-        let elapsed = now.saturating_duration_since(self.origin);
-        self.live.retain(|_, live| {
-            !live.event.is_closed() && live.validity.live(now) && live.presence.is_online(elapsed)
-        });
+        self.live.retain(|_, live| live.online(self.origin, now));
     }
 
     /// Capability belongs to this authenticated incarnation only.
@@ -177,18 +190,21 @@ impl Registry {
     }
 
     pub(super) fn online_bindings(&mut self) -> Vec<Binding> {
-        self.expire(Instant::now());
+        let now = Instant::now();
         self.live
-            .values()
-            .map(|live| live.control.binding)
+            .values_mut()
+            .filter_map(|live| {
+                live.online(self.origin, now)
+                    .then_some(live.control.binding)
+            })
             .collect()
     }
 
-    pub(super) fn device(&self, (binding, device_name): (Binding, String)) -> Device {
-        let online = self
-            .live
-            .get(&binding.agent_id)
-            .filter(|l| l.control.binding == binding && !l.event.is_closed());
+    pub(super) fn device(&mut self, (binding, device_name): (Binding, String)) -> Device {
+        let online = self.live.get_mut(&binding.agent_id).and_then(|live| {
+            (live.control.binding == binding && live.online(self.origin, Instant::now()))
+                .then_some(live)
+        });
         Device {
             binding,
             device_name,
@@ -311,6 +327,98 @@ mod tests {
     #[test]
     fn active_control_ends_at_the_client_certificate_deadline() {
         check_lifetime(15, 15);
+    }
+
+    #[test]
+    fn expired_pairing_certificate_does_not_hide_a_valid_authenticated_control() {
+        use crate::agent::policy::{Installation, Pin};
+        use dn7_protocol::agent::v1::Start;
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::test_schema(&db);
+        let tx = db.transaction().unwrap();
+        let owner = fresh::<dn7_protocol::types::AccountId>().unwrap();
+        tx.execute("INSERT INTO accounts(id,email,password_hash,created_at) VALUES(?,'a@example.invalid','test',1)",[owner.to_string()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap();
+        let valid = Validity::read(cert.der()).unwrap();
+        let expired = valid.cap(Instant::now());
+        let slot = fresh().unwrap();
+        let unused = fresh().unwrap();
+        let pin = |n: u8, validity| Pin {
+            validity,
+            leaf: [n; 32],
+            key: [n + 1; 32],
+        };
+        let installation = Installation {
+            enrollment: pin(1, expired),
+            control: pin(3, valid),
+        };
+        let available = Installation {
+            enrollment: pin(5, expired),
+            control: pin(7, valid),
+        };
+        let mut registry = Registry::new(Policy::from([(slot, installation), (unused, available)]));
+        let binding = Binding {
+            device_id: fresh().unwrap(),
+            agent_id: fresh().unwrap(),
+        };
+        storage::bind(&tx, owner, slot, &installation, binding, "Fixture", 1).unwrap();
+        let (enroll, _response) = oneshot::channel();
+        let start = Start {
+            device_name: "Fixture".into(),
+        };
+        assert!(matches!(
+            registry.begin(&tx, unused, start, enroll).unwrap(),
+            Body::EnrollmentError(Failure {
+                code: FailureCode::Denied,
+                ..
+            })
+        ));
+        assert!(registry.enrollments.is_empty());
+        assert!(!registry.pairing_enabled());
+        let (active, _receiver) = oneshot::channel();
+        let request = Register {
+            binding,
+            boot_id: fresh().unwrap(),
+            software_version: "0.1.0".into(),
+            supports_metrics: false,
+        };
+        assert!(matches!(
+            registry.register(&tx, slot, request, active).unwrap(),
+            Body::Registered(_)
+        ));
+        assert!(registry.device((binding, "Fixture".into())).online);
+        assert!(
+            registry.enabled(),
+            "an enabled=false response with online devices is invalid for V1 clients"
+        );
+    }
+
+    #[test]
+    fn a_valid_enrollment_alone_never_enables_agent_control_or_pairing() {
+        use crate::agent::policy::{Installation, Pin};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap();
+        let valid = Validity::read(cert.der()).unwrap();
+        let slot = Installation {
+            enrollment: Pin {
+                validity: valid,
+                leaf: [1; 32],
+                key: [2; 32],
+            },
+            control: Pin {
+                validity: valid.cap(Instant::now()),
+                leaf: [3; 32],
+                key: [4; 32],
+            },
+        };
+        let registry = Registry::new(Policy::from([(fresh().unwrap(), slot)]));
+        assert!(!registry.enabled());
+        assert!(!registry.pairing_enabled());
     }
 
     fn check_lifetime(credential_seconds: u64, expected_seconds: u64) {
