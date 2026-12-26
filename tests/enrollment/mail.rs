@@ -60,6 +60,57 @@ async fn send_message(lab: &Lab, name: &str) -> (String, Value) {
 }
 
 #[tokio::test]
+async fn literal_mail_search_handles_greek_word_boundaries_in_existing_and_new_index_rows() {
+    let mut lab = Lab::new().await;
+    let alice = lab.register("alice").await;
+    lab.activate(&alice).await;
+    active(&lab, &alice).await;
+    for subject in ["ΚΟΣΜΟΣ", "κόσμος ΚΟςΜΟς"] {
+        let id = Uuid::new_v4().to_string();
+        let lease = ingress(&lab, receipt(&id, "alice")).await;
+        let mut payload = delivery(&id, &lease["lease"]);
+        payload["message"]["subject"] = json!(subject);
+        assert_eq!(ingress(&lab, payload).await["status"], "stored");
+        let index: String = lab
+            .db
+            .db()
+            .query_row(
+                "SELECT indexed_text FROM mail_items WHERE id = ?",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            index,
+            format!("alerts@example.invalid\n{}", subject.to_lowercase())
+        );
+    }
+    // Word-final sigma in the needle can be nonfinal in the subject, and
+    // vice versa. Keep literal matching, punctuation and diacritics intact.
+    for (needle, count) in [
+        ("ΚΟΣ", 2),
+        ("κοσ", 2),
+        ("κος", 2),
+        ("ΣΜΟΣ", 2),
+        ("ΣΜΟσ", 2),
+        ("κόΣ", 1),
+        ("κο%", 0),
+        ("Σ_", 0),
+        ("s", 2),
+    ] {
+        let result = json_req(
+            &lab.app,
+            alice.request("POST", SEARCH),
+            json!({"folder":"inbox", "query":needle}),
+            200,
+        )
+        .await
+        .value;
+        assert_eq!(result["items"].as_array().unwrap().len(), count, "{needle}");
+    }
+}
+
+#[tokio::test]
 async fn private_inbox_revalidates_permissions_and_supports_search_flags_and_restore() {
     let mut lab = Lab::new().await;
     let alice = lab.register("alice").await;

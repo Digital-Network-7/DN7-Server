@@ -40,7 +40,7 @@ The integration budget is 10 MB per message, including decoded attachments and l
 | Request | Purpose |
 | --- | --- |
 | GET `/mail` | Provisioning status, address version, unread inbox count and bytes |
-| POST `/mail/search` | `{folder,query?,since?,until?,after?}` searches literal sender or subject text, inclusive start and exclusive end, 25 messages per page |
+| POST `/mail/search` | `{folder,query?,since?,until?,after?}` searches sender or subject using lowercase literal text with equivalent Greek sigma forms, inclusive start and exclusive end, 25 messages per page |
 | GET `/mail/messages/{id}` | Summary, attachment metadata and the first UTF-8 block |
 | POST `/mail/messages/{id}/text` | `{revision,part}` reads subsequent blocks, up to 64 KiB each |
 | PUT `/mail/messages/{id}` | Quoted `If-Match`. Actions `read` and `star` take boolean `value`. Other actions are `inbox`, `archive`, `spam`, `trash`, `restore` |

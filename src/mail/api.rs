@@ -158,7 +158,17 @@ async fn search(
     session: Session,
     Payload(input): Payload<Search>,
 ) -> Result<Json<Page>> {
-    let query = validation::label(&input.query, 0, 150)?.to_lowercase();
+    // A subject and a substring can put Greek sigma at different word
+    // boundaries. Preserve the stored lower-case index (including old mail)
+    // and select the extra normalization only for queries that need it.
+    let query = validation::label(&input.query, 0, 150)?
+        .to_lowercase()
+        .replace('ς', "σ");
+    let indexed = if query.contains('σ') {
+        "replace(indexed_text,'ς','σ')"
+    } else {
+        "indexed_text"
+    };
     let start = input.since.unwrap_or(0);
     let end = input.until.unwrap_or(253402300800);
     if start < 0
@@ -189,7 +199,7 @@ async fn search(
              AND arrived_at>=?3 AND arrived_at<?4
              AND (folder=?5 OR (folder IN ('inbox','archive') AND
                   (?5='all' OR (?5='starred' AND starred=1) OR (?5='unread' AND is_read=0))))
-             AND (?6='' OR instr(indexed_text,?6)>0) ORDER BY serial DESC LIMIT ?7"
+             AND (?6='' OR instr({indexed},?6)>0) ORDER BY serial DESC LIMIT ?7"
         );
         let mut statement = tx.prepare_cached(&sql)?;
         let mut items = statement

@@ -40,7 +40,7 @@ Server 仓库统一负责账户授权、邮箱开通、收信、存储、检索�
 | 请求 | 作用 |
 | --- | --- |
 | GET `/mail` | 开通状态、地址版本、收件箱未读数、已用空间和容量 |
-| POST `/mail/search` | `{folder,query?,since?,until?,after?}`，按发件人或主题字面匹配，日期含起点不含终点，每页 25 封 |
+| POST `/mail/search` | `{folder,query?,since?,until?,after?}`，按发件人或主题转小写后字面匹配，希腊字母 σ 和词尾 ς 等同，日期含起点不含终点，每页 25 封 |
 | GET `/mail/messages/{id}` | 摘要、附件信息、首段 UTF-8 纯文本 |
 | POST `/mail/messages/{id}/text` | `{revision,part}`，后续各段最多 64 KiB |
 | PUT `/mail/messages/{id}` | `If-Match` 携带带引号的版本号。操作 `read` 和 `star` 需要布尔值 `value`，其他操作为 `inbox`、`archive`、`spam`、`trash`、`restore` |
