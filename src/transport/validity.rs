@@ -1,22 +1,18 @@
 use crate::error::{Error, Result};
+use dn7_policy::{
+    identity,
+    lifetime::{Window, unix_seconds},
+};
 use dn7_protocol::types::UtcTimestamp;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // rustls authenticates the peer at the handshake. Bound an already-open
 // channel to the certificate dates on both wall and monotonic clocks.
 #[derive(Clone, Copy)]
-pub(crate) struct Validity {
-    from: SystemTime,
-    until: SystemTime,
-    pub(crate) deadline: Instant,
-}
+pub(crate) struct Validity(Window);
 
 impl Validity {
     pub(crate) fn read(bytes: &[u8]) -> Result<Self> {
-        let (rest, cert) =
-            x509_parser::parse_x509_certificate(bytes).map_err(|_| Error::InvalidInput)?;
-        if !rest.is_empty() {
-            return Err(Error::InvalidInput);
-        }
+        let cert = identity::parse(bytes).ok_or(Error::InvalidInput)?;
         Self::seconds(
             cert.validity().not_before.timestamp(),
             cert.validity().not_after.timestamp(),
@@ -32,55 +28,41 @@ impl Validity {
         if start <= 0 || end <= start {
             return Err(Error::Unavailable);
         }
-        let deadline = mono
-            .checked_add(Duration::from_millis((end - start) as u64))
-            .ok_or(Error::Unavailable)?;
-        Ok(Self {
-            from: absolute(start)?,
-            until: absolute(end)?,
-            deadline,
-        })
+        let start = absolute(start)?;
+        Window::at(start, absolute(end)?, mono, start)
+            .map(Self)
+            .map_err(|_| Error::Unavailable)
     }
 
     pub(crate) fn seconds(start: i64, end: i64) -> Result<Self> {
-        let date = |timestamp: i64| {
-            UNIX_EPOCH
-                .checked_add(Duration::from_secs(timestamp.max(0) as u64))
-                .ok_or(Error::InvalidInput)
-        };
-        let from = date(start)?;
-        let until = date(end)?;
-        let now = Instant::now();
-        let remaining = until
-            .duration_since(SystemTime::now())
-            .map_err(|_| Error::InvalidInput)?;
-        let deadline = now.checked_add(remaining).ok_or(Error::InvalidInput)?;
-        let range = Self {
-            from,
-            until,
-            deadline,
-        };
-        if !range.live(now) {
+        let date =
+            |timestamp: i64| unix_seconds(timestamp.max(0) as u64).map_err(|_| Error::InvalidInput);
+        let window = Self(
+            Window::at(date(start)?, date(end)?, Instant::now(), SystemTime::now())
+                .map_err(|_| Error::InvalidInput)?,
+        );
+        if !window.live(Instant::now()) {
             return Err(Error::InvalidInput);
         }
-        Ok(range)
+        Ok(window)
+    }
+
+    pub(crate) fn deadline(self) -> Instant {
+        self.0.deadline()
+    }
+
+    #[must_use]
+    pub(crate) fn cap(self, deadline: Instant) -> Self {
+        Self(self.0.cap(deadline))
     }
 
     /// Bound positive replies to the issued independent UTC interval too.
     pub(crate) fn window(self, from: SystemTime, until: SystemTime) -> Self {
-        Self {
-            from: self.from.max(from),
-            until: self.until.min(until),
-            deadline: self.deadline,
-        }
+        Self(self.0.restrict(from, until))
     }
 
     pub(crate) fn intersect(self, other: Self) -> Self {
-        Self {
-            from: self.from.max(other.from),
-            until: self.until.min(other.until),
-            deadline: self.deadline.min(other.deadline),
-        }
+        Self(self.0.intersect(other.0))
     }
 
     pub(crate) fn live(self, now: Instant) -> bool {
@@ -88,7 +70,7 @@ impl Validity {
     }
 
     fn within(self, now: Instant, wall: SystemTime) -> bool {
-        self.from <= wall && wall < self.until && now < self.deadline
+        self.0.contains(now, wall)
     }
 
     pub(crate) fn ttl(
@@ -96,21 +78,13 @@ impl Validity {
         now: Instant,
         cap: std::num::NonZeroU32,
     ) -> Option<std::num::NonZeroU32> {
-        let wall = SystemTime::now();
-        if !self.within(now, wall) {
-            return None;
-        }
-        let remaining = self
-            .until
-            .duration_since(wall)
-            .ok()?
-            .min(self.deadline.checked_duration_since(now)?);
-        std::num::NonZeroU32::new(remaining.as_millis().min(u128::from(cap.get())) as u32)
+        self.0.ttl(now, SystemTime::now(), cap)
     }
 
     pub(crate) fn expires_at(self) -> Result<UtcTimestamp> {
         let millis = self
-            .until
+            .0
+            .end()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Unavailable)?
             .as_millis();
@@ -128,11 +102,7 @@ mod tests {
         let wall = SystemTime::now();
         let deadline = now + Duration::from_secs(20);
         let until = wall + Duration::from_secs(20);
-        let range = Validity {
-            from: wall,
-            until,
-            deadline,
-        };
+        let range = Validity(Window::at(wall, until, now, wall).unwrap());
         assert!(range.within(now, wall));
         assert!(!range.within(now, until));
         assert!(!range.within(deadline, wall));

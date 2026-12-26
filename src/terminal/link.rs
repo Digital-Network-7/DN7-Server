@@ -47,7 +47,7 @@ fn store_error(_: Error) -> &'static str {
 
 async fn serve(db: &Store, mut owner: Bound, mut socket: Socket) -> Result<()> {
     let epoch = owner.epoch;
-    let expiry = Instant::from_std(owner.validity.deadline);
+    let expiry = Instant::from_std(owner.validity.deadline());
     let mut deadline = Instant::now() + IDLE;
     loop {
         let (result, gate) = tokio::select! {

@@ -126,7 +126,7 @@ async fn serve(
     mut channel: Channel,
     mut socket: Socket,
 ) -> Result<()> {
-    let expires = Instant::from_std(channel.validity.deadline);
+    let expires = Instant::from_std(channel.validity.deadline());
     let mut deadline = Instant::now() + IDLE;
     loop {
         let reply = tokio::select! {

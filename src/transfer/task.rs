@@ -113,7 +113,7 @@ impl Task {
         }
         let pending = Pending {
             verifier: hmac::sign(key, text.as_bytes()),
-            deadline: (now + TICKET).min(validity.deadline),
+            deadline: (now + TICKET).min(validity.deadline()),
             issued,
             expires,
         };
@@ -214,8 +214,7 @@ impl Task {
         if fence {
             self.stop = watch::channel(()).0;
         }
-        self.validity = self.validity.intersect(cutoff);
-        self.validity.deadline = self.validity.deadline.min(base + lease.expires());
+        self.validity = self.validity.intersect(cutoff).cap(base + lease.expires());
         self.validity.live(Instant::now())
     }
     pub fn interrupt(mut self, why: Interruption) -> (Status, Option<Lease>) {
@@ -237,7 +236,7 @@ impl Task {
         };
         Ok(Gate {
             stopped: self.stop.subscribe(),
-            until: (base + lease.expires()).min(self.validity.deadline),
+            until: (base + lease.expires()).min(self.validity.deadline()),
             validity: self.validity,
         })
     }

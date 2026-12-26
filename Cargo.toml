@@ -37,7 +37,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 tower-http = { version = "0.6", features = ["timeout"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-x509-parser = { version = "0.18", default-features = false }
 zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]

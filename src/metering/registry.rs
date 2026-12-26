@@ -273,7 +273,7 @@ impl Registry {
                         item.stop = watch::channel(()).0;
                     }
                     item.validity = item.validity.intersect(cutoff);
-                    item.until = item.until.min(cutoff.deadline);
+                    item.until = item.until.min(cutoff.deadline());
                     // On entry, stop an allocation whose tasks never got ready.
                     // A normal close after entry may precede the final meter report.
                     if !fence || item.tasks.is_empty() {
@@ -465,8 +465,7 @@ impl Registry {
                 let end = match db.node.current() {
                     crate::node::Window::Locked => return Err(Denial::Expired.into()),
                     crate::node::Window::Draining { cutoff, .. } => {
-                        let mut bound = live.validity.intersect(cutoff);
-                        bound.deadline = bound.deadline.min(live.until);
+                        let bound = live.validity.intersect(cutoff).cap(live.until);
                         let ttl = bound.ttl(now, cap).ok_or(Denial::Expired)?;
                         end.min(live.expires_ms).min(ms + i64::from(ttl.get()))
                     }

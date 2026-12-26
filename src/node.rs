@@ -71,7 +71,7 @@ impl Window {
             Self::Unmanaged => {}
             Self::Open(v) | Self::Draining { cutoff: v, .. } => {
                 gate.validity = gate.validity.intersect(v);
-                gate.until = gate.until.min(v.deadline);
+                gate.until = gate.until.min(v.deadline());
             }
             Self::Locked => gate.until = Instant::now(),
         }

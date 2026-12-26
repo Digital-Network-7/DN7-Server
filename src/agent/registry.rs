@@ -328,8 +328,9 @@ mod tests {
         let cert = rcgen::CertificateParams::default()
             .self_signed(&key)
             .unwrap();
-        let mut validity = Validity::read(cert.der()).unwrap();
-        validity.deadline = registry.origin + Duration::from_secs(credential_seconds);
+        let validity = Validity::read(cert.der())
+            .unwrap()
+            .cap(registry.origin + Duration::from_secs(credential_seconds));
         registry.live.insert(
             binding.agent_id,
             Live {

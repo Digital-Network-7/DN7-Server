@@ -103,7 +103,7 @@ fn monotonic_deadline_alone_seals_until_restart() {
     let mut guard = Retirement::new(node(None).relay, Some(now + 100)).unwrap();
     guard.recover(&tx, now).unwrap();
     let v = guard.bound.as_mut().unwrap();
-    v.deadline = Instant::now() - Duration::from_millis(1);
+    *v = v.cap(Instant::now() - Duration::from_millis(1));
     guard.maintain(&tx).unwrap();
     guard.maintain(&tx).unwrap();
     assert!(guard.retired);

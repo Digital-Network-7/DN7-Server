@@ -159,30 +159,15 @@ enum LeafRole {
 }
 
 fn verify_role(der: &[u8], role: LeafRole) -> Result<()> {
-    let (rest, cert) = x509_parser::parse_x509_certificate(der).map_err(|_| Error::InvalidInput)?;
-    let usage = cert
-        .extended_key_usage()
-        .map_err(|_| Error::InvalidInput)?
-        .ok_or(Error::InvalidInput)?
-        .value;
-    let exact = match role {
-        LeafRole::Server => usage.server_auth && !usage.client_auth,
-        LeafRole::Client => usage.client_auth && !usage.server_auth,
+    use dn7_policy::identity::{self, Role};
+    let cert = identity::parse(der).ok_or(Error::InvalidInput)?;
+    let role = match role {
+        LeafRole::Client => Role::Client,
+        LeafRole::Server => Role::Server,
     };
-    if rest.is_empty()
-        && !cert.is_ca()
-        && exact
-        && !usage.any
-        && !usage.code_signing
-        && !usage.email_protection
-        && !usage.time_stamping
-        && !usage.ocsp_signing
-        && usage.other.is_empty()
-    {
-        Ok(())
-    } else {
-        Err(Error::InvalidInput)
-    }
+    identity::has_role(&cert, role)
+        .then_some(())
+        .ok_or(Error::InvalidInput)
 }
 
 impl<R: Copy> Transport<R> {

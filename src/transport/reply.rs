@@ -32,8 +32,7 @@ impl Guards {
                 .iter()
                 .map(|g| {
                     let mut stopped = g.stopped.clone();
-                    let mut validity = g.validity;
-                    validity.deadline = validity.deadline.min(g.until);
+                    let validity = g.validity.cap(g.until);
                     async move {
                         deliver(&mut stopped, validity, None, std::future::pending::<()>()).await
                     }

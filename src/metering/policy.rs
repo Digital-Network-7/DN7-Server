@@ -71,13 +71,8 @@ pub(super) struct Policy {
 pub(crate) type Transport = transport::Transport<Open>;
 
 fn check_name(leaf: &[u8], id: InstanceId) -> Result<()> {
-    let (_, cert) = x509_parser::parse_x509_certificate(leaf).map_err(|_| Error::InvalidInput)?;
-    let mut names = cert.subject().iter_common_name();
-    let name = names
-        .next()
-        .and_then(|n| n.as_str().ok())
-        .ok_or(Error::InvalidInput)?;
-    if names.next().is_some() || name != format!("{id}.meter") {
+    let cert = dn7_policy::identity::parse(leaf).ok_or(Error::InvalidInput)?;
+    if !dn7_policy::identity::has_label(&cert, &format!("{id}.meter")) {
         return Err(Error::InvalidInput);
     }
     Ok(())

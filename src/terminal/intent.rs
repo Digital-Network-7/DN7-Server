@@ -97,7 +97,7 @@ fn issue(
         issued,
         Pending {
             digest,
-            until: (now + TICKET).min(validity.deadline),
+            until: (now + TICKET).min(validity.deadline()),
         },
     ))
 }
@@ -276,7 +276,7 @@ impl Live {
         };
         Some(Gate {
             stopped: lease.stop.as_ref()?.subscribe(),
-            until: until.min(self.validity.deadline),
+            until: until.min(self.validity.deadline()),
             validity: self.validity,
         })
     }
@@ -299,9 +299,8 @@ impl Live {
             // Reject even an earlier positive reply waiting to be written.
             lease.stop = Some(watch::channel(()).0);
         }
-        self.validity = self.validity.intersect(cutoff);
-        self.validity.deadline = self.validity.deadline.min(lease.until);
-        lease.until = self.validity.deadline;
+        self.validity = self.validity.intersect(cutoff).cap(lease.until);
+        lease.until = self.validity.deadline();
         self.validity.live(Instant::now())
     }
 

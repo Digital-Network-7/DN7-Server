@@ -424,7 +424,6 @@ dependencies = [
  "tower-http",
  "url",
  "uuid",
- "x509-parser",
  "zeroize",
 ]
 

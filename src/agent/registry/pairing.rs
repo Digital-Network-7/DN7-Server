@@ -116,7 +116,7 @@ impl Registry {
             Enrollment {
                 start,
                 pending: pending.clone(),
-                until: (Instant::now() + PAIRING).min(validity.deadline),
+                until: (Instant::now() + PAIRING).min(validity.deadline()),
                 event,
                 candidates: HashMap::new(),
             },

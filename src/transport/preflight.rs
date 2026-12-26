@@ -27,17 +27,13 @@ fn load(dir: &Path) -> Result<(Transport<RelayId>, Validity)> {
     let ca = files.read("proof-ca.der")?;
     let server = files.read("proof-server.der")?;
     let peer = files.read("proof-relay.der")?;
-    let (_, root) = x509_parser::parse_x509_certificate(&ca).map_err(|_| Error::InvalidInput)?;
-    let (_, leaf) = x509_parser::parse_x509_certificate(&peer).map_err(|_| Error::InvalidInput)?;
+    use dn7_policy::identity::{self, Role};
+    let root = identity::parse(&ca).ok_or(Error::InvalidInput)?;
+    let leaf = identity::parse(&peer).ok_or(Error::InvalidInput)?;
     let label = format!("dn7-preflight-{}", check.relay_id);
-    let mut names = leaf.subject().iter_common_name();
-    if !root.is_ca()
-        || names.next().and_then(|n| n.as_str().ok()) != Some(label.as_str())
-        || names.next().is_some()
-    {
+    if !identity::has_role(&root, Role::Root) || !identity::has_label(&leaf, &label) {
         return Err(Error::InvalidInput);
     }
-    drop(names);
     let valid = Validity::read(&ca)?
         .intersect(Validity::read(&server)?)
         .intersect(Validity::read(&peer)?);

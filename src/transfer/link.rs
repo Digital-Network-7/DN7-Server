@@ -48,7 +48,7 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
 
 async fn serve(db: &Store, mut channel: Channel, mut socket: Socket) -> Result<()> {
     let epoch = channel.epoch;
-    let expiry = Instant::from_std(channel.validity.deadline);
+    let expiry = Instant::from_std(channel.validity.deadline());
     let mut deadline = Instant::now() + IDLE;
     loop {
         let reply = tokio::select! {

@@ -66,8 +66,7 @@ async fn authorized<T>(
     use std::{future::poll_fn, task::Poll};
     let stopped = futures_util::future::join_all(tasks.iter().map(|gate| {
         let mut watch = gate.stopped.clone();
-        let mut validity = gate.validity;
-        validity.deadline = validity.deadline.min(gate.until);
+        let validity = gate.validity.cap(gate.until);
         async move { deliver(&mut watch, validity, None, std::future::pending::<()>()).await }
     }));
     let mut send = std::pin::pin!(send);
@@ -153,7 +152,7 @@ where
 
 async fn serve(db: &Store, mut channel: Channel, mut socket: Socket, ready: Message) -> Result<()> {
     let control = channel.control;
-    let expiry = Instant::from_std(channel.validity.deadline);
+    let expiry = Instant::from_std(channel.validity.deadline());
     send(
         db,
         &mut channel,

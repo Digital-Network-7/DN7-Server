@@ -23,10 +23,10 @@ pub(crate) async fn deliver<T>(
             (
                 Some(gate.stopped),
                 validity,
-                validity.deadline.min(gate.until),
+                validity.deadline().min(gate.until),
             )
         }
-        None => (None, peer, peer.deadline),
+        None => (None, peer, peer.deadline()),
     };
     let mut send = std::pin::pin!(send);
     let guarded = poll_fn(move |cx| {
@@ -61,8 +61,7 @@ mod tests {
     #[tokio::test]
     async fn delayed_database_reply_skips_the_socket_after_credential_expiry() {
         let (_hold, mut channel) = watch::channel(());
-        let mut expired = valid();
-        expired.deadline = Instant::now();
+        let expired = valid().cap(Instant::now());
         let skipped = deliver(&mut channel, expired, None, async {
             panic!("must not write")
         })
@@ -76,11 +75,11 @@ mod tests {
             let (stop, rx) = watch::channel(());
             let mut peer = valid();
             if !revoke {
-                peer.deadline = Instant::now() + Duration::from_millis(20);
+                peer = peer.cap(Instant::now() + Duration::from_millis(20));
             }
             let gate = Gate {
                 stopped: rx,
-                until: valid().deadline,
+                until: valid().deadline(),
                 validity: valid(),
             };
             let send = async move {
