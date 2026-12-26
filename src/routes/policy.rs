@@ -243,3 +243,22 @@ pub(crate) fn load(
         networks,
     })
 }
+
+#[cfg(test)]
+pub(super) fn test_policy(
+    route: dn7_protocol::route::v1::Route,
+    slot: RequestId,
+    end: u64,
+) -> Policy {
+    Policy {
+        retirement: Retirement::new(route.relay_id, Some(end)).unwrap(),
+        instance_id: route.instance_id,
+        url: String::new(),
+        validity: Validity::seconds(0, end as i64 + 1000).unwrap(),
+        region: None,
+        network_control: None,
+        peers: HashMap::from([(slot, route.peer_id)]),
+        samples: HashMap::new(),
+        key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).unwrap(),
+    }
+}

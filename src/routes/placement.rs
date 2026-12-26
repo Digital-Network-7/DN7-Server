@@ -73,6 +73,10 @@ impl Retirement {
         self.node
     }
 
+    pub fn retired(&self) -> bool {
+        self.retired
+    }
+
     pub fn recover(&mut self, tx: &Transaction<'_>, now: u64) -> Result<()> {
         let id = self.node.relay.to_string();
         let prior: Option<(u64, bool)> = tx

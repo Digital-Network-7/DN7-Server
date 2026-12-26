@@ -220,8 +220,13 @@ impl Registry {
         if self.failed {
             return self.reset(tx);
         }
-        for policy in self.policies.values_mut() {
+        for (&id, policy) in &mut self.policies {
             policy.retirement.maintain(tx)?;
+            // A UTC regression could make the sender's copied window look
+            // live again between observing retirement and pruning sockets.
+            if policy.retirement.retired() {
+                self.relays.remove(&id);
+            }
         }
         self.clients.retain(|_, client| client.sender.live());
         self.relays.retain(|_, relay| relay.sender.live());

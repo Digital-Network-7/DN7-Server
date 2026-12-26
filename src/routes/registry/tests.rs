@@ -153,3 +153,44 @@ async fn withdrawal_while_flushing_forbids_reusing_the_socket_for_a_denial() {
     }
     assert_eq!(wire.messages.len(), 1);
 }
+
+#[test]
+fn retirement_stops_an_attached_relay_even_if_utc_recovers_before_socket_cleanup() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::store::test_schema(&db);
+    let tx = db.transaction().unwrap();
+    let route = fixture();
+    let id = route.relay_id;
+    let slot = fresh().unwrap();
+    let now = crate::store::wall().unwrap();
+    let end = now as u64 + 3600;
+    let policy = crate::routes::policy::test_policy(route, slot, end);
+    let mut registry = Registry::new(id, HashMap::from([(id, policy)]));
+    let mut agents = agent::Registry::new(Default::default());
+    registry.reset(&tx).unwrap();
+    let (_, channel) = registry.connect(&tx, id).unwrap();
+    assert!(registry.eligible(slot, id));
+    // Observe retirement, then let the socket's copied UTC bound look
+    // live again. The durable decision must still close this generation.
+    registry
+        .policies
+        .get_mut(&id)
+        .unwrap()
+        .retirement
+        .recover(&tx, end)
+        .unwrap();
+    assert!(!registry.eligible(slot, id));
+    registry
+        .maintain(&tx, &mut agents, Default::default())
+        .unwrap();
+    let report = registry.report(&tx, &mut agents, now).unwrap();
+    assert_eq!(
+        report["nodes"],
+        serde_json::json!({"configured":1,"connected":0})
+    );
+    assert!(channel.stopped.has_changed().is_err());
+    assert!(matches!(
+        registry.connect(&tx, id),
+        Err(Error::RelayUnavailable)
+    ));
+}

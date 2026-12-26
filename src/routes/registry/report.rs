@@ -52,7 +52,7 @@ impl Registry {
         // One query for all active installations, including those offline.
         // A replacement does not double count an old revoked slot.
         let mut stmt = tx.prepare(
-            "SELECT b.installation_id,p.current_id,p.current_end,p.successor_id,p.successor_end,r.expires_at
+            "SELECT b.installation_id,p.current_id,p.current_end,p.successor_id,p.successor_end,r.expires_at,r.retired
              FROM agent_bindings b JOIN accounts a ON a.id=b.owner_id
              LEFT JOIN device_placements p ON p.device_id=b.device_id
              LEFT JOIN route_retirements r ON r.relay_id=p.current_id
@@ -69,17 +69,21 @@ impl Registry {
                 .get::<_, String>(0)?
                 .parse()
                 .map_err(|_| Error::Unavailable)?;
+            // A confirmed retirement survives rollback and listener removal.
+            let policy = self.policies.get(&relay);
+            if row.get::<_, Option<bool>>(6)? == Some(true)
+                || policy.is_some_and(|p| p.retirement.retired())
+            {
+                inventory.expired += 1;
+                continue;
+            }
             // Apply a newly tightened retirement even if the device has not
             // reconnected to retrieve its next schedule.
             let effective = row
                 .get::<_, Option<u64>>(2)?
                 .into_iter()
                 .chain(row.get::<_, Option<u64>>(5)?)
-                .chain(
-                    self.policies
-                        .get(&relay)
-                        .and_then(|p| p.retirement.node().expires_at),
-                )
+                .chain(policy.and_then(|p| p.retirement.node().expires_at))
                 .min();
             let replacement = if let Some(id) = row.get::<_, Option<String>>(3)? {
                 let id: RelayId = id.parse().map_err(|_| Error::Unavailable)?;
@@ -140,5 +144,62 @@ mod tests {
             json!({"unassigned":0,"stable":1,"scheduled":1,
             "missing_replacement":1,"awaiting_confirmation":1,"expired":1})
         );
+    }
+
+    #[test]
+    fn a_sealed_retirement_stays_expired_after_restart_and_clock_rollback() {
+        use crate::{
+            routes::{fixture, placement},
+            transport::Validity,
+        };
+        use rusqlite::params;
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::test_schema(&db);
+        let tx = db.transaction().unwrap();
+        let route = fixture();
+        let binding = route.control.binding;
+        let slot = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO accounts(id,email,password_hash,created_at)
+            VALUES('a','a@example.invalid','test',1)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO agent_bindings VALUES(?,'a',?,?,'device',1,NULL)",
+            params![
+                slot,
+                binding.device_id.to_string(),
+                binding.agent_id.to_string()
+            ],
+        )
+        .unwrap();
+        let now = crate::store::wall().unwrap();
+        let end = now as u64 + HANDOVER_LEAD + 120;
+        let mut guard = placement::Retirement::new(route.relay_id, Some(end)).unwrap();
+        guard.recover(&tx, now as u64).unwrap();
+        placement::publish(&tx, binding.device_id, None, guard.node(), None).unwrap();
+        let mut registry = Registry::default();
+        let mut agents = agent::Registry::new(Default::default());
+        let first = registry.report(&tx, &mut agents, now).unwrap();
+        assert_eq!(first["devices"]["missing_replacement"], 1);
+        guard.recover(&tx, end).unwrap();
+        tx.commit().unwrap();
+
+        let tx = db.transaction().unwrap();
+        let mut restarted = placement::Retirement::new(route.relay_id, None).unwrap();
+        restarted.recover(&tx, now as u64).unwrap();
+        assert!(
+            restarted
+                .restrict(Validity::seconds(0, end as i64 + 1000).unwrap())
+                .is_none()
+        );
+        // Offline devices still count after the old listener is removed.
+        let writes = tx.total_changes();
+        let report = Registry::default().report(&tx, &mut agents, now).unwrap();
+        assert_eq!(report["devices"]["expired"], 1);
+        assert_eq!(report["devices"]["missing_replacement"], 0);
+        assert_eq!(report["next_handover_at"], Value::Null);
+        assert_eq!(tx.total_changes(), writes);
     }
 }
