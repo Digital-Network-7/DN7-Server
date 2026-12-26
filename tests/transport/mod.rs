@@ -75,11 +75,25 @@ pub(super) async fn congested<T>(
     origin: &str,
     action: impl Future<Output = T>,
 ) -> T {
-    use std::time::Duration;
-    use tokio::{task::JoinSet, time::timeout};
+    use std::time::{Duration, Instant};
+    use tokio::{sync::oneshot, task::JoinSet, time::timeout};
 
+    // The caller may stop polling after sending a control frame. Keep the
+    // SQLite lock on an independent worker so such a pause cannot turn a
+    // 40 ms queue exercise into a real control admission timeout.
     let blocker = data.db();
-    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (ready, locked) = oneshot::channel();
+    let (start, armed) = oneshot::channel::<()>();
+    let release = tokio::task::spawn_blocking(move || {
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        if ready.send(()).is_ok() && armed.blocking_recv().is_ok() {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let releasing = Instant::now();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        releasing
+    });
+    locked.await.unwrap();
     let mut reads = JoinSet::new();
     for _ in 0..72 {
         let mut request = owner.request("GET", "auth/me");
@@ -88,32 +102,45 @@ pub(super) async fn congested<T>(
             .unwrap()
             .insert(header::ORIGIN, origin.parse().unwrap());
         let future = app.clone().oneshot(request.body(Body::empty()).unwrap());
-        reads.spawn(async move { future.await.unwrap().status().as_u16() });
+        reads.spawn(async move { (future.await.unwrap().status().as_u16(), Instant::now()) });
     }
-    let first = timeout(Duration::from_secs(1), reads.join_next())
+    let (first, full) = timeout(Duration::from_secs(1), reads.join_next())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(first, 503);
     tokio::pin!(action);
+    // Poll once under the proven full queue before arming the release.
+    assert!(futures_util::poll!(&mut action).is_pending());
+    let polled = Instant::now();
+    start.send(()).unwrap();
+    let value = timeout(Duration::from_secs(3), action).await;
+    let finished = Instant::now();
+    let releasing = release.await.unwrap();
     assert!(
-        timeout(Duration::from_millis(40), &mut action)
-            .await
-            .is_err(),
+        finished >= releasing,
         "a full queue ended the control request"
     );
-    blocker.execute_batch("ROLLBACK").unwrap();
-    let value = timeout(Duration::from_secs(3), action).await.unwrap();
-    let mut completed = 0;
+    let value = value.unwrap();
+    let mut recovered = None::<Instant>;
     while let Some(read) = reads.join_next().await {
         match read.unwrap() {
-            200 => completed += 1,
-            503 => (),
-            code => panic!("unexpected browser response {code}"),
+            (200, at) => recovered = Some(recovered.map_or(at, |prior| prior.min(at))),
+            (503, _) => (),
+            (code, _) => panic!("unexpected browser response {code}"),
         }
     }
-    assert!(completed > 0);
+    let recovered = recovered.expect("no admitted HTTP read completed");
+    // Captured by the test harness on failure. No request or peer data.
+    eprintln!(
+        "After first 503, control polled at {:?}, rollback at {:?}, first 200 at {:?}, response observed at {:?}",
+        polled - full,
+        releasing - full,
+        recovered - full,
+        finished - full
+    );
+    assert!(recovered >= releasing, "a browser read bypassed the writer");
     value
 }
 

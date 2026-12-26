@@ -306,8 +306,17 @@ async fn independent_credential_pins_and_strict_policy_precede_any_route() {
     closed(&mut relay).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn short_writer_pressure_keeps_authenticated_standby_and_agent_control() {
+    exercise_writer_pressure(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_release_observer_cannot_prolong_writer_pressure() {
+    exercise_writer_pressure(true).await;
+}
+
+async fn exercise_writer_pressure(delayed: bool) {
     let (standby, rig, _) = Standby::start(false).await;
     let binding = rig.bind(0, None).await;
     let (mut agent, control) = rig.connect(0, &binding, false).await;
@@ -323,18 +332,25 @@ async fn short_writer_pressure_keeps_authenticated_standby_and_agent_control() {
     .await;
     transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, async {
         notify(&mut agent, "route.release", route.clone()).await;
+        if delayed {
+            // Deschedule only this test driver past the 250 ms admission
+            // deadline. The listener workers and SQLite owner remain live.
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(350));
+        }
         expect_stop(&mut relay, &route).await;
     })
     .await;
-    assert_eq!(
-        rpc(
-            &mut agent,
-            "agent.heartbeat",
-            json!({"control":control,"seq":"1"})
-        )
-        .await["type"],
-        "agent.received"
-    );
+    // Losing the Agent would also stop the Relay. Require an acknowledgement
+    // on the original socket and a fresh epoch on the same two controls.
+    let reply = rpc(
+        &mut agent,
+        "agent.heartbeat",
+        json!({"control":control,"seq":"1"}),
+    )
+    .await;
+    assert_eq!(reply["type"], "agent.received");
+    assert_eq!(reply["payload"], json!({"control":control,"seq":"1"}));
     establish(&mut agent, &mut relay, &control, 2).await;
 }
 
