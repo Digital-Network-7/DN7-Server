@@ -66,13 +66,14 @@ pub(super) async fn exhaust_descriptors() {
     drop(files);
 }
 
-/// Hold the real writer while authenticated browser reads fill its queue.
-/// A 503 proves saturation before the control request is first polled.
+/// Hold the real writer until authenticated browser requests exhaust their
+/// admission budget. A 503 must precede the first poll of the control request.
 pub(super) async fn congested<T>(
     data: &Data,
     app: &Router,
     owner: &Browser,
     origin: &str,
+    hold: std::time::Duration,
     action: impl Future<Output = T>,
 ) -> T {
     use std::time::{Duration, Instant};
@@ -80,17 +81,22 @@ pub(super) async fn congested<T>(
 
     // The caller may stop polling after sending a control frame. Keep the
     // SQLite lock on an independent worker so such a pause cannot turn a
-    // 40 ms queue exercise into a real control admission timeout.
+    // short queue exercise into a real control admission timeout.
     let blocker = data.db();
     let (ready, locked) = oneshot::channel();
     let (start, armed) = oneshot::channel::<()>();
     let release = tokio::task::spawn_blocking(move || {
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let locked_at = Instant::now();
         if ready.send(()).is_ok() && armed.blocking_recv().is_ok() {
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(hold);
         }
         let releasing = Instant::now();
         blocker.execute_batch("ROLLBACK").unwrap();
+        eprintln!(
+            "SQLite lock released after {:?}, requested delay {hold:?}",
+            locked_at.elapsed()
+        );
         releasing
     });
     locked.await.unwrap();
@@ -111,7 +117,7 @@ pub(super) async fn congested<T>(
         .unwrap();
     assert_eq!(first, 503);
     tokio::pin!(action);
-    // Poll once under the proven full queue before arming the release.
+    // Poll once with ordinary admission saturated before arming the release.
     assert!(futures_util::poll!(&mut action).is_pending());
     let polled = Instant::now();
     start.send(()).unwrap();
@@ -120,7 +126,7 @@ pub(super) async fn congested<T>(
     let releasing = release.await.unwrap();
     assert!(
         finished >= releasing,
-        "a full queue ended the control request"
+        "writer pressure ended the control request before release"
     );
     let value = value.unwrap();
     let mut recovered = None::<Instant>;

@@ -248,6 +248,49 @@ async fn removed_carrier_retires_offline_and_only_a_proved_successor_rebinds_the
     assert_eq!(after["forwarding"], false);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_notices_and_correlated_receipts_survive_http_writer_pressure() {
+    let (agents, f) = Fixture::new();
+    let (rig, _) = Rig::configured(false, agents, Some(&f.standby.path)).await;
+    let binding = rig.bind(0, None).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let mut relay = f.standby.open().await;
+    establish(&mut agent, &mut relay, &control, 1).await;
+    let created = json_req(
+        &rig.app,
+        rig.owner.change("POST", "networks", 1),
+        json!({"name":"local","region":"mainland"}),
+        200,
+    )
+    .await
+    .value;
+    let id = created["items"][0]["id"].as_str().unwrap();
+    let path = format!("networks/{id}/requests");
+    let mut input = binding;
+    input["requested"] = json!(true);
+    input["confirm"] = json!(true);
+    apply(&rig, &path, &input, 2, 200).await;
+    let hold = Duration::from_millis(350);
+    let (mut peer, notice) =
+        transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, hold, async {
+            let mut socket = f.open().await;
+            let notice = receive_notice(&mut socket).await;
+            (socket, notice)
+        })
+        .await;
+    let change = notice.change.unwrap();
+    assert_eq!(change.network_id.to_string(), id);
+    assert_eq!(change.action, Action::Recheck);
+    transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, hold, async {
+        reply(&mut peer, notice).await;
+        barrier(&mut peer).await;
+    })
+    .await;
+    let page = read_page(&rig, &path).await;
+    assert_eq!(page["items"][0]["delivery"], "acknowledged");
+    assert_eq!(page["forwarding"], false);
+}
+
 #[tokio::test]
 async fn owner_intent_requires_ready_device_and_pinned_receipts_never_grant_membership() {
     let (agents, f) = Fixture::new();

@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 const APPLICATION_ID: i64 = 0x444e3701;
 #[cfg(test)]
@@ -104,6 +104,10 @@ impl Registry {
 
 type Job = Box<dyn FnOnce(&mut Connection, &mut Registry) + Send>;
 
+const WRITER_CAPACITY: usize = 64;
+// One concurrent file, terminal, meter and Agent renewal plus room for
+// standby and background work. These slots remain part of the same FIFO.
+const CONTROL_HEADROOM: usize = 8;
 const CONTROL_ADMISSION: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
@@ -120,6 +124,7 @@ pub(crate) type Projection<T> = fn(&Transaction<'_>, &Registry, &mut T) -> Resul
 #[derive(Clone)]
 pub(crate) struct Store {
     queue: mpsc::Sender<Job>,
+    immediate: Option<Arc<Semaphore>>,
     authority: Arc<fs::File>,
 }
 
@@ -144,10 +149,29 @@ impl Store {
                 metering: Default::default(),
                 plans: crate::membership::Catalog::load(dir)?,
             },
+            false,
         )
     }
 
-    pub(crate) fn with_registry(dir: &Path, mut registry: Registry) -> Result<Self> {
+    fn channel(authority: Arc<fs::File>, controls: bool) -> (Self, mpsc::Receiver<Job>) {
+        let (queue, jobs) = mpsc::channel(WRITER_CAPACITY);
+        let immediate =
+            controls.then(|| Arc::new(Semaphore::new(WRITER_CAPACITY - CONTROL_HEADROOM)));
+        (
+            Self {
+                queue,
+                immediate,
+                authority,
+            },
+            jobs,
+        )
+    }
+
+    pub(crate) fn with_registry(
+        dir: &Path,
+        mut registry: Registry,
+        controls: bool,
+    ) -> Result<Self> {
         // All writers must participate in the same login / asset / session
         // serialization boundary, including the HTTP-only library entry point.
         let authority = Arc::new(authority(dir)?);
@@ -183,7 +207,7 @@ impl Store {
         tx.commit()?;
         registry.routes.committed();
         registry.metering.committed();
-        let (send, mut jobs) = mpsc::channel::<Job>(64);
+        let (store, mut jobs) = Self::channel(authority, controls);
         std::thread::Builder::new()
             .name("dn7-sqlite".to_owned())
             .spawn(move || {
@@ -195,10 +219,7 @@ impl Store {
                 }
             })
             .map_err(|_| Error::Unavailable)?;
-        Ok(Self {
-            queue: send,
-            authority,
-        })
+        Ok(store)
     }
 
     pub(crate) async fn transaction<T, F>(&self, operation: F) -> Result<T>
@@ -284,10 +305,23 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>, i64, &mut Registry) -> Result<T> + Send + 'static,
     {
+        // Charge only queued immediate work. The shared permit travels with
+        // the job, so cancelling the caller cannot return it ahead of dequeue.
+        // A failed try_send drops the job and restores its permit immediately.
+        let permit = match (admission, &self.immediate) {
+            (Admission::Immediate, Some(limit)) => Some(
+                limit
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Error::Unavailable)?,
+            ),
+            _ => None,
+        };
         let (done, result) = oneshot::channel();
         // A queued job may outlive the last HTTP handle (e.g. cancellation).
         let authority = Arc::clone(&self.authority);
         let job: Job = Box::new(move |db, registry| {
+            drop(permit);
             if done.is_closed() {
                 return;
             }

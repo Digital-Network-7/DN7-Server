@@ -68,6 +68,8 @@ jobs:
       - run: cargo check --all-targets --frozen
       - run: cargo clippy --all-targets --frozen -- -D warnings
       - run: cargo test --frozen
+        env:
+          RUST_BACKTRACE: '1'
       - run: cargo doc --no-deps --frozen
       - name: Verify the optional worker, local S3 fixture and isolated restore
         env:

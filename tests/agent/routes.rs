@@ -308,29 +308,34 @@ async fn independent_credential_pins_and_strict_policy_precede_any_route() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn short_writer_pressure_keeps_authenticated_standby_and_agent_control() {
-    exercise_writer_pressure(false).await;
+    exercise_writer_pressure(false, Duration::from_millis(40)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delayed_release_observer_cannot_prolong_writer_pressure() {
-    exercise_writer_pressure(true).await;
+    exercise_writer_pressure(true, Duration::from_millis(40)).await;
 }
 
-async fn exercise_writer_pressure(delayed: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_burst_cannot_displace_standby_controls_during_slow_writer_pressure() {
+    exercise_writer_pressure(false, Duration::from_millis(350)).await;
+}
+
+async fn exercise_writer_pressure(delayed: bool, hold: Duration) {
     let (standby, rig, _) = Standby::start(false).await;
     let binding = rig.bind(0, None).await;
     let (mut agent, control) = rig.connect(0, &binding, false).await;
     let mut relay = standby.open().await;
     let route = establish(&mut agent, &mut relay, &control, 1).await;
     let first = json!({"route":route,"sequence":"1"});
-    transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, async {
+    transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, hold, async {
         tokio::join!(
             ask(&mut relay, "route.renew", first.clone(), "route.renewed"),
             ask(&mut agent, "route.refresh", first, "route.refreshed"),
         );
     })
     .await;
-    transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, async {
+    transport::congested(&rig.data, &rig.app, &rig.owner, ORIGIN, hold, async {
         notify(&mut agent, "route.release", route.clone()).await;
         if delayed {
             // Deschedule only this test driver past the 250 ms admission

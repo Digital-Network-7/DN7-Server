@@ -160,12 +160,8 @@ async fn operation_errors_and_lost_workers_never_replay_a_job() {
     })
     .await
     .unwrap();
-    let (queue, closed) = mpsc::channel(1);
+    let (stopped, closed) = Store::channel(db.authority.clone(), true);
     drop(closed);
-    let stopped = Store {
-        queue,
-        authority: db.authority.clone(),
-    };
     assert_eq!(
         timeout(LIMIT, stopped.background(failure)).await.unwrap(),
         Err(Error::Unavailable)
@@ -187,6 +183,66 @@ async fn marked(db: &Store) -> bool {
     })
     .await
     .unwrap()
+}
+
+async fn expect_immediate_rejection(db: &Store) {
+    let mut read = std::pin::pin!(db.transaction(|_, _| Ok(())));
+    assert_eq!(
+        futures_util::poll!(&mut read),
+        std::task::Poll::Ready(Err(Error::Unavailable))
+    );
+}
+
+#[tokio::test]
+async fn immediate_writer_pressure_is_shared_across_clones_and_released_on_dequeue() {
+    let (_root, owner) = fixture();
+    // Keep the receiver parked. No timing assumptions about the host or SQLite.
+    for (controlled, limit) in [(false, 64usize), (true, 56usize)] {
+        let (db, mut jobs) = Store::channel(owner.authority.clone(), controlled);
+        let other = db.clone();
+        assert_eq!(db.queue.max_capacity(), 64);
+        for _ in 0..2 {
+            for index in 0..limit {
+                let handle = if index % 2 == 0 { &db } else { &other };
+                let mut read = std::pin::pin!(handle.transaction(|_, _| Ok(())));
+                assert!(futures_util::poll!(&mut read).is_pending());
+                // Drop each waiter now. Its job still occupies the real FIFO.
+            }
+            assert_eq!(db.queue.capacity(), 64 - limit);
+            expect_immediate_rejection(&other).await;
+            for _ in limit..64 {
+                let mut control = std::pin::pin!(db.control(mark_control));
+                assert!(futures_util::poll!(&mut control).is_pending());
+            }
+            assert_eq!(db.queue.capacity(), 0);
+            assert_eq!(jobs.len(), 64);
+            for _ in 0..64 {
+                drop(jobs.try_recv().unwrap());
+            }
+            assert_eq!(db.queue.capacity(), 64);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejected_immediate_submissions_cannot_leak_capacity_from_the_next_burst() {
+    let (_root, owner) = fixture();
+    let (db, mut jobs) = Store::channel(owner.authority.clone(), true);
+    let slots = db.queue.reserve_many(64).await.unwrap();
+    for _ in 0..72 {
+        expect_immediate_rejection(&db).await;
+    }
+    drop(slots);
+    for _ in 0..56 {
+        let mut read = std::pin::pin!(db.transaction(|_, _| Ok(())));
+        assert!(futures_util::poll!(&mut read).is_pending());
+    }
+    assert_eq!(db.queue.capacity(), 8);
+    drop(jobs.try_recv().unwrap());
+    let mut replacement = std::pin::pin!(db.transaction(|_, _| Ok(())));
+    assert!(futures_util::poll!(&mut replacement).is_pending());
+    assert_eq!(db.queue.capacity(), 8);
+    expect_immediate_rejection(&db).await;
 }
 
 #[tokio::test]

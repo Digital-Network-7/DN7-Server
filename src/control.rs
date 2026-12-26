@@ -161,7 +161,14 @@ impl Controller {
             transfers,
             agents: agent::Registry::new(policy),
         };
-        let db = Store::with_registry(dir, registry).map_err(|_| StartupError::Storage)?;
+        let controls = relay.is_some()
+            || agents.is_some()
+            || files.is_some()
+            || metering.is_some()
+            || !routes.is_empty()
+            || !networks.is_empty();
+        let db =
+            Store::with_registry(dir, registry, controls).map_err(|_| StartupError::Storage)?;
         Ok(Self {
             db,
             mail: None,

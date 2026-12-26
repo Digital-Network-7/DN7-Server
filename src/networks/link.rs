@@ -155,7 +155,7 @@ async fn serve(db: Store, peer: Peer, mut socket: Socket, wake: &Notify) -> Link
     loop {
         let cursor = after.clone();
         let step = db
-            .transaction(move |tx, now| {
+            .control(move |tx, now, _| {
                 if !peer.valid.live(Instant::now()) {
                     return Err(Error::Forbidden);
                 }
@@ -167,7 +167,7 @@ async fn serve(db: Store, peer: Peer, mut socket: Socket, wake: &Notify) -> Link
             Step::Wait(seconds) => sleep(Duration::from_secs(seconds)).await,
             Step::State(change) => {
                 timeout(EXCHANGE, exchange(&mut socket, target, Some(change))).await??;
-                db.transaction(move |tx, _| {
+                db.control(move |tx, _, _| {
                     if !peer.valid.live(Instant::now()) {
                         return Err(Error::Forbidden);
                     }

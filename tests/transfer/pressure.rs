@@ -119,16 +119,21 @@ fn stats(mut micros: Vec<u128>) -> (u128, u128, u128) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_progress_with_live_terminal_and_agent() {
-    exercise(false).await;
+    exercise(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn short_writer_pressure_keeps_terminal_upload_meter_and_heartbeat() {
-    exercise(true).await;
+    exercise(Some(Duration::from_millis(40))).await;
 }
 
-async fn exercise(congested: bool) {
-    let full = !congested && std::env::var("DN7_METERING_PRESSURE").is_ok_and(|v| v == "1");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_burst_cannot_displace_concurrent_renewals_during_slow_writer_pressure() {
+    exercise(Some(Duration::from_millis(350))).await;
+}
+
+async fn exercise(pressure: Option<Duration>) {
+    let full = pressure.is_none() && std::env::var("DN7_METERING_PRESSURE").is_ok_and(|v| v == "1");
     let sizes: &[usize] = if full { &[10, 32, 64, 100] } else { &[2] };
     let paired = Paired::prepare().await;
     let data = paired.data();
@@ -168,8 +173,8 @@ async fn exercise(congested: bool) {
     .await
     .unwrap();
     let service = tokio::spawn(server.run());
-    let mut file_meter = if congested {
-        transport::congested(data, &app, &operator, HTTPS, file_meter.connect()).await
+    let mut file_meter = if let Some(hold) = pressure {
+        transport::congested(data, &app, &operator, HTTPS, hold, file_meter.connect()).await
     } else {
         file_meter.connect().await
     };
@@ -205,11 +210,11 @@ async fn exercise(congested: bool) {
             let meter = file_meter.acquire(&task).await;
             active.push((g, meter, 1u64));
         }
-        if congested {
+        if let Some(hold) = pressure {
             seq += 1;
             let request = renewal(&active[0].0, 1);
             let scope = active[0].1.allocation.scope;
-            transport::congested(data, &app, &operator, HTTPS, async {
+            transport::congested(data, &app, &operator, HTTPS, hold, async {
                 let (upload_reply, terminal_reply, meter_reply, ()) = tokio::join!(
                     exchange(&mut upload, &request),
                     terminal::exchange(&mut terminal, terminal::renewal(&grant, seq)),
@@ -278,9 +283,9 @@ async fn exercise(congested: bool) {
         file_meter.report(&meter, 1, bytes, 0, true).await;
         file_meter.settle(&meter, 1, bytes, 0).await;
     }
-    if congested {
+    if let Some(hold) = pressure {
         let prior = file_meter.control.control_id.to_string();
-        transport::congested(data, &app, &operator, HTTPS, async move {
+        transport::congested(data, &app, &operator, HTTPS, hold, async move {
             drop(file_meter);
             let reader = data.db();
             while !reader
