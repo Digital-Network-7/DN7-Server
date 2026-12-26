@@ -1,4 +1,5 @@
 use super::*;
+mod linking;
 mod mail;
 mod protection;
 use std::{os::unix::fs::PermissionsExt, path::Path};
@@ -39,6 +40,11 @@ fn adapter(root: &Path) -> (PathBuf, mpsc::Receiver<Value>) {
                 "verify_mini" => {
                     let response = if payload["platform_code"]
                         .as_str()
+                        .is_some_and(|v| v.starts_with("second-"))
+                    {
+                        r#"{"subject":"second-test-id"}"#
+                    } else if payload["platform_code"]
+                        .as_str()
                         .is_some_and(|v| v.starts_with("approved"))
                     {
                         r#"{"subject":"stable-test-id"}"#
@@ -47,7 +53,10 @@ fn adapter(root: &Path) -> (PathBuf, mpsc::Receiver<Value>) {
                     };
                     peer.write_all(response.as_bytes()).await.unwrap();
                 }
-                "send_code" => {
+                "send_link_code" if payload["account"] == "failure@dn7.cn" => {
+                    peer.write_all(b"rejected").await.unwrap();
+                }
+                "send_code" | "send_link_code" => {
                     send.send(payload).await.unwrap();
                     peer.write_all(b"OK").await.unwrap();
                 }

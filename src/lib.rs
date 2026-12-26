@@ -326,7 +326,7 @@ fn account_router(
                 .put(inventory::update::<inventory::Identity>)
                 .delete(inventory::delete::<inventory::Identity>),
         );
-    let routes = match keys {
+    let routes = match keys.clone() {
         Some(keys) => routes.merge(mail::routes(keys)),
         None => routes,
     };
@@ -340,7 +340,7 @@ fn account_router(
             state,
             match enrollment {
                 Some(adapter) => routes
-                    .merge(account::signup::routes(adapter))
+                    .merge(account::signup::routes(adapter, keys))
                     .merge(account::names::routes()),
                 None => routes.route("/api/v1/auth/register", post(account::register)),
             }

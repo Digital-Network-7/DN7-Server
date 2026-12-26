@@ -170,16 +170,7 @@ fn verified_step(
 fn attempt(tx: &Transaction<'_>, owner: &str, now: i64) -> Result<()> {
     time::issue(tx, now)?;
     let bucket = format!("dn7:factor:{owner}");
-    tx.execute("DELETE FROM auth_attempts WHERE started_at<=?", [now - 60])?;
-    if tx.execute(
-        "INSERT INTO auth_attempts VALUES(?,?,1)
-        ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 WHERE attempts<?",
-        params![bucket.as_bytes(), now, MAX_ATTEMPTS],
-    )? != 1
-    {
-        return Err(Error::RateLimited);
-    }
-    Ok(())
+    super::reserve_attempts(tx, now, &[(bucket.as_bytes(), MAX_ATTEMPTS)])
 }
 
 /// A false result must commit the bounded attempt. Never turn that result

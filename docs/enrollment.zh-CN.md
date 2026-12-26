@@ -22,6 +22,18 @@
 3. 向 `POST /auth/signup/finish` 提交 `{challenge_id,grant,password}`。服务端复核凭证及名称可用性，在同一事务中建号。201 仅返回 `{email}`，使用完整地址和密码另行登录。客户端不持久化验证码、凭证或密码。
 4. 向 `POST /auth/mini/login` 提交全新的 `{platform_code}`。已绑定身份取得原 UID 的正常会话，改名后同样有效。未绑定返回 404，重复注册已绑定身份返回 409，均不覆盖原账户资料。改密时所有浏览器和小程序会话一并撤销。
 
+## 绑定已有账号
+
+仅在验证注册模式开放，公网入口关闭。双方都要核对完整账号，只在自己持有的设备上输入代码。所有凭证仅在内存中短时使用，禁止放入网址、日志、截图或共享存储。
+
+1. 已登录网页通过 `GET /account/mini` 取得 `{account,linked,method}`。已启用验证器时使用 `authenticator`，其余使用已验证辅助邮箱 `email`。网页写操作要求原会话和 CSRF 令牌。向 `POST /account/mini/start` 提交 `{current_password,confirm:true}`，201 响应额外包含 `challenge_id,link_code,observed_at,expires_at`。密码复核后新请求替换旧请求。每分钟每账号最多 3 次，全局最多 60 次。
+2. 小程序在未登录时输入 8 位绑定码，向 `POST /auth/mini/link/preview` 提交 `{link_code,platform_code}`，200 返回 `{account,proof,observed_at,expires_at}`。展示完整账号让用户确认。临时证明不能注册、登录或读取资产。
+3. 用户确认后，向 `POST /auth/mini/link/approve` 提交 `{proof,account,platform_code,confirm:true}`。必须使用同一身份的全新平台凭证。200 仅返回一次 `{approval_code,observed_at,expires_at}`。预览及批准合计每分钟最多 120 次身份核验，两次响应都不产生登录会话。
+4. 回到原网页输入小程序显示的 8 位确认码和 6 位验证码，核对退出提醒后向 `POST /account/mini/confirm` 提交 `{challenge_id,approval_code,factor_code,confirm:true}`。204 表示已在同一事务内绑定原 UID、作废冲突的注册凭证并注销全部普通会话，随后需重新登录。发生冲突时返回 409，不合并账号。响应丢失时须核对会话与绑定状态再决定是否重新发起。
+5. 完成前任一端都可以取消。网页向 `POST /account/mini/cancel` 提交 `{challenge_id}`，或小程序向 `POST /auth/mini/link/cancel` 提交 `{proof}`。204 表示该申请已不可用，取消不撤销已经完成的绑定。
+
+两组 8 位代码均由 A–Z 和 2–7 组成。时间采用 Unix 秒。绑定最长 120 秒且不超过原网页会话期限，后续步骤不续期。最终校验失败 5 次、重启、注销、改名或更换验证器都会使申请失效。验证器密钥缺失时禁止降级到邮箱。结果不确定时禁止自动重试写操作。
+
 ## 改名
 
 使用 3–32 位英文字母、数字、点、下划线和连字符，首尾为字母或数字，不能连续使用点或选择系统保留名。服务端转小写并添加固定后缀 `@dn7.cn`。
@@ -39,6 +51,7 @@
 | 操作 | 额外字段 | 应答 |
 | --- | --- | --- |
 | `send_code` | `to, code, challenge_id, account, expires_at` | 接受投递后仅返回两个字节 `OK` |
+| `send_link_code` | `to, code, challenge_id, account, expires_at` | 独立的绑定通知，包含退出提醒，接受后仅返回两个字节 `OK` |
 | `verify_mini` | `platform_code` | 核验签发方、应用、时效和单次使用后返回 `{"subject":"应用内稳定标识"}` |
 
 用后清除原始凭证，不记录请求体。运行 `cargo test --frozen --test api enrollment::` 可在临时数据库和内存适配器上验证，无需连接平台或发送邮件。

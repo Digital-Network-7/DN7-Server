@@ -1,5 +1,7 @@
 //! Opt-in, same-origin enrollment. Delivery and platform assertions belong to
 //! a private adapter. No verification code or MiniApp subject enters a reply.
+mod link;
+
 use super::{Account, Session, User, check_password_length, names, security, time};
 use crate::{
     State,
@@ -87,8 +89,9 @@ impl Adapter {
     }
 }
 
-pub(crate) fn routes(adapter: Adapter) -> Router<State> {
+pub(crate) fn routes(adapter: Adapter, factors: Option<crate::mail::Keys>) -> Router<State> {
     Router::new()
+        .merge(link::routes(factors))
         .route("/api/v1/auth/mini/login", post(mini_login))
         .route("/api/v1/auth/signup/start", post(start))
         .route("/api/v1/auth/signup/verify", post(verify))
@@ -119,6 +122,13 @@ struct Challenge {
 enum Delivery<'a> {
     VerifyMini {
         platform_code: &'a str,
+    },
+    SendLinkCode {
+        to: &'a str,
+        code: &'a str,
+        challenge_id: &'a str,
+        account: &'a str,
+        expires_at: i64,
     },
     SendCode {
         to: &'a str,
@@ -158,7 +168,10 @@ impl Adapter {
         state: &State,
         code: Zeroizing<String>,
     ) -> Result<digest::Digest> {
-        if !(1..=256).contains(&code.len()) || !code.bytes().all(|c| c.is_ascii_graphic()) {
+        if code.starts_with(link::PROOF_PREFIX)
+            || !(1..=256).contains(&code.len())
+            || !code.bytes().all(|c| c.is_ascii_graphic())
+        {
             return Err(Error::InvalidInput);
         }
         let fingerprint = digest::digest(&digest::SHA256, code.as_bytes());
@@ -210,18 +223,7 @@ async fn mini_login(
     // random platform codes. There is no account id in the request.
     state
         .db
-        .transaction(|tx, now| {
-            tx.execute("DELETE FROM auth_attempts WHERE started_at<=?", [now - 60])?;
-            if tx.execute(
-                "INSERT INTO auth_attempts VALUES(?,?,1) ON CONFLICT(bucket)
-             DO UPDATE SET attempts=attempts+1 WHERE attempts<120",
-                params![b"dn7:mini-login".as_slice(), now],
-            )? != 1
-            {
-                return Err(Error::RateLimited);
-            }
-            Ok(())
-        })
+        .transaction(|tx, now| super::reserve_attempts(tx, now, &[(b"dn7:mini-login", 120)]))
         .await?;
     let subject = adapter.subject(&state, input.platform_code).await?;
     let session = Session::generate()?;
@@ -283,18 +285,7 @@ fn limit(tx: &Transaction<'_>, now: i64, mail: &str) -> Result<()> {
         digest::digest(&digest::SHA256, mail.as_bytes()).as_ref(),
     ]
     .concat();
-    tx.execute("DELETE FROM auth_attempts WHERE started_at<=?", [now - 60])?;
-    for (bucket, cap) in [(global.as_slice(), 60), (personal.as_slice(), 3)] {
-        if tx.execute(
-            "INSERT INTO auth_attempts VALUES(?,?,1) ON CONFLICT(bucket)
-            DO UPDATE SET attempts=attempts+1 WHERE attempts<?",
-            params![bucket, now, cap],
-        )? != 1
-        {
-            return Err(Error::RateLimited);
-        }
-    }
-    Ok(())
+    super::reserve_attempts(tx, now, &[(global, 60), (&personal, 3)])
 }
 
 fn pick_name(tx: &Transaction<'_>, requested: Option<String>) -> Result<String> {

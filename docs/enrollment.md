@@ -22,6 +22,18 @@ Use the origin, session and error controls in the [browser API](api.md). Paths a
 3. `POST /auth/signup/finish` with `{challenge_id,grant,password}`. A valid grant, password and available name create the account in one transaction. The 201 response contains only `{email}`. Sign in separately with the complete address and password. Never persist a code, grant or password in a client store.
 4. `POST /auth/mini/login` with a fresh `{platform_code}`. A verified bound identity receives a normal session for its existing ID, including after rename. An unknown binding yields 404. Registering over a binding yields 409. Neither action changes existing credentials. All browser and MiniApp sessions use the same revocation checks.
 
+## Link an existing account
+
+Use this only with verified enrollment. No public route, automatic account merge or silent sign-in is available. Each side must review the full address. Use the codes only on your own devices. Keep them in memory, out of URLs, logs, screenshots and shared storage.
+
+1. The signed-in browser reads `GET /account/mini` for `{account,linked,method}`. The method is `authenticator` for an enrolled account, otherwise `email` to the already verified auxiliary address. Browser writes require the originating session and its CSRF token. Call `POST /account/mini/start` with `{current_password,confirm:true}`. A 201 returns those fields plus `challenge_id,link_code,observed_at,expires_at`. A new request replaces the old one after password verification. Each owner has three starts per minute, the service has 60.
+2. In the signed-out MiniApp, enter the eight-character code and send `POST /auth/mini/link/preview` with `{link_code,platform_code}`. A 200 returns `{account,proof,observed_at,expires_at}`. Display that account for explicit review. The proof cannot be used for registration, sign-in or access to assets.
+3. After approval, send `POST /auth/mini/link/approve` with `{proof,account,platform_code,confirm:true}`. A **new** platform assertion must verify the same identity. A 200 returns `{approval_code,observed_at,expires_at}` exactly once. Preview and approval share 120 identity checks per minute. Neither response creates a session.
+4. Enter that second eight-character code and the six-digit factor in the original browser. Confirm the sign-out warning and send `POST /account/mini/confirm` with `{challenge_id,approval_code,factor_code,confirm:true}`. A 204 binds the same UID, invalidates conflicting signup proofs and revokes all user sessions in one transaction. Sign in separately. A 409 never combines accounts. If the response is lost, check the current session and binding before starting another attempt.
+5. Before completion either side can cancel. Use `POST /account/mini/cancel` with `{challenge_id}` in the browser or `POST /auth/mini/link/cancel` with `{proof}` in the MiniApp. A 204 confirms the pending attempt is no longer usable. This cannot undo a completed link.
+
+Both entry codes use A–Z and 2–7. Times are Unix seconds. Neither side may extend the original deadline of at most 120 seconds or the browser session, whichever ends first. Five failed final checks invalidate the attempt. Restart, sign-out, rename or factor replacement also invalidate it. A missing authenticator key never permits email fallback. Never replay a mutation after an ambiguous response.
+
 ## Names
 
 Use 3–32 ASCII letters, digits, dots, underscores or hyphens. Start and end with a letter or digit. Consecutive dots and reserved names are rejected. The service normalizes ASCII case and supplies the fixed `@dn7.cn` suffix.
@@ -39,6 +51,7 @@ The local socket must be in a canonical, private directory belonging to its owne
 | Operation | Additional request fields | Reply |
 | --- | --- | --- |
 | `send_code` | `to, code, challenge_id, account, expires_at` | Exact bytes `OK` only after accepting delivery |
+| `send_link_code` | `to, code, challenge_id, account, expires_at` | Exact bytes `OK` after accepting a separate binding notification with a sign-out warning |
 | `verify_mini` | `platform_code` | `{"subject":"opaque-app-scoped-id"}` only after checking issuer, application, expiry and single use |
 
 Keep the channel private, discard raw codes after use and never log bodies. For offline tests use `cargo test --frozen --test api enrollment::`. It uses a temporary database and in-memory test adapter. It sends no email and contacts no platform.

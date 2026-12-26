@@ -160,25 +160,28 @@ async fn reserve(state: &State, email: &str, window: Window) -> Result<()> {
     let key = [scope, digest::digest(&SHA256, email.as_bytes()).as_ref()].concat();
     state
         .db
-        .transaction(move |tx, now| {
-            // A wall clock rollback cannot clear a still-active limit.
-            tx.execute(
-                "DELETE FROM auth_attempts WHERE started_at <= ?",
-                [now - 60],
-            )?;
-            for (bucket, cap) in [(scope, total), (key.as_slice(), personal)] {
-                if tx.execute(
-                    "INSERT INTO auth_attempts VALUES (?,?,1) ON CONFLICT(bucket)
-                 DO UPDATE SET attempts=attempts+1 WHERE attempts < ?",
-                    params![bucket, now, cap],
-                )? == 0
-                {
-                    return Err(Error::RateLimited);
-                }
-            }
-            Ok(())
-        })
+        .transaction(move |tx, now| reserve_attempts(tx, now, &[(scope, total), (&key, personal)]))
         .await
+}
+
+/// Keep the budgets separate and charge them in the caller's transaction.
+/// A backward wall clock cannot clear a still-active minute.
+fn reserve_attempts(tx: &Transaction<'_>, now: i64, limits: &[(&[u8], i64)]) -> Result<()> {
+    tx.execute(
+        "DELETE FROM auth_attempts WHERE started_at <= ?",
+        [now - 60],
+    )?;
+    for &(bucket, cap) in limits {
+        if tx.execute(
+            "INSERT INTO auth_attempts VALUES(?,?,1) ON CONFLICT(bucket)
+             DO UPDATE SET attempts=attempts+1 WHERE attempts < ?",
+            params![bucket, now, cap],
+        )? != 1
+        {
+            return Err(Error::RateLimited);
+        }
+    }
+    Ok(())
 }
 
 fn check_password_length(password: &str) -> Result<()> {
