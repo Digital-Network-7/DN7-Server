@@ -3,10 +3,13 @@
 //! persist a freeze. Storage errors always abort the entire transaction.
 mod admission;
 mod archive;
+mod clock;
 mod delivery;
 mod evidence;
 mod generation;
 mod snapshot;
+pub(super) use clock::Clock;
+use clock::observation;
 pub(super) use delivery::Pending;
 pub(super) use generation::register;
 pub(crate) use snapshot::snapshot;
@@ -224,6 +227,7 @@ pub(super) fn advance(tx: &Transaction<'_>, ms: i64) -> error::Result<bool> {
 }
 
 pub(crate) fn recover(tx: &Transaction<'_>) -> error::Result<()> {
+    clock::seal(tx)?;
     // The earlier authority might have stopped at any instant. Do not
     // backdate closure from its last persisted clock or lease deadline.
     tx.execute("UPDATE meter_generations SET closed=1 WHERE closed=0", [])?;
@@ -274,25 +278,6 @@ pub(super) struct Ledger<'tx> {
     control: Control,
     now: i64,
     trusted_time: bool,
-}
-
-fn observation(tx: &Transaction<'_>, wall: i64) -> Result<(Option<i64>, Option<i64>)> {
-    let (trusted, last, elapsed) = tx
-        .prepare_cached(
-            "SELECT trusted,last_wall,elapsed FROM meter_retention_clock WHERE singleton=1",
-        )?
-        .query_row([], |r| {
-            Ok((
-                r.get::<_, bool>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
-    Ok(if trusted && wall >= last && wall - last <= 60 {
-        (Some(wall), Some(elapsed))
-    } else {
-        (None, None)
-    })
 }
 
 impl<'tx> Ledger<'tx> {

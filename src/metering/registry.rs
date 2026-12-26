@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, watch};
 
 #[derive(Default)]
 pub(crate) struct Registry {
+    retention: Option<ledger::Clock>,
     policies: HashMap<InstanceId, Policy>,
     links: HashMap<InstanceId, Link>,
     live: HashMap<AllocationId, Live>,
@@ -122,10 +123,27 @@ impl Registry {
     pub(crate) fn enabled(&self) -> bool {
         !self.policies.is_empty()
     }
+    pub(crate) fn tick_archive(
+        &mut self,
+        tx: &Transaction<'_>,
+        wall: i64,
+        mono: Instant,
+    ) -> Result<()> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        let now = store::clock::Reading { wall, mono };
+        match &mut self.retention {
+            Some(clock) => clock.tick(tx, now)?,
+            None => self.retention = Some(ledger::Clock::start(tx, now)?),
+        }
+        Ok(())
+    }
     pub(crate) fn needs_maintenance(&self) -> bool {
         self.failed || !self.links.is_empty() || !self.live.is_empty()
     }
     pub(crate) fn fence(&mut self) {
+        self.retention = None;
         self.links.clear();
         self.live.clear();
         self.outbox.clear();

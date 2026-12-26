@@ -154,6 +154,12 @@ async fn only_live_business_grants_can_reserve_and_late_receipts_do_not_revive_t
     m.report(&first, 2, 10, 15, true).await;
     m.settle(&first, 1, 10, 15).await;
     m.settle(&first, 1, 10, 15).await;
+    assert!(rig.data.db().query_row(
+        "SELECT observed_wall IS NOT NULL AND observed_elapsed IS NOT NULL
+         AND (SELECT sum(records)=3 AND count(utc_day)=count(*) FROM meter_archive_events)
+         AND (SELECT sum(json_extract(totals,'$.high'))=25 AND count(utc_day)=count(*) FROM meter_daily)
+         FROM meter_settlements",
+        [],|r|r.get::<_,bool>(0)).unwrap());
     let fresh = json_req(
         &rig.app,
         request_login(),

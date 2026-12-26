@@ -153,6 +153,9 @@ impl Store {
         registry.transfers.reset(&tx, wall()?)?;
         registry.routes.reset(&tx)?;
         crate::metering::recover(&tx)?;
+        registry
+            .metering
+            .tick_archive(&tx, wall()?, Instant::now())?;
         crate::membership::observe(&tx, wall()?)?;
         crate::networks::tick(&tx, wall()?)?;
         crate::account::time::expire(&tx, wall()?)?;
@@ -269,6 +272,7 @@ impl Store {
                 crate::account::time::expire(&tx, observed)?;
                 crate::networks::tick(&tx, observed)?;
                 registry.agents.monitor.tick(&tx, observed, monitor_at)?;
+                registry.metering.tick_archive(&tx, observed, monitor_at)?;
                 let maintain = registry.needs_maintenance();
                 if maintain || tx.total_changes() != before {
                     if maintain {

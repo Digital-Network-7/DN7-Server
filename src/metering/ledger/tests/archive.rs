@@ -246,3 +246,37 @@ fn a_renewal_key_cannot_cross_shares_in_the_same_open_generation() {
         .unwrap()
     );
 }
+
+#[test]
+fn recovery_seals_unsettled_receipts_and_renewals_without_releasing_or_redating_them() {
+    let (mut db, b) = db();
+    let a = request(peer());
+    let tx = db.transaction().unwrap();
+    let g = grant(&tx, &b, &a, N).unwrap();
+    let book = Ledger::at(&tx, a.control, N).unwrap();
+    book.report(report(&g, &a, 1, 3, 1, false)).unwrap();
+    book.renew(&b, g.scope, id(), END).unwrap();
+    tx.commit().unwrap();
+    for _ in 0..2 {
+        let tx = db.transaction().unwrap();
+        recover(&tx).unwrap();
+        assert!(
+            tx.query_row(
+                "SELECT sealed_through=2 AND
+            (SELECT count(*)=2 FROM meter_archive_events WHERE utc_day IS NULL)
+            FROM meter_archive_source",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            snapshot(&tx, &b.owner_id.to_string(), MONTH)
+                .unwrap()
+                .unwrap()
+                .frozen,
+            596
+        );
+        tx.commit().unwrap();
+    }
+}

@@ -18,10 +18,7 @@ impl Ledger<'_> {
     }
 
     fn day(&self) -> Result<Option<i64>> {
-        Ok(self
-            .observation()?
-            .0
-            .map(|seconds| seconds / 86_400 * 86_400))
+        Ok(self.observation()?.0.map(super::clock::day))
     }
 
     fn daily(&self, share: &Share, day: Option<i64>, delta: Counts) -> Result<()> {

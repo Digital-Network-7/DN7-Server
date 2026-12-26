@@ -1,6 +1,7 @@
 //! Deterministic account and task races under the same SQLite transactions
 //! and schema as the control service. Times are explicit Unix milliseconds.
 mod archive;
+mod clock;
 use super::*;
 use crate::{membership::Catalog, metering::policy::Budget};
 use dn7_protocol::{
