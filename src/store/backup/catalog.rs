@@ -1,5 +1,8 @@
 //! Private, resumable transfer journal.
 
+#[cfg(test)]
+mod tests;
+
 use super::{Batch, Error, Kind, Manifest, Result, config::Config, private};
 use orion::aead::{self, SecretKey};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -16,6 +19,7 @@ pub(super) const COMPLETING: i64 = 3;
 pub(super) const UPLOADED: i64 = 4;
 pub(super) const VERIFIED: i64 = 5;
 const SCHEMA: &str = include_str!("catalog.sql");
+const APPLICATION_ID: i64 = 0x444e3742;
 
 pub(super) struct Catalog<'a> {
     pub config: &'a Config,
@@ -51,12 +55,60 @@ fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn journal(dir: &Path) -> Result<Connection> {
+fn bound(db: &Connection, key: &SecretKey, marker: &[u8]) -> Result<bool> {
+    let challenge = db
+        .query_row(
+            "SELECT marker FROM scope WHERE singleton=1 AND length(marker) BETWEEN 40 AND 512",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()?;
+    let Some(bytes) = challenge else {
+        return Ok(false);
+    };
+    if aead::open(key, &bytes)? != marker {
+        return Err(Error::Config);
+    }
+    Ok(true)
+}
+
+// SQLite can consume an orphan journal or WAL on the first ordinary read.
+// With the worker lock held, check only the stable marker of the main file
+// before allowing recovery. Never take a cursor from this uncommitted view.
+fn before_recovery(path: &Path, key: &SecretKey, marker: &[u8]) -> Result<()> {
+    let mut uri = url::Url::from_file_path(path).map_err(|_| Error::Access)?;
+    uri.set_query(Some("immutable=1"));
+    let db = Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA query_only=ON;")?;
+    if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != APPLICATION_ID
+        || !bound(&db, key, marker)?
+    {
+        return Err(Error::Integrity);
+    }
+    Ok(())
+}
+
+fn check_initialization(db: &Connection, dir: &Path) -> Result<()> {
+    private::check_unbound(dir)?;
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 0 {
+        return Err(Error::Schema);
+    }
+    Ok(())
+}
+
+fn journal(dir: &Path, key: &SecretKey, marker: &[u8]) -> Result<Connection> {
     let path = dir.join("queue.sqlite3");
-    let new = !path.try_exists()?;
-    if new {
+    if !path.try_exists()? {
+        private::check_unbound(dir)?;
         private::write_new(&path)?.sync_all()?;
     }
+    let mut sidecars = false;
     for name in [
         "queue.sqlite3",
         "queue.sqlite3-journal",
@@ -66,9 +118,12 @@ fn journal(dir: &Path) -> Result<Connection> {
         let entry = dir.join(name);
         match entry.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Ok(info) if private::valid(&info) => (),
+            Ok(info) if private::valid(&info) => sidecars |= entry != path,
             _ => return Err(Error::Access),
         }
+    }
+    if sidecars {
+        before_recovery(&path, key, marker)?;
     }
     let db = Connection::open_with_flags(
         path,
@@ -80,12 +135,18 @@ fn journal(dir: &Path) -> Result<Connection> {
     let app: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
     if app == 0 && tables == 0 {
+        check_initialization(&db, dir)?;
+        // A blank SQLite file has at most its schema page. More pages
+        // indicate prior use even if all tables were dropped.
+        if db.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))? > 1 {
+            return Err(Error::Schema);
+        }
         db.execute_batch(SCHEMA)?;
         private::sync_dir(dir)?;
     }
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
-    if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x444e3742
+    if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != APPLICATION_ID
         || crate::store::catalog(&db).map_err(|_| Error::Schema)?
             != crate::store::catalog(&expected).map_err(|_| Error::Schema)?
         || db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok"
@@ -100,22 +161,17 @@ impl<'a> Catalog<'a> {
     pub(super) fn open(config: &'a Config, key: &'a SecretKey) -> Result<Self> {
         let configured = config.remote().ok().map(|s| s.target()).transpose()?;
         let guard = lock(&config.state)?;
-        private::check_new(&config.state)?;
-        let mut db = journal(&config.state)?;
-        let tx = db.transaction()?;
         let marker = serde_json::to_vec(&("dn7-backup-v1", config.environment, config.dataset))
             .map_err(|_| Error::Config)?;
-        let challenge = tx
-            .query_row("SELECT marker FROM scope WHERE singleton=1", [], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
-            .optional()?;
-        if let Some(bytes) = challenge {
-            if aead::open(key, &bytes)? != marker {
-                return Err(Error::Config);
-            }
-        } else {
-            if tx.prepare("SELECT 1 FROM jobs LIMIT 1")?.exists([])? {
+        let mut db = journal(&config.state, key, &marker)?;
+        let tx = db.transaction()?;
+        let established = bound(&tx, key, &marker)?;
+        if !established {
+            check_initialization(&tx, &config.state)?;
+            if tx
+                .prepare("SELECT 1 FROM jobs UNION ALL SELECT 1 FROM health LIMIT 1")?
+                .exists([])?
+            {
                 return Err(Error::Integrity);
             }
             tx.execute(
@@ -134,7 +190,9 @@ impl<'a> Catalog<'a> {
             return Err(Error::Config);
         }
         tx.commit()?;
-        private::sweep(&config.state)?;
+        if established {
+            private::sweep(&config.state)?;
+        }
         Ok(Self {
             config,
             key,

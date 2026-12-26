@@ -162,14 +162,21 @@ impl Drop for Scratch {
     }
 }
 
-// Never claim an unrelated nonempty directory, including a lost catalog
-// beside an otherwise intact backup. Recovery can always use a fresh state.
-pub(super) fn check_new(dir: &Path) -> Result<()> {
-    if dir.join("queue.sqlite3").try_exists()? {
-        return Ok(());
-    }
+// Before the first binding, the only possible leftovers of a legitimate
+// setup are the empty lock and the queue file itself. Even a scratch name
+// could belong to a previous owner whose queue has been lost.
+pub(super) fn check_unbound(dir: &Path) -> Result<()> {
     for entry in fs::read_dir(dir)? {
-        if entry?.file_name() != "worker.lock" {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != "worker.lock" && name != "queue.sqlite3" {
+            return Err(Error::Config);
+        }
+        let info = entry.path().symlink_metadata()?;
+        if !valid(&info) {
+            return Err(Error::Access);
+        }
+        if name == "worker.lock" && info.len() != 0 {
             return Err(Error::Config);
         }
     }
