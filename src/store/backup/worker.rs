@@ -11,10 +11,12 @@ use serde_json::{Value, json};
 use std::{ffi::OsString, path::Path};
 use uuid::Uuid;
 
+mod destination;
 mod pair;
 mod status;
 #[cfg(test)]
 mod tests;
+use destination::Destination;
 #[cfg(test)]
 pub(crate) use tests::rehearse_ledger;
 
@@ -217,19 +219,14 @@ fn cycle(c: &Catalog<'_>, action: &str, now: i64) -> Result<Value> {
     Ok(json!({"captured":built,"verified":sent}))
 }
 
-fn restore(c: &Catalog<'_>, remote: bool, batch: Batch, target: &Path) -> Result<Value> {
+fn restore(
+    c: &Catalog<'_>,
+    remote: bool,
+    batch: Batch,
+    destination: Destination<'_>,
+) -> Result<Value> {
     let cfg = c.config;
-    let parent = target.parent().ok_or(Error::Access)?;
-    private::directory(parent)?;
-    if target.file_name().is_none()
-        || target.starts_with(&cfg.state)
-        || target.starts_with(&cfg.source)
-        || cfg.source.starts_with(target)
-        || cfg.state.starts_with(target)
-        || target.try_exists()?
-    {
-        return Err(Error::Access);
-    }
+    let parent = destination.parent;
     let fetched;
     let (manifest, blob) = if remote {
         let remote = client(cfg)?;
@@ -252,24 +249,7 @@ fn restore(c: &Catalog<'_>, remote: bool, batch: Batch, target: &Path) -> Result
         parent
     };
     let plaintext = transfer::restore(cfg, c.key, &manifest, &blob, staging)?;
-    private::create_dir(target)?;
-    publish(plaintext, &manifest, target)
-}
-
-fn publish(
-    plaintext: private::Scratch,
-    manifest: &super::Manifest,
-    target: &Path,
-) -> Result<Value> {
-    let batch = manifest.batch;
-    let filename = match batch.kind {
-        Kind::Full => "control.sqlite3",
-        Kind::Metering => "metering.jsonl",
-    };
-    plaintext.publish(&target.join(filename))?;
-    Ok(
-        json!({"restored":batch,"schema":manifest.inventory.schema,"records":manifest.inventory.records}),
-    )
+    destination.publish(plaintext, &manifest)
 }
 
 fn string(value: &OsString) -> Result<&str> {
@@ -326,8 +306,9 @@ pub fn execute(args: &[OsString]) -> Result<Value> {
         }
         ("restore-local" | "restore-remote", 4) => {
             let batch = selection(&cfg, &rest[..3])?;
+            let destination = Destination::new(&cfg, Path::new(&rest[3]))?;
             let c = Catalog::open(&cfg, &key)?;
-            restore(&c, action == "restore-remote", batch, Path::new(&rest[3]))
+            restore(&c, action == "restore-remote", batch, destination)
         }
         ("restore-pair", 5) => pair::restore(
             path,

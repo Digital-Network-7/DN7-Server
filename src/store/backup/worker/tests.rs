@@ -10,6 +10,70 @@ use std::{
 
 const T: i64 = 1796083200000;
 
+fn reserved_restore_path(action: &str) {
+    let t = Temp::new();
+    let (source, db) = t.database();
+    let cfg = t.config(source.clone());
+    write(&cfg.key_file, &[37; 32]);
+    let policy = t.0.join("recovery.json");
+    let config = json!({
+        "environment":"test","dataset":cfg.dataset,"source":source,"state":cfg.state,
+        "key_file":cfg.key_file,"daily_archive":true,"utc_minute":0,"max_mib":64,
+        "reserve_mib":1,"wal_growth_mib":4,
+        "s3":{"enabled":true,"endpoint":"https://store.invalid","region":"us-east-1",
+        "bucket":"server-backups","prefix":"test/","credentials_file":t.0.join("absent")}
+    });
+    write(&policy, config.to_string().as_bytes());
+    let batch = execute(&["snapshot".into(), policy.clone().into_os_string()]).unwrap();
+    let batch: Batch = serde_json::from_value(batch["captured"][0].clone()).unwrap();
+    drop(db);
+    fs::rename(&source, t.0.join("offline")).unwrap();
+    let scratch = cfg.state.join(format!(".dn7-{}.part", Uuid::new_v4()));
+    write(&scratch, b"keep");
+    let call = |target: &Path| {
+        execute(&[
+            action.into(),
+            policy.clone().into_os_string(),
+            "full".into(),
+            batch.created_ms.to_string().into(),
+            batch.id.to_string().into(),
+            target.as_os_str().into(),
+        ])
+    };
+    // No credentials exist. A remote request must be rejected before a
+    // client is constructed, and neither command should touch the queue.
+    for name in ["DATA", "state/child", "absent"] {
+        let target = t.0.join(name);
+        assert_eq!(call(&target), Err(Error::Access));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&scratch).unwrap(), b"keep");
+    }
+    let dangling = t.0.join("dangling");
+    symlink(&source, &dangling).unwrap();
+    assert_eq!(call(&dangling), Err(Error::Access));
+    assert!(dangling.is_symlink());
+    assert!(!source.exists());
+    assert_eq!(fs::read(&scratch).unwrap(), b"keep");
+    let valid = t.0.join("new");
+    if action == "restore-local" {
+        assert_eq!(call(&valid).unwrap()["restored"], json!(batch));
+        snapshot::verify_for(&valid.join("control.sqlite3"), Some(cfg.dataset)).unwrap();
+    } else {
+        assert_eq!(call(&valid), Err(Error::NotFound));
+        assert!(!valid.exists());
+    }
+}
+
+#[test]
+fn restore_local_protects_missing_source_aliases_before_opening_the_queue() {
+    reserved_restore_path("restore-local");
+}
+
+#[test]
+fn restore_remote_protects_missing_source_aliases_before_reading_credentials() {
+    reserved_restore_path("restore-remote");
+}
+
 #[test]
 fn schedule_respects_quiet_window_independent_intervals_and_clock_rollback() {
     let tmp = Temp::new();
@@ -242,8 +306,10 @@ pub(crate) fn rehearse_ledger<T>(
     let records = tmp.0.join("events");
     {
         let c = Catalog::open(&cfg, &key).unwrap();
-        restore(&c, false, full, &recovered).unwrap();
-        restore(&c, false, archive, &records).unwrap();
+        let target = Destination::new(&cfg, &recovered).unwrap();
+        restore(&c, false, full, target).unwrap();
+        let target = Destination::new(&cfg, &records).unwrap();
+        restore(&c, false, archive, target).unwrap();
     }
     let rows = fs::read_to_string(records.join("metering.jsonl"))
         .unwrap()
