@@ -142,6 +142,49 @@ def exercise(root, binaries):
     require(invoke("status")["full"] == status["full"], "recovery does not advance cursors")
     print("Passed isolated restarts, two restoration points, account boundaries and inventory.")
 
+    # A disaster host only has the original key, externally preserved batch
+    # identity and read-only copies of the two encrypted files. Neither the
+    # damaged database nor the damaged queue is available for verification.
+    impaired = root / "impaired"
+    broken_data, broken_queue, pair = (impaired / n for n in ("data", "queue", "pair"))
+    impaired.mkdir(mode=0o700)
+    for child in (broken_data, broken_queue, pair):
+        child.mkdir(mode=0o700)
+    (broken_data / "control.sqlite3").write_bytes(b"damaged source")
+    (broken_queue / "queue.sqlite3").write_bytes(b"damaged catalog")
+    batch = jobs[1]
+    for ext in (".blob", ".manifest"):
+        name = batch["id"] + ext
+        (pair / name).write_bytes((state / name).read_bytes())
+        (pair / name).chmod(0o400)
+    config.write_text(json.dumps({**policy, "source": str(broken_data), "state": str(broken_queue)}),
+                      encoding="utf-8")
+    dest = root / "isolated"
+    restore(batch, dest, fail=True)
+    require(not dest.exists(), "no implicit fallback")
+    pair.chmod(0o500)
+    try:
+        saved = fixture["snapshot"](impaired)
+        args = (batch["kind"], str(batch["created_ms"]), batch["id"], pair, dest)
+        invoke("restore-pair", batch["kind"], str(batch["created_ms"]), jobs[0]["id"],
+               pair, dest, fail=True)
+        require(not dest.exists(), "wrong pair rejected")
+        report = invoke("restore-pair", *args)
+        require(report["restored"] == batch and report["verification"] == "single_pair",
+                "authenticated standalone selection")
+        restored_copy = fixture["snapshot"](dest)
+        invoke("restore-pair", *args, fail=True)
+        require(restored_copy == fixture["snapshot"](dest), "preserve independent restore")
+        require(saved == fixture["snapshot"](impaired), "damaged inputs and pair untouched")
+        require(pair.stat().st_mode & 0o777 == 0o500, "read-only source")
+    finally:
+        pair.chmod(0o700)
+    with running(server, dest) as port:
+        Browser(port, account).verify(port, second)
+        Browser(port, other).verify(port, empty)
+    require(before == fixture["snapshot"](root / "stopped"), "original offline source preserved")
+    print("Passed independent read-only pair recovery with unavailable database and queue.")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
