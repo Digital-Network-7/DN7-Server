@@ -322,11 +322,11 @@ fn upload(
         Ok(()) => return Ok(false),
         Err(e) => e,
     };
-    if !matches!(
+    let reconcile = matches!(
         error,
         Error::RemoteConflict | Error::UploadExpired | Error::InvalidPart
-    ) && !(error == Error::Transport && job.phase == catalog::COMPLETING)
-    {
+    ) || (error == Error::Transport && job.phase == catalog::COMPLETING);
+    if !reconcile {
         return Err(error);
     }
     match check_remote(c, remote, key, m) {
