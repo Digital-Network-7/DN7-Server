@@ -378,6 +378,24 @@ async fn rpc(peer: &mut Socket, kind: &str, payload: Value) -> Value {
     reply
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn agent_control_survives_descriptor_pressure() {
+    if !transport::limited_child("agent::agent_control_survives_descriptor_pressure") {
+        return;
+    }
+    let rig = Rig::new().await;
+    let binding = rig.bind(0, None).await;
+    let (mut peer, control) = rig.connect(0, &binding, false).await;
+    Paired::heartbeat(&mut peer, &control, 1).await;
+    let pending = std::net::TcpStream::connect(rig.config.listen).unwrap();
+    transport::exhaust_descriptors().await;
+    drop(pending);
+    assert!(!rig.service.is_finished());
+    Paired::heartbeat(&mut peer, &control, 2).await;
+    let (_applicant, _pending) = rig.start(1).await;
+    Paired::heartbeat(&mut peer, &control, 3).await;
+}
+
 #[tokio::test]
 async fn enrollment_and_control_are_certificate_pinned_and_independent() {
     let rig = Rig::new().await;

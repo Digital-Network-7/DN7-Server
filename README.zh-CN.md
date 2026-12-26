@@ -51,6 +51,8 @@ cargo run --frozen -- --data-dir .local --origin http://localhost:5173
 - `--origin` 是浏览器看到的精确来源，不带路径或末尾斜杠。HTTP 只接受 `localhost`。浏览器若限制本机 Secure Cookie，请使用受信任的本地 HTTPS，并对应修改 `--origin`。请勿把此服务直接开放到公网。
 - 停止服务可用 Ctrl+C 或 SIGTERM。数据库启用了 WAL，请在完整停止后备份整个私有目录，包含日志文件。先在独立副本上验证升级。
 
+每个已绑定的 TCP 控制监听器独立处理临时 `accept` 错误，仅暂停接收新连接。已有连接、授权期限和停机流程继续生效。反复出现 `listener retry scheduled` 时，请检查文件描述符和内存用量。每个监听器每 15 秒最多告警一次，告警后首次成功接收连接时记录 `listener recovered`。连接错误从 10 毫秒开始等待，资源不足从 100 毫秒开始，逐次加倍，最长 1 秒。遇到不可恢复的错误，或连续故障已等待 40 次或已持续 30 秒后再次失败，服务仍会停止。HTTP 和一次性 Relay 预检保留各自的错误处理。
+
 [浏览器接口与错误码](docs/api.zh-CN.md) · [终端控制](docs/terminals.zh-CN.md) · [文件任务授权](docs/transfers.zh-CN.md) · [Agent 配对](docs/agents.zh-CN.md) · [Agent 待命](docs/routes.zh-CN.md) · [运维管理](docs/admin.zh-CN.md) · [个人会员](docs/membership.zh-CN.md) · [Relay 用量计量](docs/metering.zh-CN.md) · [物理节点预算](docs/node-budget.zh-CN.md) · [数据库迁移](migrations/) · [独立进程测试](tests/process.rs)
 
 [管理后台](https://github.com/Digital-Network-7/DN7-Admin)使用单独预配的管理员身份、专用 HTTPS 来源与独立监听器。只有明确设置 `--admin-dir` 才启用。面向用户的浏览器路由不提供管理操作。

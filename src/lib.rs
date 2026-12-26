@@ -3,6 +3,7 @@
 //! This service runs behind a trusted reverse proxy. See the
 //! deployment boundaries in the README before starting an instance.
 
+mod accept;
 mod account;
 mod admin;
 pub use admin::provision_operator;

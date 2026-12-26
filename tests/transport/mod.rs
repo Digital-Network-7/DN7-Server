@@ -22,6 +22,45 @@ use tokio_tungstenite::{WebSocketStream, client_async};
 pub(super) type Socket = WebSocketStream<TlsStream<TcpStream>>;
 pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 
+// Run exactly one test under a lower descriptor ceiling. Require actual
+// failure and recovery notices so a missing test or fault cannot pass.
+pub(super) fn limited_child(name: &str) -> bool {
+    const CHILD: &str = "DN7_SERVER_LIMITED_ACCEPT_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"ulimit -n 48 || exit 1; exec "$@""#, "dn7-test"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(stderr.contains("listener retry scheduled"), "{stderr}");
+        assert!(stderr.contains("listener recovered"), "{stderr}");
+        return false;
+    }
+    true
+}
+
+// Queue the connection without yielding on a current-thread runtime before
+// calling this. Only the isolated test process opens these descriptors.
+pub(super) async fn exhaust_descriptors() {
+    let mut files = Vec::new();
+    loop {
+        assert!(files.len() < 48, "missing child descriptor limit");
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => files.push(file),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                break;
+            }
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(files);
+}
+
 /// Hold the real writer while authenticated browser reads fill its queue.
 /// A 503 proves saturation before the control request is first polled.
 pub(super) async fn congested<T>(

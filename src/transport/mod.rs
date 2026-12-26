@@ -135,10 +135,14 @@ impl<R: Copy + Send + Sync + 'static> Transport<R> {
     {
         let endpoint = Arc::new(self);
         let mut workers = tokio::task::JoinSet::new();
+        let mut incoming = crate::accept::Accept::new(
+            dn7_policy::accept::Backoff::default(),
+            "dn7-server: control",
+        );
         loop {
             tokio::select! {
                 Some(_)=workers.join_next(), if !workers.is_empty()=>{}
-                next=listener.accept()=>{
+                next=incoming.next(|| listener.accept())=>{
                     let (stream,_)=next?;
                     if workers.len()>=limit{continue}
                     let connection=connect(db.clone(),endpoint.clone(),stream);
@@ -352,6 +356,36 @@ fn valid(req: &Request, host: &str, path: &str) -> bool {
 mod tests {
     use super::*;
     use rcgen::{CertificateParams, KeyPair};
+
+    #[tokio::test]
+    async fn worker_completion_preserves_the_listener_retry_and_original_hard_error() {
+        use std::{future::ready, time::Duration};
+        let mut incoming =
+            crate::accept::Accept::new(dn7_policy::accept::Backoff::default(), "test");
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            result = incoming.next(|| ready(Err::<(), _>(io::ErrorKind::ConnectionAborted.into()))) => {
+                panic!("transient failure reached controller: {result:?}");
+            }
+            _ = ready(()) => {}
+        }
+        incoming
+            .next(|| {
+                assert!(start.elapsed() >= Duration::from_millis(10));
+                ready(Ok(()))
+            })
+            .await
+            .unwrap();
+        let failure = io::Error::from_raw_os_error(libc::EBADF);
+        let mut attempts = [
+            Err::<(), _>(io::ErrorKind::Interrupted.into()),
+            Err(failure),
+        ]
+        .into_iter();
+        let result = incoming.next(|| ready(attempts.next().unwrap())).await;
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
 
     #[test]
     fn peer_roles_must_be_explicit_and_exclusive() {
