@@ -83,6 +83,33 @@ async fn file_and_metering_control_survive_descriptor_pressure() {
 }
 
 #[tokio::test]
+async fn upload_failure_after_intent_does_not_refund_confirmed_staging_writes() {
+    let (rig, meter) = launch().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let grant = streaming(&mut peer, &rig, "upload").await;
+    let task = m.task(grant.transfer_id, Kind::Upload);
+    let paid = m.acquire(&task).await;
+    ack(&mut peer, &progress(&grant, 2, Phase::Committing, 19)).await;
+    ack(&mut peer, &progress(&grant, 3, Phase::Failed, 19)).await;
+    m.reject(Wire::Acquire(task)).await;
+    m.report(&paid, 1, 19, 0, true).await;
+    m.settle(&paid, 1, 19, 0).await;
+    let status = rig.get(grant.transfer_id).await;
+    assert_eq!(status.phase, Phase::Failed);
+    assert_eq!(status.confirmed_bytes.get(), 19);
+    let state = empty(
+        &rig.app,
+        secure(rig.alice.request("GET", "account/membership")),
+        200,
+    )
+    .await
+    .value;
+    assert_eq!(state["usage"]["uploaded_bytes"], "19");
+    assert_eq!(state["usage"]["reserved_bytes"], "0");
+}
+
+#[tokio::test]
 async fn files_require_matching_streams_and_share_one_aggregate_allocation() {
     let (rig, meter) = launch().await;
     let mut m = meter.open().await;

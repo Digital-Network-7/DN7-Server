@@ -76,7 +76,7 @@ cargo run --frozen -- --data-dir .local --origin https://localhost:5173 --transf
 
 私有 SQLite 任务表保留规范化创建请求及其中的相对文件名、分配信息和任务结果。票据、文件正文及 SSH 凭据不入库。请保护数据目录和备份。本机版本保留任务记录供核查，后续需制定留存策略并接入跨节点预算核算。
 
-先持久化进度与发布意图，再发送确认。每次控制连接均生成新代次。断线、重启或数据库提交失败会关闭原授权。上传进入 `committing` 后若未获确认，状态保留为 `uncertain`。保留任务 ID，核对 `cleanup_pending` 并独立核验目标端结果。禁止自动重复发布、删除目标或假定临时文件的归属。
+先持久化进度与发布意图，再发送确认。只有完成接入校验的控制连接才生成新代次。断线、重启或数据库提交失败会关闭原授权。上传进入 `committing` 后，若发布请求明确未发出或被明确拒绝，可以接收原授权的 `failed` 回执，已确认的暂存字节照常计量。若失去确认，状态保留为 `uncertain`。保留任务 ID，核对 `cleanup_pending` 并独立核验目标端结果。禁止自动重复发布、删除目标或假定临时文件的归属。
 
 执行 `cargo test --frozen --test api -- transfer::` 可运行[本机 mTLS 与 SQLite 恢复测试](../tests/transfer/mod.rs)。
 

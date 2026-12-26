@@ -13,6 +13,62 @@ async fn closed(peer: &mut Socket) {
     ));
 }
 
+async fn restart_without_files(rig: &mut Rig, peer: Socket) {
+    rig.service.abort();
+    let _ = (&mut rig.service).await;
+    rig.app = Router::new();
+    drop(peer);
+    // The new process deliberately boots without any control credentials.
+    rig.app = timeout(WAIT, async {
+        loop {
+            match dn7_server::application(&rig.data.0, HTTPS) {
+                Ok(app) => break app,
+                Err(dn7_server::StartupError::Storage) => sleep(Duration::from_millis(10)).await,
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn definitive_failure_after_intent_keeps_progress_and_cleanup_evidence_across_restart() {
+    let mut rig = Rig::new().await;
+    let mut peer = rig.online().await;
+    let mut recorded = Vec::new();
+    for cleanup_pending in [false, true] {
+        let grant = streaming(&mut peer, &rig, "upload").await;
+        let mut intent = progress(&grant, 2, Phase::Committing, 19);
+        let Control::Report(report) = &mut intent.body else {
+            unreachable!()
+        };
+        report.cleanup_pending = true;
+        ack(&mut peer, &intent).await;
+        let mut failed = progress(&grant, 3, Phase::Failed, 19);
+        let Control::Report(report) = &mut failed.body else {
+            unreachable!()
+        };
+        report.cleanup_pending = cleanup_pending;
+        ack(&mut peer, &failed).await;
+        ack(&mut peer, &failed).await;
+        deny(&mut peer, &intent).await;
+        deny(&mut peer, &progress(&grant, 3, Phase::Succeeded, 19)).await;
+        deny(&mut peer, &renewal(&grant, 1)).await;
+        let status = rig.get(grant.transfer_id).await;
+        assert_eq!(status.phase, Phase::Failed);
+        assert_eq!(status.sequence.get(), 3);
+        assert_eq!(status.confirmed_bytes.get(), 19);
+        assert_eq!(status.cleanup_pending, cleanup_pending);
+        recorded.push(status);
+    }
+    restart_without_files(&mut rig, peer).await;
+    for status in recorded {
+        assert_eq!(rig.get(status.transfer_id).await, status);
+        assert_eq!(rig.cancel(status.transfer_id).await, status);
+    }
+}
+
 #[tokio::test]
 async fn cancellation_after_commit_intent_never_replays_a_commit_ack() {
     let rig = Rig::new().await;
@@ -25,6 +81,7 @@ async fn cancellation_after_commit_intent_never_replays_a_commit_ack() {
     revoked(&mut peer, &grant).await;
     deny(&mut peer, &progress(&grant, 2, Phase::Committing, 19)).await;
     deny(&mut peer, &progress(&grant, 3, Phase::Succeeded, 19)).await;
+    deny(&mut peer, &progress(&grant, 3, Phase::Failed, 19)).await;
     deny(&mut peer, &renewal(&grant, 1)).await;
     assert_eq!(rig.cancel(grant.transfer_id).await, status);
     assert_eq!(rig.get(grant.transfer_id).await, status);
@@ -151,22 +208,7 @@ async fn restart_without_transport_persists_uncertainty_and_never_revives_author
     ack(&mut peer, &progress(&grant, 2, Phase::Committing, 19)).await;
     let running = streaming(&mut peer, &rig, "upload").await;
     let waiting = rig.issue("list").await;
-    rig.service.abort();
-    let _ = (&mut rig.service).await;
-    rig.app = Router::new();
-    drop(peer);
-    // The new process deliberately boots without any control credentials.
-    rig.app = timeout(WAIT, async {
-        loop {
-            match dn7_server::application(&rig.data.0, HTTPS) {
-                Ok(app) => break app,
-                Err(dn7_server::StartupError::Storage) => sleep(Duration::from_millis(10)).await,
-                Err(other) => panic!("{other:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    restart_without_files(&mut rig, peer).await;
     let result = rig.get(grant.transfer_id).await;
     assert_eq!(result.phase, Phase::Uncertain);
     assert!(result.cleanup_pending);

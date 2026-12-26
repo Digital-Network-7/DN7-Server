@@ -76,7 +76,7 @@ Tickets last up to 30 seconds and leases up to 60 seconds. Login and certificate
 
 The private SQLite journal retains the canonical create body, including its relative name, assignment metadata and task outcome. Tickets, file contents and SSH secrets stay outside the journal. Protect the directory and backups. This local build retains task records for review. A retention policy and cross-node budget accounting remain pending.
 
-Progress and publication intent are committed before acknowledgment. Every incoming control connection starts a new generation. Disconnects, restarts or a failed durable commit close prior authorizations. During an upload, loss of confirmation after `committing` produces `uncertain`. Preserve the task ID, inspect `cleanup_pending` and obtain independent evidence at the destination. Never automatically publish again, delete a destination or assume a temporary file is yours.
+Progress and publication intent are committed before acknowledgment. Only a fully accepted control connection starts a new generation. Disconnects, restarts or a failed durable commit close prior authorizations. An authenticated `failed` report can follow `committing` if publication could not start or was explicitly refused. Confirmed staging bytes still count. A lost confirmation after `committing` remains `uncertain`. Preserve the task ID, inspect `cleanup_pending` and obtain independent evidence at the destination. Never automatically publish again, delete a destination or assume a temporary file is yours.
 
 Run `cargo test --frozen --test api -- transfer::` for [local mTLS and SQLite recovery tests](../tests/transfer/mod.rs).
 
