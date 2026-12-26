@@ -46,6 +46,42 @@ async fn configured(drain: Option<u32>) -> (Rig, Meter) {
     };
     (rig, meter)
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn file_and_metering_control_survive_descriptor_pressure() {
+    if !transport::limited_listeners_child(
+        "transfer::traffic::file_and_metering_control_survive_descriptor_pressure",
+        2,
+    ) {
+        return;
+    }
+    let (rig, meter) = launch().await;
+    let mut m = meter.open().await;
+    let mut peer = rig.online().await;
+    let up = streaming(&mut peer, &rig, "upload").await;
+    let granted = m.acquire(&m.task(up.transfer_id, Kind::Upload)).await;
+    let pending = [meter.address, rig.files.control]
+        .map(|address| std::net::TcpStream::connect(address).unwrap());
+    transport::exhaust_descriptors().await;
+    drop(pending);
+
+    // Keep both original control generations through committing and return.
+    ack(&mut peer, &progress(&up, 2, Phase::Streaming, 5)).await;
+    assert!(matches!(
+        m.call(Wire::Renew(granted.allocation.scope)).await,
+        Wire::Renewed(_)
+    ));
+    ack(&mut peer, &progress(&up, 3, Phase::Committing, 19)).await;
+    m.report(&granted, 1, 19, 0, true).await;
+    m.settle(&granted, 1, 19, 0).await;
+    ack(&mut peer, &progress(&up, 4, Phase::Succeeded, 19)).await;
+    assert_eq!(rig.get(up.transfer_id).await.phase, Phase::Succeeded);
+
+    // Make fresh accepts observable even on kernels that drop queued peers.
+    timeout(WAIT, meter.dial()).await.unwrap();
+    rig.files.open().await;
+}
+
 #[tokio::test]
 async fn files_require_matching_streams_and_share_one_aggregate_allocation() {
     let (rig, meter) = launch().await;

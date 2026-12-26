@@ -25,6 +25,10 @@ pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 // Run exactly one test under a lower descriptor ceiling. Require actual
 // failure and recovery notices so a missing test or fault cannot pass.
 pub(super) fn limited_child(name: &str) -> bool {
+    limited_listeners_child(name, 1)
+}
+
+pub(super) fn limited_listeners_child(name: &str, listeners: usize) -> bool {
     const CHILD: &str = "DN7_SERVER_LIMITED_ACCEPT_TEST";
     if std::env::var_os(CHILD).is_none() {
         let result = std::process::Command::new("/bin/sh")
@@ -36,8 +40,9 @@ pub(super) fn limited_child(name: &str) -> bool {
             .unwrap();
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "{stderr}");
-        assert!(stderr.contains("listener retry scheduled"), "{stderr}");
-        assert!(stderr.contains("listener recovered"), "{stderr}");
+        for notice in ["listener retry scheduled", "listener recovered"] {
+            assert_eq!(stderr.matches(notice).count(), listeners, "{stderr}");
+        }
         return false;
     }
     true
