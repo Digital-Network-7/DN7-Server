@@ -47,9 +47,16 @@ fn verify(request: &Request, headers: &BTreeMap<String, String>, access: &str, s
         ))
         .unwrap();
     let (names, signature) = auth.split_once(", Signature=").unwrap();
+    let publishing = (request.method == "PUT" && !request.target.contains('?'))
+        || (request.method == "POST" && request.target.contains("?uploadId="));
+    assert_eq!(
+        headers.get("if-none-match").map(String::as_str),
+        publishing.then_some("*")
+    );
     let expected = [
         "content-type",
         "host",
+        "if-none-match",
         "range",
         "x-amz-content-sha256",
         "x-amz-date",

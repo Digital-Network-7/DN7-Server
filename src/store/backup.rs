@@ -35,6 +35,9 @@ pub enum Error {
     Remote,
     Authentication,
     NotFound,
+    UploadExpired,
+    InvalidPart,
+    RemoteConflict,
     Incomplete,
     Disabled,
 }
@@ -153,6 +156,7 @@ impl Drop for Temp {
     }
 }
 pub(super) trait Objects {
+    // Publish a new object. Implementations must never replace an existing key.
     fn put(&self, key: &str, body: &[u8]) -> Result<()>;
     fn start(&self, key: &str) -> Result<String>;
     fn part(&self, key: &str, id: &str, number: u16, body: &[u8]) -> Result<String>;

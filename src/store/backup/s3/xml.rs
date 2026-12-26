@@ -30,19 +30,31 @@ pub(super) fn completion(tags: &[String]) -> Result<String> {
 }
 
 pub(super) fn initiated(raw: &[u8], bucket: &str, key: &str) -> Result<String> {
-    let id = result(raw, START, bucket, key)?;
+    let id = result(raw, START, bucket, key, None)?;
     if !upload_id(&id) {
         return Err(Error::Remote);
     }
     Ok(id)
 }
 
-pub(super) fn completed(raw: &[u8], bucket: &str, key: &str) -> Result<()> {
-    let tag = result(raw, FINISH, bucket, key)?;
+pub(super) fn completed(raw: &[u8], bucket: &str, key: &str, upload: &str) -> Result<()> {
+    let tag = result(raw, FINISH, bucket, key, Some(upload))?;
     etag(&tag).map(|_| ())
 }
 
-fn result(raw: &[u8], expected: &[u8], bucket: &str, key: &str) -> Result<String> {
+pub(super) fn failure(raw: &[u8], bucket: &str, key: &str, upload: Option<&str>) -> Error {
+    result(raw, b"", bucket, key, upload)
+        .err()
+        .unwrap_or(Error::Remote)
+}
+
+fn result(
+    raw: &[u8],
+    expected: &[u8],
+    bucket: &str,
+    key: &str,
+    upload: Option<&str>,
+) -> Result<String> {
     let text = std::str::from_utf8(raw).map_err(|_| Error::Remote)?;
     let mut reader = Reader::from_str(text.trim_matches([' ', '\t', '\r', '\n']));
     reader.config_mut().trim_text(true);
@@ -92,6 +104,9 @@ fn result(raw: &[u8], expected: &[u8], bucket: &str, key: &str) -> Result<String
                             | "Resource"
                             | "Key"
                             | "BucketName"
+                            | "UploadId"
+                            | "PartNumber"
+                            | "ETag"
                             | "RequestId"
                             | "HostId"
                     )
@@ -124,8 +139,19 @@ fn result(raw: &[u8], expected: &[u8], bucket: &str, key: &str) -> Result<String
         return Err(Error::Remote);
     }
     if failed {
+        if fields.get("Key").is_some_and(|v| v != key)
+            || fields.get("BucketName").is_some_and(|v| v != bucket)
+            || fields
+                .get("UploadId")
+                .is_some_and(|v| Some(v.as_str()) != upload)
+        {
+            return Err(Error::Remote);
+        }
         // Return only a retry category. Never surface the remote message.
         return Err(match fields.get("Code").map(String::as_str) {
+            Some("NoSuchKey") if upload.is_none() && expected.is_empty() => Error::NotFound,
+            Some("InvalidPart") if upload.is_some() => Error::InvalidPart,
+            Some("NoSuchUpload") if upload.is_some() => Error::UploadExpired,
             Some("SlowDown" | "RequestTimeout" | "ServiceUnavailable" | "InternalError") => {
                 Error::Transport
             }

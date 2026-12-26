@@ -225,6 +225,33 @@ fn read(response: Response, limit: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+// A gateway's 404 is not proof that the provider forgot a multipart ID.
+// Decode only bounded XML errors, retaining the same signed target.
+fn object_error(response: Response, reading: bool) -> Result<Error> {
+    let status = response.status();
+    let target = response.url().clone();
+    let (bucket, key) = target
+        .path()
+        .strip_prefix('/')
+        .and_then(|s| s.split_once('/'))
+        .ok_or(Error::Remote)?;
+    let upload = target
+        .query_pairs()
+        .find_map(|(k, v)| (k == "uploadId").then_some(v));
+    let raw = read(response, REPLY)?;
+    // A missing key permits only a conditional create, never a checkpoint reset.
+    if raw.is_empty() && reading && status == StatusCode::NOT_FOUND {
+        return Ok(Error::NotFound);
+    }
+    let error = xml::failure(&raw, bucket, key, upload.as_deref());
+    Ok(match error {
+        Error::NotFound if !reading || status != StatusCode::NOT_FOUND => Error::Remote,
+        Error::UploadExpired if status != StatusCode::NOT_FOUND => Error::Remote,
+        Error::InvalidPart if status != StatusCode::BAD_REQUEST => Error::Remote,
+        other => other,
+    })
+}
+
 fn uploaded(response: Response) -> Result<String> {
     let tag = etag(header(&response, ETAG)?.ok_or(Error::Remote)?)?.to_owned();
     if !read(response, REPLY)?.is_empty() {
@@ -253,7 +280,7 @@ impl Objects for Client {
             return Err(Error::Limit);
         }
         let url = self.multipart(key, id, Some(number))?;
-        uploaded(self.send(url, wire::Request::Put(body))?)
+        uploaded(self.send(url, wire::Request::Part(body))?)
     }
 
     fn complete(&self, key: &str, id: &str, etags: &[String]) -> Result<()> {
@@ -263,7 +290,7 @@ impl Objects for Client {
             self.send(url, wire::Request::Complete(request.as_bytes()))?,
             REPLY,
         )?;
-        xml::completed(&response, &self.bucket, key)
+        xml::completed(&response, &self.bucket, key, id)
     }
 
     fn get_small(&self, key: &str, limit: usize) -> Result<Vec<u8>> {

@@ -54,6 +54,7 @@ pub(super) fn http(builder: ClientBuilder, roots: rustls::RootCertStore) -> Resu
 
 pub(super) enum Request<'a> {
     Put(&'a [u8]),
+    Part(&'a [u8]),
     Start,
     Complete(&'a [u8]),
     Get,
@@ -63,7 +64,7 @@ pub(super) enum Request<'a> {
 impl Client {
     fn signed(&self, url: Url, action: Request<'_>) -> Result<Signed> {
         let (method, body, extra, timeout): (_, &[u8], _, _) = match action {
-            Request::Put(data) => (Method::PUT, data, None, UPLOAD),
+            Request::Put(data) | Request::Part(data) => (Method::PUT, data, None, UPLOAD),
             Request::Start => (Method::POST, &[], None, UPLOAD),
             Request::Complete(xml) => (
                 Method::POST,
@@ -74,6 +75,10 @@ impl Client {
             Request::Get => (Method::GET, &[], None, DOWNLOAD),
             Request::Range(range) => (Method::GET, &[], Some(("range", range)), DOWNLOAD),
         };
+        // Multipart parts are private to their upload ID. Only the final
+        // object write (single PUT or Complete) may claim the public key.
+        let condition = matches!(action, Request::Put(_) | Request::Complete(_))
+            .then_some(("if-none-match", "*"));
         let mut settings = SigningSettings::default();
         settings.percent_encoding_mode = PercentEncodingMode::Single;
         settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
@@ -100,7 +105,7 @@ impl Client {
         let unsigned = SignableRequest::new(
             method.as_str(),
             url.as_str(),
-            extra.into_iter(),
+            extra.into_iter().chain(condition),
             SignableBody::Bytes(body),
         )
         .map_err(|_| Error::Config)?;
@@ -115,7 +120,7 @@ impl Client {
             .request(method, url)
             .timeout(timeout)
             .header(ACCEPT_ENCODING, "identity");
-        if let Some((name, value)) = extra {
+        for (name, value) in extra.into_iter().chain(condition) {
             request = request.header(name, value);
         }
         for (name, value) in signed.headers() {
@@ -138,7 +143,16 @@ impl Client {
     }
 
     fn execute(&self, request: Signed, partial: bool) -> Result<Response> {
+        let creating = request.headers().contains_key("if-none-match");
+        let reading = request.method() == Method::GET;
         let response = self.http.execute(request).map_err(|_| Error::Transport)?;
+        let status = response.status();
+        if creating && matches!(status.as_u16(), 409 | 412) {
+            return Err(Error::RemoteConflict);
+        }
+        if matches!(status.as_u16(), 400 | 404) {
+            return Err(super::object_error(response, reading)?);
+        }
         check_status(
             response.status(),
             if partial {
@@ -162,6 +176,7 @@ fn per_operation_deadlines_and_a_stalled_tls_peer() {
     let url = client.object("test-server/blob").unwrap();
     for (action, seconds) in [
         (Request::Put(b"x"), 180),
+        (Request::Part(b"x"), 180),
         (Request::Start, 180),
         (Request::Complete(b"<CompleteMultipartUpload/>"), 300),
         (Request::Get, 300),
@@ -175,4 +190,21 @@ fn per_operation_deadlines_and_a_stalled_tls_peer() {
     *request.timeout_mut() = Some(Duration::from_secs(1));
     assert_eq!(client.execute(request, false).err(), Some(Error::Transport));
     assert_eq!(peer.join().unwrap().len(), 1);
+}
+
+#[test]
+fn storage_writes_sign_the_create_only_condition_for_objects_and_completion() {
+    let (client, peer) = super::fixture::serve(vec![]);
+    let url = client.object("test-server/backup").unwrap();
+    for action in [Request::Put(b"a"), Request::Complete(b"<request/>")] {
+        let req = client.signed(url.clone(), action).unwrap();
+        assert_eq!(req.headers().get("if-none-match").unwrap(), "*");
+        assert!(
+            req.headers()[AUTHORIZATION]
+                .to_str()
+                .unwrap()
+                .contains(";if-none-match;")
+        );
+    }
+    assert_eq!(peer.join().unwrap().len(), 0);
 }

@@ -329,7 +329,7 @@ fn http_200_cannot_confirm_malformed_tags_or_failed_merge() {
     for _ in 0..3 {
         assert_eq!(client.part(KEY, "id", 1, b"x"), Err(Error::Remote));
     }
-    assert_eq!(client.complete(KEY, "id", &tags), Err(Error::Remote));
+    assert_eq!(client.complete(KEY, "id", &tags), Err(Error::InvalidPart));
     assert_eq!(client.complete(KEY, "id", &tags), Err(Error::Transport));
     assert_eq!(client.start(KEY), Err(Error::Limit));
     assert_eq!(peer.join().unwrap().len(), 7);
@@ -340,7 +340,7 @@ fn xml_only_accepts_a_single_success_for_the_expected_object() {
     let valid = format!(
         "<CompleteMultipartUploadResult><Bucket>{BUCKET}</Bucket><Key>{KEY}</Key><ETag>\"a&amp;b\"</ETag></CompleteMultipartUploadResult>"
     );
-    assert_eq!(xml::completed(valid.as_bytes(), BUCKET, KEY), Ok(()));
+    assert_eq!(xml::completed(valid.as_bytes(), BUCKET, KEY, "id"), Ok(()));
     for invalid in [
         format!("{valid}{valid}"),
         format!("{valid}<Error/>"),
@@ -360,7 +360,7 @@ fn xml_only_accepts_a_single_success_for_the_expected_object() {
         valid.replace("<ETag>", "<Error/><ETag>"),
     ] {
         assert_eq!(
-            xml::completed(invalid.as_bytes(), BUCKET, KEY),
+            xml::completed(invalid.as_bytes(), BUCKET, KEY, "id"),
             Err(Error::Remote)
         );
     }
@@ -378,4 +378,33 @@ fn opaque_upload_id_is_one_canonical_signed_query_value() {
         sent[0].target,
         format!("/{BUCKET}/{KEY}?partNumber=10000&uploadId=a~%2A%25%2B%2F%3D%26%3Fx%23")
     );
+}
+
+#[test]
+fn storage_reply_must_identify_expired_uploads_before_dropping_checkpoints() {
+    let (client, peer) = serve(vec![
+        reply(404, "", b"<html>NoSuchUpload</html>"),
+        reply(404, "", b"<Error><Code>NoSuchBucket</Code></Error>"),
+        reply(
+            404,
+            "",
+            b"<Error><Code>NoSuchUpload</Code><UploadId>other</UploadId></Error>",
+        ),
+        reply(
+            404,
+            "",
+            b"<Error><Code>NoSuchUpload</Code><UploadId>trial</UploadId></Error>",
+        ),
+        reply(200, "", b" \r\n<Error><Code>NoSuchUpload</Code></Error>"),
+    ]);
+    let response: Vec<_> = (0..4)
+        .map(|_| client.part(KEY, "trial", 1, b"part").unwrap_err())
+        .collect();
+    let embedded = client
+        .complete(KEY, "trial", &["\"first\"".into()])
+        .unwrap_err();
+    assert_eq!(peer.join().unwrap().len(), 5);
+    assert_eq!(&response[..3], &[Error::Remote; 3]);
+    assert_eq!(response[3], Error::UploadExpired);
+    assert_eq!(response[3], embedded);
 }
