@@ -20,6 +20,27 @@ impl Data {
     fn router(&self) -> Router {
         dn7_server::application(&self.0, ORIGIN).unwrap()
     }
+    // Cancelling the listener does not join every child or queued write.
+    // Probe only the existing lease. Startup itself must succeed on its first try.
+    async fn wait_for_authority(&self, limit: std::time::Duration) {
+        let lease = fs::OpenOptions::new()
+            .write(true)
+            .open(self.0.join("authority.lock"))
+            .unwrap();
+        tokio::time::timeout(limit, async {
+            loop {
+                match lease.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    Err(error) => panic!("cannot check the previous authority: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("previous authority still owns the test directory");
+    }
     fn db(&self) -> Connection {
         Connection::open(self.0.join("control.sqlite3")).unwrap()
     }

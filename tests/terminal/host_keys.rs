@@ -343,17 +343,7 @@ async fn host_keys_gate_checks_future_algorithm_before_accepting_any_asset_write
     rig.app = Router::new();
 
     // Distinguish a policy error from a stale process still owning the store.
-    timeout(WAIT, async {
-        let authority = fs::OpenOptions::new()
-            .write(true)
-            .open(rig.data.0.join("authority.lock"))
-            .unwrap();
-        while authority.try_lock().is_err() {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    rig.data.wait_for_authority(WAIT).await;
 
     assert!(matches!(
         dn7_server::control_plane(&rig.data.0, ORIGIN, Some(&relay.dir.0)).await,

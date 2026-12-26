@@ -175,6 +175,16 @@ impl Rig {
         )
     }
 
+    async fn stop(&mut self) {
+        self.service.abort();
+        let stopped = (&mut self.service)
+            .await
+            .expect_err("control service exited before shutdown");
+        assert!(stopped.is_cancelled(), "control service failed: {stopped}");
+        self.app = Router::new();
+        self.data.wait_for_authority(WAIT).await;
+    }
+
     async fn restart(&mut self, enabled: bool) {
         self.restart_with(enabled, None).await
     }
@@ -187,30 +197,22 @@ impl Rig {
         routes: Option<&Data>,
         stopped: impl FnOnce(&Data),
     ) {
-        self.service.abort();
-        let _ = (&mut self.service).await;
-        self.app = Router::new();
+        self.stop().await;
         stopped(&self.data);
         let path = enabled.then_some(self.config.path.0.as_path());
-        let (app, server) = timeout(WAIT, async {
-            loop {
-                match dn7_server::control_plane_with_routes(
-                    &self.data.0,
-                    ORIGIN,
-                    None,
-                    path,
-                    None,
-                    routes.map(|d| d.0.as_path()),
-                )
-                .await
-                {
-                    Ok(pair) => break pair,
-                    Err(dn7_server::StartupError::Storage) => sleep(Duration::from_millis(5)).await,
-                    Err(e) => panic!("{e:?}"),
-                }
-            }
-        })
+        let (app, server) = timeout(
+            WAIT,
+            dn7_server::control_plane_with_routes(
+                &self.data.0,
+                ORIGIN,
+                None,
+                path,
+                None,
+                routes.map(|d| d.0.as_path()),
+            ),
+        )
         .await
+        .unwrap()
         .unwrap();
         self.app = app;
         self.service = tokio::spawn(server.run());
@@ -300,9 +302,7 @@ impl Paired {
     pub async fn prepare() -> Self {
         let mut rig = Rig::new().await;
         let binding = rig.bind(0, None).await;
-        rig.service.abort();
-        let _ = (&mut rig.service).await;
-        rig.app = Router::new();
+        rig.stop().await;
         Self(rig, binding)
     }
     pub fn data(&self) -> &Data {
@@ -323,6 +323,34 @@ impl Paired {
         .await;
         assert_eq!(reply["type"], "agent.received");
     }
+}
+
+#[tokio::test]
+async fn paired_restart_waits_for_the_last_store_owner() {
+    let mut rig = Rig::new().await;
+    let worker = rig.app.clone();
+    let service = rig.service.abort_handle();
+    let path = rig.data.0.clone();
+    {
+        let mut stop = std::pin::pin!(rig.stop());
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        timeout(WAIT, async {
+            while !service.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // A child still owns the directory even after the listener exits.
+        assert!(matches!(
+            dn7_server::application(&path, ORIGIN),
+            Err(dn7_server::StartupError::Storage)
+        ));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        drop(worker);
+        timeout(WAIT, stop).await.unwrap();
+    }
+    let _reopened = rig.data.router();
 }
 
 fn owner_message(path: &str, payload: Value) -> Value {
