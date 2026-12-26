@@ -647,3 +647,101 @@ async fn failed_delivery_and_a_new_server_process_both_invalidate_pending_codes(
         .value;
     preview(&app, &next, "approved-retry").await;
 }
+
+#[tokio::test]
+async fn delayed_platform_assertion_cannot_outlive_owner_revocation() {
+    check_assertion(true).await;
+}
+
+#[tokio::test]
+async fn delayed_platform_assertion_is_not_invalidated_by_another_owners_revocation() {
+    check_assertion(false).await;
+}
+
+async fn check_assertion(same_owner: bool) {
+    let dir = short_data();
+    let gate = std::sync::Arc::new(Gate::default());
+    let (socket, mut mail) = gated_adapter(&dir.0, Some(gate.clone()));
+    let (app, _control) =
+        dn7_server::enrollment_control_plane(&dir.0, ORIGIN, Default::default(), &socket)
+            .await
+            .unwrap();
+    let registration = |platform: &str, mail: &str| {
+        json!({
+            "source":"mini","platform_code":platform,"auxiliary_email":mail
+        })
+    };
+    let create = verified(
+        &app,
+        &mut mail,
+        registration("approved-register", "delayed@example.invalid"),
+    )
+    .await;
+    let owner = json_req(&app, request("POST", FINISH), create, 201).await;
+    let rotate_owner = if same_owner {
+        owner.value["email"].clone()
+    } else {
+        let second = verified(
+            &app,
+            &mut mail,
+            registration("second-register", "parallel@example.invalid"),
+        )
+        .await;
+        json_req(&app, request("POST", FINISH), second, 201)
+            .await
+            .value["email"]
+            .clone()
+    };
+    let login = json_req(
+        &app,
+        request("POST", "auth/login"),
+        json!({"email":rotate_owner,"password":PASSWORD}),
+        200,
+    )
+    .await
+    .browser();
+    let attempt = json_req(
+        &app,
+        request("POST", LOGIN),
+        json!({"platform_code":"approved-delayed"}),
+        if same_owner { 400 } else { 200 },
+    );
+    let rotate = async {
+        tokio::time::timeout(std::time::Duration::from_secs(3), gate.waiting.notified())
+            .await
+            .unwrap();
+        json_req(
+            &app,
+            login.request("PUT", "account/password"),
+            json!({"current_password":PASSWORD,"new_password":"new password for test only"}),
+            204,
+        )
+        .await;
+        gate.release.notify_one();
+    };
+    let (reply, ()) = tokio::join!(attempt, rotate);
+    if same_owner {
+        assert!(!reply.headers.contains_key(header::SET_COOKIE));
+        reply.error("verification_invalid");
+    } else {
+        assert_eq!(reply.value["user"]["email"], owner.value["email"]);
+        empty(&app, reply.browser().request("GET", "auth/me"), 200).await;
+    }
+    empty(&app, login.request("GET", "auth/me"), 401).await;
+    json_req(
+        &app,
+        request("POST", LOGIN),
+        json!({"platform_code":"approved-delayed"}),
+        400,
+    )
+    .await
+    .error("verification_invalid");
+    let fresh = json_req(
+        &app,
+        request("POST", LOGIN),
+        json!({"platform_code":"approved-retry"}),
+        200,
+    )
+    .await;
+    assert_eq!(fresh.value["user"]["email"], owner.value["email"]);
+}

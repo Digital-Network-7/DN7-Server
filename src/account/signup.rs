@@ -265,9 +265,18 @@ async fn mini_login(
     let hints = security::Hints::read(&headers);
     // A distinct, global sign-in budget also bounds adapter calls with
     // random platform codes. There is no account id in the request.
-    state
+    let observed = state
         .db
-        .transaction(|tx, now| super::reserve_attempts(tx, now, &[(b"dn7:mini-login", 120)]))
+        .transaction(|tx, now| {
+            super::reserve_attempts(tx, now, &[(b"dn7:mini-login", 120)])?;
+            // Capture the generation before asking the adapter. No database
+            // lock spans the I/O, and no user identity comes from the caller.
+            Ok(tx.query_row(
+                "SELECT coalesce(max(serial),0) FROM mini_login_fences",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
         .await?;
     let subject = adapter.subject(&state, input.platform_code).await?;
     let session = Session::generate()?;
@@ -277,11 +286,29 @@ async fn mini_login(
         .transaction(move |tx, now| {
             crate::membership::observe(tx, now)?;
             time::issue(tx, now)?;
-            let user=tx.query_row(
-            "SELECT a.id,a.email,a.plan FROM address_profiles p JOIN accounts a ON a.id=p.owner_id
-             WHERE p.mini_subject=? AND a.suspended=0",
-            [subject.as_ref()], |r| Ok(User{id:r.get(0)?,email:r.get(1)?,plan:r.get(2)?}),
-        ).optional()?.ok_or(Error::NotFound)?;
+            let (user, serial) = tx
+                .query_row(
+                    "SELECT a.id,a.email,a.plan,f.serial FROM address_profiles p
+                 JOIN accounts a ON a.id=p.owner_id
+                 LEFT JOIN mini_login_fences f ON f.owner_id=p.owner_id
+                 WHERE p.mini_subject=? AND a.suspended=0",
+                    [subject.as_ref()],
+                    |r| {
+                        Ok((
+                            User {
+                                id: r.get(0)?,
+                                email: r.get(1)?,
+                                plan: r.get(2)?,
+                            },
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or(Error::NotFound)?;
+            if serial > observed {
+                return Err(Error::VerificationInvalid);
+            }
             if let Some(old) = previous {
                 tx.execute(
                     "DELETE FROM browser_sessions WHERE token_hash=?",

@@ -48,6 +48,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0023_network_requests.sql"),
     include_str!("../migrations/0024_mini_links.sql"),
     include_str!("../migrations/0025_auxiliary_recovery.sql"),
+    include_str!("../migrations/0026_mini_login_fences.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -523,6 +524,56 @@ mod tests {
             INSERT INTO admin_events(sequence,occurred_at,action,outcome,subject_id,previous,current)
             VALUES(91,456,'account.state','ok','old','active','suspended');").unwrap();
         db
+    }
+
+    #[test]
+    fn upgrade_preserves_existing_mini_bindings_and_rejects_stale_generations() {
+        let root = Temp::new();
+        let mut db = existing_accounts(&root);
+        for (index, migration) in MIGRATIONS[..25].iter().enumerate().skip(5) {
+            db.execute_batch(migration).unwrap();
+            let checksum = digest(&SHA256, migration.as_bytes());
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?,?)",
+                params![index + 1, checksum.as_ref()],
+            )
+            .unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO address_profiles(owner_id,recovery_email,verified_at,mini_subject)
+            VALUES('old','outside@example.invalid',123,zeroblob(32));",
+        )
+        .unwrap();
+        migrate(&mut db).unwrap();
+        let serial = |db: &Connection| {
+            db.query_row(
+                "SELECT serial FROM mini_login_fences WHERE owner_id='old'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let first = serial(&db);
+        migrate(&mut db).unwrap();
+        db.execute("UPDATE accounts SET suspended=0", []).unwrap();
+        assert_eq!(serial(&db), first);
+        db.execute("UPDATE accounts SET suspended=1", []).unwrap();
+        let stopped = serial(&db);
+        assert!(stopped > first);
+        db.execute("UPDATE accounts SET suspended=0", []).unwrap();
+        let restored = serial(&db);
+        assert!(restored > stopped);
+        db.execute("UPDATE address_profiles SET mini_subject=NULL", [])
+            .unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM mini_login_fences", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute("UPDATE address_profiles SET mini_subject=zeroblob(32)", [])
+            .unwrap();
+        assert!(serial(&db) > restored);
     }
 
     #[test]

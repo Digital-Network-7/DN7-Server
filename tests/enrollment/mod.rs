@@ -25,7 +25,19 @@ fn short_data() -> Data {
     )
 }
 
+#[derive(Default)]
+struct Gate {
+    waiting: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 fn adapter(root: &Path) -> (PathBuf, mpsc::Receiver<Value>) {
+    gated_adapter(root, None)
+}
+fn gated_adapter(
+    root: &Path,
+    gate: Option<std::sync::Arc<Gate>>,
+) -> (PathBuf, mpsc::Receiver<Value>) {
     fs::create_dir(root).unwrap();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let path = root.join("codes.sock");
@@ -39,6 +51,11 @@ fn adapter(root: &Path) -> (PathBuf, mpsc::Receiver<Value>) {
             let payload: Value = serde_json::from_slice(&body).unwrap();
             match payload["operation"].as_str().unwrap() {
                 "verify_mini" => {
+                    if payload["platform_code"] == "approved-delayed" {
+                        let hold = gate.as_ref().expect("delay must be arranged by the test");
+                        hold.waiting.notify_one();
+                        hold.release.notified().await;
+                    }
                     let response = if payload["platform_code"]
                         .as_str()
                         .is_some_and(|v| v.starts_with("second-"))

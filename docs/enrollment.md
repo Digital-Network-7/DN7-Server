@@ -22,6 +22,8 @@ Use the origin, session and error controls in the [browser API](api.md). Paths a
 3. `POST /auth/signup/finish` with `{challenge_id,grant,password}`. A valid grant, password and available name create the account in one transaction. The 201 response contains only `{email}`. Sign in separately with the complete address and password. Never persist a code, grant or password in a client store.
 4. `POST /auth/mini/login` with a fresh `{platform_code}`. A verified bound identity receives a normal session for its existing ID, including after rename. An unknown binding yields 404. Registering over a binding yields 409. Neither action changes existing credentials. All browser and MiniApp sessions use the same revocation checks.
 
+Server records a login generation before asking the private adapter to verify a platform identity. If that identity was bound, suspended, restored or signed out everywhere during verification, the in-flight login is rejected. Obtain a new one-time assertion. Another account's changes do not block this login.
+
 ## Link an existing account
 
 Use this only with verified enrollment. No public route, automatic account merge or silent sign-in is available. Each side must review the full address. Use the codes only on your own devices. Keep them in memory, out of URLs, logs, screenshots and shared storage.
