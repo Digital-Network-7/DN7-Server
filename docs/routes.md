@@ -4,6 +4,14 @@
 
 Server can verify that a paired Agent reached an approved local Relay. A confirmed standby carries liveness checks only. It grants no SSH connection, port forwarding, file operation or data forwarding. Ordinary Agent presence remains independent of Relay availability.
 
+## Device placement and retirement
+
+Use [placement V1](https://github.com/Digital-Network-7/DN7-Core/blob/ecad31ce306ed0b47df240f4540959d06b6646f2a6e19fc35747881f3409808e/contracts/placement/v1/README.md) on the registered control channel before requesting a route. Server compares the complete device, boot and control identities with the authenticated installation. It returns a correlated snapshot with server time. An unapproved slot, unavailable Relay or closed budget gives an explicit null binding. The existing allocation operation checks the same decision again, including for older clients.
+
+Add an optional positive UTC second `expires_at` to the Server’s `routes.json` to schedule retirement. Omit the field on a new indefinite node. The persisted deadline can move earlier only. Removing it from a previous configuration cannot prolong a node, and an observed retirement seals that Relay ID. Provision a fresh ID for a replacement. A new installation still needs independent approval, even for a previously assigned device.
+
+Migration 0020 preserves the logical device ID, monotonically increasing binding revision, Relay identifiers and retirement times. Repeat reads and process restarts keep the same revision. Credentials and lease epochs follow the separate Route V1 protocol. The control link, tickets and renewals expire no later than the retirement boundary. A missing successor leaves a warning window for the last 48 hours and stops standby at expiry. Enrollment and heartbeat remain independent.
+
 ## Configure the three peers
 
 Start with the [local Agent setup](agents.md). Leave `--routes-dir` unset to retain the original Agent V1 decoder. Enabling standby also requires `--agent-dir`. Keep each role's directory outside the repository with mode `0700`. Server reads the following files from its own standby directory.

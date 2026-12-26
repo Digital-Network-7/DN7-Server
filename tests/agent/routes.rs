@@ -3,6 +3,8 @@
 use super::*;
 use dn7_protocol::route::v1::{self as route, Direction as Flow};
 
+mod placement;
+
 const STATUS: &str = "agent/routes";
 
 struct Standby {
@@ -240,6 +242,11 @@ async fn independent_credential_pins_and_strict_policy_precede_any_route() {
         ("standby", json!("[0:0:0:0:0:0:0:1]:17446")),
         ("standby", json!(config.listen)),
         ("extra", json!(true)),
+        ("expires_at", json!(0)),
+        ("expires_at", json!(null)),
+        ("expires_at", json!(253402300800_u64)),
+        ("expires_at", json!(123456.5)),
+        ("expires_at", json!("1800000000")),
         ("peers", json!([])),
         (
             "peers",

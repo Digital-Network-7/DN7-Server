@@ -10,6 +10,7 @@ use crate::{
     transport::{LinkResult as Result, Socket},
 };
 use dn7_protocol::agent::v1::{Body, Direction, MAX_BYTES, Message, decode, encode};
+use dn7_protocol::placement::v1 as placement;
 use dn7_protocol::route::v1::{self as route, ControlFrame};
 use futures_util::{SinkExt, StreamExt};
 use std::{io, sync::Arc, time::Duration};
@@ -125,6 +126,30 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
         let Some(control) = expected else {
             return Err("invalid state".into());
         };
+        if let Some(link) = channel.as_mut()
+            && let Some(read) =
+                placement::on_control(placement::Direction::AgentUp, raw.as_bytes())?
+        {
+            // A schedule is a correlated observation only. Allocation still
+            // checks the live slot, current policy, budget and route proof.
+            let reply = db
+                .coordinated(move |tx, _, registry| {
+                    registry
+                        .routes
+                        .placement(tx, &mut registry.agents, control, read)
+                })
+                .await
+                .map_err(|_| "placement unavailable")?;
+            let raw = placement::encode(placement::Direction::AgentDown, &reply)?;
+            let frame = Frame::text(String::from_utf8(raw)?);
+            let Some(sent) =
+                routes::guarded(link, None, timeout(TIMEOUT, socket.send(frame))).await
+            else {
+                return Err("placement closed".into());
+            };
+            sent??;
+            continue;
+        }
         let request = if channel.is_some() {
             route::decode_control(route::Direction::AgentUp, raw.as_bytes())?
         } else {

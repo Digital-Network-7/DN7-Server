@@ -85,7 +85,7 @@ where
     Ok(())
 }
 
-pub(super) async fn guarded<T>(
+pub(crate) async fn guarded<T>(
     channel: &mut Channel,
     gate: Option<StandbyGate>,
     send: impl Future<Output = T>,

@@ -386,6 +386,7 @@ name = "dn7-protocol"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "dn7-policy",
  "dn7-types",
  "http",
  "idna",

@@ -3,10 +3,11 @@
 mod grant;
 mod journal;
 mod link;
+mod placement;
 mod policy;
 mod registry;
 
-pub(crate) use link::{run, send};
+pub(crate) use link::{guarded, run, send};
 pub(crate) use policy::{Transport, load};
 pub(crate) use registry::{Registry, Reply};
 

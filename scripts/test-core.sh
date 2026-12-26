@@ -16,7 +16,7 @@ cd "$work"
 repo=$(sed -n 's/^repository=//p' core.lock)
 tag=$(sed -n 's/^tag=//p' core.lock)
 ref=refs/tags/$tag
-core=.deps/DN7-Core-a751c4a94871
+core=.deps/DN7-Core-ecad31ce306e
 base=$(sed -n 's/^commit=//p' core.lock)
 agent=$(sed -n 's/^agent_commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)

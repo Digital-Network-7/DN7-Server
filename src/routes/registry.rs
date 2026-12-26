@@ -1,6 +1,6 @@
 //! All mutations run on the single authority thread. Connection generations
 //! are never inferred from a supplied route or retained across reconnection.
-use super::{grant::Grant, journal, policy::Policy};
+use super::{grant::Grant, journal, placement, policy::Policy};
 use crate::{
     agent,
     error::{Error, Result},
@@ -8,6 +8,7 @@ use crate::{
 };
 use dn7_protocol::{
     agent::v1::{AgentId, Binding, Control},
+    placement::v1::{self as plan, State},
     route::v1::{Body, Message, RelayControlId, Route, Wait},
     types::RequestId,
 };
@@ -109,7 +110,7 @@ pub(crate) struct StandbyGate {
 
 impl Registry {
     pub(crate) fn relay_id(&self) -> Option<dn7_protocol::types::RelayId> {
-        self.policy.as_ref().map(|p| p.relay_id)
+        self.policy.as_ref().map(|p| p.retirement.node().relay)
     }
     pub(super) fn new(policy: Policy) -> Self {
         Self {
@@ -128,11 +129,23 @@ impl Registry {
     pub(crate) fn reset(&mut self, tx: &Transaction<'_>) -> Result<()> {
         self.fence();
         journal::recover(tx)?;
+        if let Some(policy) = &mut self.policy {
+            policy
+                .retirement
+                .recover(tx, crate::capacity::now_ms()? as u64 / 1000)?;
+        }
         self.failed = false;
         Ok(())
     }
     pub(crate) fn needs_maintenance(&self) -> bool {
-        self.failed || self.relay.is_some() || !self.clients.is_empty() || !self.active.is_empty()
+        self.failed
+            || self
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.retirement.node().expires_at.is_some())
+            || self.relay.is_some()
+            || !self.clients.is_empty()
+            || !self.active.is_empty()
     }
 
     /// A late notification must never close a replacement connection.
@@ -192,6 +205,9 @@ impl Registry {
         self.node = node;
         if self.failed {
             return self.reset(tx);
+        }
+        if let Some(policy) = &mut self.policy {
+            policy.retirement.maintain(tx)?;
         }
         self.clients.retain(|_, client| client.sender.live());
         if self
@@ -268,9 +284,15 @@ impl Registry {
         let policy = self
             .policy
             .as_ref()
-            .filter(|p| p.validity.live(Instant::now()))
+            .filter(|p| p.retirement.restrict(p.validity).is_some())
             .ok_or(Error::RelayUnavailable)?;
-        let (sender, channel) = Sender::open(policy.validity, policy.peers.len() * 2);
+        let (sender, channel) = Sender::open(
+            policy
+                .retirement
+                .restrict(policy.validity)
+                .ok_or(Error::RelayUnavailable)?,
+            policy.peers.len() * 2,
+        );
         let id = fresh()?;
         self.stop_all(tx)?;
         self.relay = Some(Relay { id, sender });
@@ -283,6 +305,57 @@ impl Registry {
             self.stop_all(tx)?;
         }
         Ok(())
+    }
+
+    /// Reads and legacy allocation share the same per-device decision. A
+    /// missing or unavailable node never clears the last accepted revision.
+    fn schedule(
+        &self,
+        tx: &Transaction<'_>,
+        client: &Client,
+    ) -> Result<Option<dn7_policy::binding::Binding>> {
+        let (Some(policy), Some(relay)) = (&self.policy, &self.relay) else {
+            return Ok(None);
+        };
+        if !self.node.admitting()
+            || !relay.sender.live()
+            || !policy.peers.contains_key(&client.slot)
+            || policy.retirement.restrict(policy.validity).is_none()
+        {
+            return Ok(None);
+        }
+        let device = client.control.binding.device_id;
+        let previous = placement::get(tx, device)?;
+        let current = policy.retirement.node();
+        if previous.is_some_and(|p| p.current.relay != current.relay) {
+            return Ok(None);
+        }
+        placement::publish(tx, device, previous, current, None).map(Some)
+    }
+
+    pub(crate) fn placement(
+        &self,
+        tx: &Transaction<'_>,
+        agents: &mut agent::Registry,
+        expected: Control,
+        request: plan::Message,
+    ) -> Result<plan::Message> {
+        if request.body != plan::Body::Read(expected) {
+            return Err(Error::Forbidden);
+        }
+        let client = self.attached(expected).ok_or(Error::Forbidden)?;
+        if !agents.authorized(tx, client.slot, expected)? {
+            return Err(Error::Forbidden);
+        }
+        let binding = self.schedule(tx, client)?;
+        Ok(plan::Message {
+            request_id: request.request_id,
+            body: plan::Body::State(State {
+                control: expected,
+                observed_ms: crate::capacity::now_ms()? as u64,
+                binding,
+            }),
+        })
     }
 
     fn issue(
@@ -309,6 +382,9 @@ impl Registry {
         {
             return Ok(None);
         }
+        if self.schedule(tx, client)?.is_none() {
+            return Ok(None);
+        }
         let Some(route_epoch) = journal::next(tx, client.slot)? else {
             return Ok(None);
         };
@@ -316,7 +392,7 @@ impl Registry {
             control,
             route_id: fresh()?,
             route_epoch,
-            relay_id: policy.relay_id,
+            relay_id: policy.retirement.node().relay,
             instance_id: policy.instance_id,
             relay_control_id: relay.id,
             peer_id,

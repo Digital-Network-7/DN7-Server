@@ -1,6 +1,6 @@
 //! Static approval joins one immutable enrollment slot to one separately
 //! authenticated standby peer on the trusted Relay.
-use super::Registry;
+use super::{Registry, placement::Retirement};
 use crate::{
     agent,
     error::{Error, Result},
@@ -25,6 +25,8 @@ struct Config {
     relay_id: RelayId,
     instance_id: InstanceId,
     standby: String,
+    #[serde(default, deserialize_with = "explicit_end")]
+    expires_at: Option<u64>,
     control: SocketAddr,
     #[serde(deserialize_with = "crate::json::objects")]
     peers: Vec<Peer>,
@@ -37,8 +39,14 @@ struct Peer {
     peer_id: PeerId,
 }
 
+fn explicit_end<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
 pub(super) struct Policy {
-    pub relay_id: RelayId,
+    pub retirement: Retirement,
     pub instance_id: InstanceId,
     pub url: String,
     pub validity: Validity,
@@ -84,7 +92,7 @@ pub(crate) fn load(
     }
     let (transport, validity) = transport::relay(&files, cfg.control, keys, v1::CONTROL_PATH)?;
     let policy = Policy {
-        relay_id: cfg.relay_id,
+        retirement: Retirement::new(cfg.relay_id, cfg.expires_at)?,
         instance_id: cfg.instance_id,
         url,
         peers,
