@@ -26,6 +26,21 @@ Ordinary HTTP requests still fail immediately with 503 if the 64-slot queue is f
 
 The integration tests hold a private SQLite writer lock, start 72 browser reads and observe a 503 before submitting control messages. After 40 ms the lock is released. The original channels must still accept file, terminal and metering renewals, Agent heartbeats, standby refresh and release. The tests also check metering registration, permanent retirement and continued use of an independent terminal. [Storage tests](../src/store/tests/background.rs) cover prolonged congestion, cancellation, revocation, expiry, rollback and a real busy database.
 
+## Disconnect and restart with settled history
+
+[Migration 0030](../migrations/0030_metering_recovery.sql) indexes only `active` and `draining` allocations by control ID. Disconnect seeks one control. Recovery after startup or a writer failure scans that partial index across all controls. Both updates require the index because statistics from a small ledger can otherwise cause a full table scan as history grows. Work still increases with the number of shares requiring recovery.
+
+```sh
+DN7_RECOVERY_PRESSURE=1 cargo test --frozen --lib orphaning_work -- --nocapture
+DN7_RECOVERY_PRESSURE=1 cargo test --frozen --lib recovery_burst -- --nocapture
+```
+
+The [ledger test](../src/metering/ledger/tests/recovery.rs) profiles the two production updates with bundled SQLite. Each changed one row. With 10,000 and 100,000 settled shares under the same control, schema 29 used 60,117 and 600,117 VM steps on disconnect and 40,106 and 400,106 on recovery. Both plans scanned the table. With schema 30 the counts were 116–117 and 108, including a run with stale statistics. The separate generation update used the existing `meter_open_generations` index and 77 steps with 512 retired controls.
+
+The [writer test](../src/metering/registry/pressure/recovery.rs) queues 16 concurrent control operations ahead of maintenance. Each generation has one active and one draining share. Eight disconnect then reconnect and eight are replaced directly. All receive a late release for the old generation. With 100,000 unrelated settled rows, median time from submission through maintenance was 88.82 ms on schema 29 and 4.38 ms on schema 30 in seven local debug runs per build. Neither crossed the five-second watchdog. These synthetic channels exercise SQLite and the production writer queue. They exclude the network and cannot establish a safe deployment size.
+
+See the [storage measurements](metering-retention.md) for write costs, startup checks and the distinction between recovery and retention.
+
 ## SQLite writer
 
 The [writer test](../src/store/tests/pressure.rs) reserves a separate upload share for each owner under one control. It validates the delivered upload gate and writes one synthetic row per owner through the normal queue, with up to 32 requests in flight. Test-only SQLite tracing measures submission to first BEGIN, each BEGIN through COMMIT, and statement counts excluding trigger subprograms. Trace overhead applies to both builds. The queue has 64 slots. At 100 owners its median peak occupancy just before submission was 30 → 31.

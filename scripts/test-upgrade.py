@@ -124,6 +124,10 @@ def inspect_copy(directory, minimum):
         if minimum >= 29:
             require(db.execute("SELECT count(*) FROM transfer_fences").fetchone() == (0,),
                     "no pending transfer decisions after upgrade")
+        if minimum >= 30:
+            require(db.execute("SELECT partial FROM pragma_index_list('traffic_allocations') "
+                               "WHERE name='meter_recoverable'").fetchall() == [(1,)],
+                    "partial metering recovery index after upgrade")
         return len(versions)
 
 
@@ -185,7 +189,7 @@ def exercise(root, previous, candidate):
         other.call(port, "auth/me", 401)
         owner.verify(port, inventory)
         neighbor.verify(port, empty)
-    version = inspect(target, 29)
+    version = inspect(target, 30)
     print("Passed upgrade, login retirement, owner separation and SQLite checks.", flush=True)
 
     # An old executable must refuse a *copy* of the newer database. A launch
@@ -213,7 +217,7 @@ def exercise(root, previous, candidate):
         replacement.verify(port, inventory)
         require(replacement.call(port, "networks")["items"] == network, "retained networks")
         neighbor.verify(port, empty)
-    require(inspect(target, 29) == version, "unexpected repeat migration")
+    require(inspect(target, 30) == version, "unexpected repeat migration")
 
     # This branch deliberately restores old credentials. It is never exposed
     # to another client or reused as the upgraded service.

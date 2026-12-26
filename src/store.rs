@@ -54,6 +54,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0027_monitor_retention.sql"),
     include_str!("../migrations/0028_metering_archive.sql"),
     include_str!("../migrations/0029_transfer_fences.sql"),
+    include_str!("../migrations/0030_metering_recovery.sql"),
 ];
 
 use crate::{agent, terminal, transfer};

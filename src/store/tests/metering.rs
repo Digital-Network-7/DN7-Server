@@ -1,19 +1,90 @@
-//! Upgrade a populated early ledger and the most recent pre-archive schema.
+//! Upgrade populated ledgers across the archive and recovery migrations.
 use super::*;
+
+fn ledger_at(root: &Temp, version: usize) -> Connection {
+    let db = existing_accounts(root);
+    for (index, migration) in MIGRATIONS[..version].iter().enumerate().skip(5) {
+        db.execute_batch(migration).unwrap();
+        db.execute(
+            "INSERT INTO schema_migrations VALUES(?,?)",
+            params![index + 1, digest(&SHA256, migration.as_bytes()).as_ref()],
+        )
+        .unwrap();
+    }
+    db
+}
+
+#[test]
+fn schema_29_indexes_recoverable_shares_without_rewriting_evidence() {
+    let root = Temp::new();
+    let mut db = ledger_at(&root, 29);
+    db.execute_batch(
+        "INSERT INTO traffic_periods VALUES('old',1796083200,'{}');
+         INSERT INTO meter_generations(control_id,relay_id,instance_id,closed)
+             VALUES('control','relay','instance',0);
+         INSERT INTO traffic_allocations(allocation_id,owner_id,period,control_id,
+             phase,permission,totals,expires_ms,rate_until_ms,receipt)
+             SELECT value,'old',1796083200,'control',value,'{}','{}',1400,1650,
+                    CASE WHEN value='settled' THEN '{}' END
+             FROM json_each(json_array('active','draining','orphaned','conflict','settled'));
+         INSERT INTO meter_settlements VALUES('settled',1000,42);
+         INSERT INTO traffic_tasks(id,allocation_id,kind,task_id,complete)
+             VALUES(9,'settled','terminal','one',1);
+         INSERT INTO traffic_receipts VALUES(9,x'ffffffffffffffff',zeroblob(32));
+         INSERT INTO traffic_renewals VALUES('control','request','settled',1400);",
+    )
+    .unwrap();
+    let source: [u8; 16] = db
+        .query_row("SELECT source_id FROM meter_archive_source", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    migrate(&mut db).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT count(*)=5 AND min(phase=allocation_id) FROM traffic_allocations",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    let count = |db: &Connection| {
+        db.query_row(
+            "SELECT count(*) FROM traffic_allocations INDEXED BY meter_recoverable
+         WHERE phase IN ('active','draining')",
+            [],
+            |r| r.get::<_, usize>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(&db), 2);
+    for _ in 0..2 {
+        let tx = db.transaction().unwrap();
+        crate::metering::recover(&tx).unwrap();
+        tx.commit().unwrap();
+        migrate(&mut db).unwrap();
+        assert_eq!(count(&db), 0);
+        assert!(db.query_row(
+            "SELECT source_id=? AND
+             (SELECT closed FROM meter_generations WHERE control_id='control') AND
+             (SELECT count(*)=5 AND sum(phase='orphaned')=3 AND
+                sum(phase='conflict')=1 AND sum(phase='settled' AND receipt='{}')=1
+              FROM traffic_allocations) AND
+             (SELECT observed_wall=1000 AND observed_elapsed=42
+              FROM meter_settlements WHERE allocation_id='settled') AND
+             (SELECT digest=zeroblob(32) FROM traffic_receipts WHERE task=9 AND sequence=x'ffffffffffffffff') AND
+             (SELECT expires_ms=1400 FROM traffic_renewals WHERE request_id='request')
+             FROM meter_archive_source",
+            [source],|r|r.get::<_,bool>(0)
+        ).unwrap());
+    }
+}
 
 #[test]
 fn historical_meter_evidence_keeps_its_keys_without_acquiring_dates() {
     for version in [13, 27] {
         let root = Temp::new();
-        let mut db = existing_accounts(&root);
-        for (index, migration) in MIGRATIONS[..version].iter().enumerate().skip(5) {
-            db.execute_batch(migration).unwrap();
-            db.execute(
-                "INSERT INTO schema_migrations VALUES(?,?)",
-                params![index + 1, digest(&SHA256, migration.as_bytes()).as_ref()],
-            )
-            .unwrap();
-        }
+        let mut db = ledger_at(&root, version);
         db.execute_batch(
             r#"INSERT INTO traffic_periods VALUES('old',1796083200,
                  '{"known":{"up":18446744073709551614,"down":1,"high":12},"reserved":600}');

@@ -231,8 +231,10 @@ pub(crate) fn recover(tx: &Transaction<'_>) -> error::Result<()> {
     // The earlier authority might have stopped at any instant. Do not
     // backdate closure from its last persisted clock or lease deadline.
     tx.execute("UPDATE meter_generations SET closed=1 WHERE closed=0", [])?;
+    // Require the partial index here and on disconnect. Statistics from
+    // an almost empty ledger can otherwise favor scanning all history.
     tx.execute(
-        "UPDATE traffic_allocations SET phase='orphaned'
+        "UPDATE traffic_allocations INDEXED BY meter_recoverable SET phase='orphaned'
         WHERE phase IN ('active','draining')",
         [],
     )?;
@@ -242,7 +244,7 @@ pub(crate) fn recover(tx: &Transaction<'_>) -> error::Result<()> {
 pub(super) fn disconnect(tx: &Transaction<'_>, control: Control, wall: i64) -> error::Result<()> {
     generation::close(tx, control, wall)?;
     tx.execute(
-        "UPDATE traffic_allocations SET phase='orphaned'
+        "UPDATE traffic_allocations INDEXED BY meter_recoverable SET phase='orphaned'
         WHERE control_id=? AND phase IN ('active','draining')",
         [control.control_id.to_string()],
     )?;

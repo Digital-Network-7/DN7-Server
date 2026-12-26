@@ -3,6 +3,8 @@ use super::*;
 use dn7_protocol::{metering::v1::TaskId, types::ByteCount};
 use serde_json::json;
 
+mod recovery;
+
 fn id<T: std::str::FromStr>() -> T {
     uuid::Uuid::new_v4().to_string().parse().ok().unwrap()
 }
@@ -51,7 +53,7 @@ impl Registry {
                 "INSERT INTO accounts(id,email,password_hash,created_at) VALUES(?,?,'fixture',0)",
                 [
                     spec.owner_id.to_string(),
-                    format!("probe-{i}@example.invalid"),
+                    format!("probe-{}-{i}@example.invalid", open.instance_id),
                 ],
             )?;
             let task = Acquire {

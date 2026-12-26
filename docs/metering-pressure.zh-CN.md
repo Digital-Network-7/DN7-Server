@@ -26,6 +26,21 @@ cargo test --frozen --test api short_writer_pressure
 
 联调测试先锁住独立测试库的写入，发起 72 个浏览器读取请求，确认出现 503 后再提交控制消息。40 毫秒后释放锁，原连接仍须完成文件、终端与计量续租、Agent 心跳、待命路由刷新和释放。测试还检查计量连接的注册、代际永久封闭和独立终端的继续使用。[存储层测试](../src/store/tests/background.rs)覆盖持续拥塞、取消、撤权、过期、事务回滚和真实数据库锁冲突。
 
+## 历史份额累积后的断线和重启
+
+[迁移 0030](../migrations/0030_metering_recovery.sql) 按控制连接 ID 为 `active` 和 `draining` 份额建立部分索引。断线时只查本控制连接，启动或写入故障恢复时遍历该索引中的所有控制连接。小库时期的统计信息可能让 SQLite 在历史增长后退回全表扫描，因此两条更新都指定这个索引。处理成本仍随待恢复份额数增加。
+
+```sh
+DN7_RECOVERY_PRESSURE=1 cargo test --frozen --lib orphaning_work -- --nocapture
+DN7_RECOVERY_PRESSURE=1 cargo test --frozen --lib recovery_burst -- --nocapture
+```
+
+[计量测试](../src/metering/ledger/tests/recovery.rs) 使用 Server 自带的 SQLite 跟踪两条实际更新，每条各修改一行。同控制连接下分别有 1 万、10 万条已结算份额时，29 版断线更新执行 60,117、600,117 个虚拟机步骤，恢复更新执行 40,106、400,106 步，均扫描整表。30 版分别为 116 至 117 步和 108 步，统计信息过期时也一样。另有 512 个已关闭控制代际时，封闭最后一个开放代际的更新使用原有 `meter_open_generations` 索引，执行 77 步。
+
+[队列测试](../src/metering/registry/pressure/recovery.rs) 让 16 条控制操作并发排在维护任务前面。每个代际有一份活跃和一份正在收尾的额度，其中 8 条先断开再重连，另 8 条直接替换，全部追加一次旧代际的迟到释放。另有 10 万条已结算份额，两个版本各跑七轮本机调试构建。从提交到维护任务完成的中位耗时由 29 版的 88.82 毫秒降至 30 版的 4.38 毫秒，两版均未触发 5 秒超时。合成通道经过实际写队列与 SQLite，未包含网络传输，不能据此确定生产容量。
+
+写入成本、启动校验和保留边界见[存储测算](metering-retention.zh-CN.md)。
+
 ## SQLite 写入队列
 
 [队列测试](../src/store/tests/pressure.rs)在同一控制代际下为每个账户分别预留一份上传额度，核验实际发放的上传权限，经正常队列为每个账户写入一行合成记录，最多同时提交 32 个请求。仅测试时开启 SQLite 跟踪，记录从提交到第一次 BEGIN 的等待时间、每次 BEGIN 到 COMMIT 的事务时间和不含触发器子程序的语句数量。两种构建均承担跟踪开销。写队列仍为 64 槽，100 账户时每轮提交前观测到的峰值中位数为 30 → 31。
