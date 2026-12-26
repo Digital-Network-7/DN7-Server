@@ -180,6 +180,7 @@ impl Store {
         // No operator credential outlives this authority process.
         tx.execute("DELETE FROM admin_sessions", [])?;
         tx.commit()?;
+        registry.metering.committed();
         let (send, mut jobs) = mpsc::channel::<Job>(64);
         std::thread::Builder::new()
             .name("dn7-sqlite".to_owned())

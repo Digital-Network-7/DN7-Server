@@ -3,6 +3,8 @@
 //! meter also withdraws the corresponding business connection.
 mod boundary;
 #[cfg(test)]
+mod clock_tests;
+#[cfg(test)]
 mod pressure;
 use super::{
     Service,
@@ -34,6 +36,7 @@ use tokio::sync::{mpsc, watch};
 #[derive(Default)]
 pub(crate) struct Registry {
     retention: Option<ledger::Clock>,
+    pending_retention: Option<ledger::Clock>,
     policies: HashMap<InstanceId, Policy>,
     links: HashMap<InstanceId, Link>,
     live: HashMap<AllocationId, Live>,
@@ -135,23 +138,35 @@ impl Registry {
             return Ok(());
         }
         let now = store::clock::Reading { wall, mono };
-        match &mut self.retention {
-            Some(clock) => clock.tick(tx, now)?,
-            None => self.retention = Some(ledger::Clock::start(tx, now)?),
-        }
+        // A rollback must not publish a new anchor, checkpoint or epoch.
+        // The next observation always starts at the last committed state.
+        self.pending_retention = None;
+        self.pending_retention = Some(match self.retention {
+            Some(mut clock) => {
+                clock.tick(tx, now)?;
+                clock
+            }
+            None => ledger::Clock::start(tx, now)?,
+        });
         Ok(())
     }
     pub(crate) fn needs_maintenance(&self) -> bool {
         self.failed || !self.links.is_empty() || !self.live.is_empty()
     }
     pub(crate) fn fence(&mut self) {
-        self.retention = None;
+        self.pending_retention = None;
+        if let Some(clock) = &mut self.retention {
+            clock.interrupt();
+        }
         self.links.clear();
         self.live.clear();
         self.outbox.clear();
         self.failed = self.enabled();
     }
     pub(crate) fn committed(&mut self) {
+        if let Some(clock) = self.pending_retention.take() {
+            self.retention = Some(clock);
+        }
         for scope in self.outbox.drain(..) {
             if let Some(link) = self.links.get(&scope.instance_id)
                 && link.control == scope.control()

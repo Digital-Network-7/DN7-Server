@@ -46,6 +46,7 @@ pub(super) fn seal(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::metering) struct Clock {
     anchor: Reading,
     previous: Reading,
@@ -53,6 +54,7 @@ pub(in crate::metering) struct Clock {
     high: i64,
     trusted: bool,
     warming: bool,
+    interrupted: bool,
     pending: Duration,
     epoch: Reading,
 }
@@ -87,9 +89,17 @@ impl Clock {
             high: wall,
             trusted,
             warming: !trusted,
+            interrupted: false,
             pending: Duration::ZERO,
             epoch: now,
         })
+    }
+
+    // A failed operation must not restart the UTC reference or give age
+    // credit for an uncommitted or otherwise unobserved interval.
+    pub(in crate::metering) fn interrupt(&mut self) {
+        self.pending = Duration::ZERO;
+        self.interrupted = true;
     }
 
     pub(in crate::metering) fn tick(&mut self, tx: &Transaction<'_>, now: Reading) -> Result<()> {
@@ -116,7 +126,7 @@ impl Clock {
         if trusted {
             self.warming = false;
             self.high = now.wall;
-            if self.trusted {
+            if self.trusted && !self.interrupted {
                 self.pending += interval.ok_or(Error::Unavailable)?;
             }
             if uptime.is_some_and(|span| span >= Duration::from_secs(3600)) {
@@ -151,6 +161,7 @@ impl Clock {
             )?;
         }
         self.trusted = trusted;
+        self.interrupted = false;
         Ok(())
     }
 }

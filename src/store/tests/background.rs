@@ -62,6 +62,31 @@ async fn saturated_inbox_waits_for_admission_but_real_storage_faults_are_fatal()
 }
 
 #[tokio::test]
+async fn clock_busy_writer_never_turns_a_fence_into_a_clock_restart() {
+    let (root, db) = fixture();
+    let events = db
+        .coordinated(|tx, wall, r| {
+            let (_, events) = crate::metering::Registry::synthetic_uploads(tx, wall, r, 1)?;
+            // Use a real control generation but displace UTC by five seconds
+            // between its first observation and the next writer job.
+            r.metering.tick_archive(tx, wall - 5, Instant::now())?;
+            Ok(events)
+        })
+        .await
+        .unwrap();
+    let blocker = lock_writer(&db, &root).await;
+    assert_eq!(db.control(|_, _, _| Ok(())).await, Err(Error::Unavailable));
+    assert!(events.is_closed());
+    blocker.execute_batch("ROLLBACK").unwrap();
+    db.maintenance().await.unwrap();
+    let state = db.transaction(|tx,_| Ok(tx.query_row(
+        "SELECT trusted,elapsed,(SELECT count(*) FROM traffic_allocations WHERE phase='orphaned')
+            FROM meter_retention_clock", [],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))
+    )?)).await.unwrap();
+    assert_eq!(state, (false, 0, 1));
+}
+
+#[tokio::test]
 async fn transient_contention_does_not_stop_mail_or_control_maintenance() {
     let (root, db) = fixture();
     let blocker = lock_writer(&db, &root).await;
