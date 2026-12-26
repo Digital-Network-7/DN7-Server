@@ -245,7 +245,7 @@ fn object_error(response: Response, reading: bool) -> Result<Error> {
     }
     let error = xml::failure(&raw, bucket, key, upload.as_deref());
     Ok(match error {
-        Error::NotFound if !reading || status != StatusCode::NOT_FOUND => Error::Remote,
+        Error::ObjectMissing if !reading || status != StatusCode::NOT_FOUND => Error::Remote,
         Error::UploadExpired if status != StatusCode::NOT_FOUND => Error::Remote,
         Error::InvalidPart if status != StatusCode::BAD_REQUEST => Error::Remote,
         other => other,

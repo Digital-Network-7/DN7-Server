@@ -4,6 +4,7 @@ use std::{ffi::OsString, process::ExitCode, time::Duration};
 
 const USAGE: &str = "dn7-backup identity SOURCE_DIRECTORY
 dn7-backup status|snapshot|archive|sync|run|daemon CONFIG
+dn7-backup permit-repair CONFIG full|metering CREATED_MS BATCH_ID
 dn7-backup restore-local|restore-remote CONFIG full|metering CREATED_MS BATCH_ID NEW_DIRECTORY";
 
 fn once(args: &[OsString]) -> bool {

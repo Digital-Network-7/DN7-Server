@@ -38,6 +38,8 @@ pub enum Error {
     UploadExpired,
     InvalidPart,
     RemoteConflict,
+    ObjectMissing,
+    RepairRequired,
     Incomplete,
     Disabled,
 }

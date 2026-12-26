@@ -248,3 +248,52 @@ fn unbound_queue_rejects_special_paths_and_preserves_their_targets() {
         }
     }
 }
+
+#[test]
+fn upgrade_preserves_exact_queue_and_requires_ownership_before_ddl() {
+    let tmp = Temp::new();
+    let (source, _writer) = tmp.database();
+    let mut cfg = tmp.config(source);
+    let key = SecretKey::generate().unwrap();
+    let c = Catalog::open(&cfg, &key).unwrap();
+    let job = c.begin(Kind::Full, 7).unwrap();
+    let (file, inv) = snapshot::full(&cfg.source, &cfg.state, cfg.limits()).unwrap();
+    let expected = transfer::stage(&c, job, file, inv).unwrap();
+    c.db.execute_batch(
+        "DROP TABLE transfer_recovery;
+        INSERT INTO health VALUES('send_full',10,8,'transport',1);
+        UPDATE scope SET archived_window=33",
+    )
+    .unwrap();
+    drop(c);
+    let path = cfg.state.join("queue.sqlite3");
+    let before = fs::read(&path).unwrap();
+    assert!(Catalog::open(&cfg, &SecretKey::generate().unwrap()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    cfg.s3.as_mut().unwrap().prefix = "another-prefix/".into();
+    assert!(matches!(Catalog::open(&cfg, &key), Err(Error::Config)));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    cfg.s3.as_mut().unwrap().prefix = "test-server/".into();
+    for _ in 0..2 {
+        let c = Catalog::open(&cfg, &key).unwrap();
+        let restored = c.pending(None, false).unwrap().unwrap();
+        assert_eq!(restored.batch, job.batch);
+        assert_eq!(restored.phase, LOCAL);
+        assert_eq!(c.proof(restored.batch).unwrap().0, expected);
+        assert!(c.db.prepare("SELECT 1 FROM health,scope WHERE task='send_full' AND checked_ms=10 AND success_ms=8 AND last_error='transport' AND failures=1 AND archived_window=33").unwrap().exists([]).unwrap());
+        assert!(
+            !c.db
+                .prepare("SELECT 1 FROM transfer_recovery")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE transfer_recovery; CREATE TABLE transfer_recovery(job BLOB)")
+        .unwrap();
+    drop(db);
+    let modified = fs::read(&path).unwrap();
+    assert!(matches!(Catalog::open(&cfg, &key), Err(Error::Schema)));
+    assert_eq!(fs::read(&path).unwrap(), modified);
+}

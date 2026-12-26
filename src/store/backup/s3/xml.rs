@@ -149,7 +149,7 @@ fn result(
         }
         // Return only a retry category. Never surface the remote message.
         return Err(match fields.get("Code").map(String::as_str) {
-            Some("NoSuchKey") if upload.is_none() && expected.is_empty() => Error::NotFound,
+            Some("NoSuchKey") if upload.is_none() && expected.is_empty() => Error::ObjectMissing,
             Some("InvalidPart") if upload.is_some() => Error::InvalidPart,
             Some("NoSuchUpload") if upload.is_some() => Error::UploadExpired,
             Some("SlowDown" | "RequestTimeout" | "ServiceUnavailable" | "InternalError") => {

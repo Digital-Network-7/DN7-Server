@@ -266,7 +266,7 @@ fn string(value: &OsString) -> Result<&str> {
     value.to_str().ok_or(Error::Config)
 }
 fn selection(cfg: &Config, args: &[OsString]) -> Result<Batch> {
-    let [kind, time, id, _] = args else {
+    let [kind, time, id, ..] = args else {
         return Err(Error::Config);
     };
     let created_ms = string(time)?.parse().map_err(|_| Error::Config)?;
@@ -303,6 +303,13 @@ pub fn execute(args: &[OsString]) -> Result<Value> {
     let key = cfg.key()?;
     match (action, rest.len()) {
         ("status", 0) => status::report(&cfg, &key),
+        ("permit-repair", 3) => {
+            let batch = selection(&cfg, rest)?;
+            cfg.remote()?;
+            let c = Catalog::open(&cfg, &key)?;
+            transfer::permit(&c, batch)?;
+            Ok(json!({"permitted":batch}))
+        }
         ("run" | "snapshot" | "archive" | "sync", 0) => {
             let c = Catalog::open(&cfg, &key)?;
             cycle(&c, action, super::now_ms()?)

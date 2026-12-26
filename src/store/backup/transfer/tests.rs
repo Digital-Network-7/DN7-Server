@@ -1,5 +1,6 @@
 //! Isolated remote transport tests.
 
+mod recovery;
 use super::*;
 use crate::backup::{Environment, Temp};
 use std::{
@@ -18,6 +19,7 @@ struct Remote {
     ranges: RefCell<Vec<u64>>,
     fail_part: Cell<u16>,
     lose_merge: Cell<bool>,
+    reject_merge: Cell<Option<Error>>,
     lose_proof: Cell<bool>,
     corrupt: Cell<bool>,
     absent: Cell<bool>,
@@ -27,12 +29,19 @@ impl Objects for Remote {
         assert!(key.starts_with("test-server/test/"));
         if key.ends_with(".manifest") {
             assert!(!self.data.borrow().is_empty() && !self.ranges.borrow().is_empty());
-            *self.proof.borrow_mut() = body.to_vec();
+            if self.proof.borrow().is_empty() {
+                *self.proof.borrow_mut() = body.to_vec();
+            } else if !self.lose_proof.get() {
+                return Err(Error::RemoteConflict);
+            }
             if self.lose_proof.get() {
                 return Err(Error::Transport);
             }
         } else {
             assert!(key.ends_with(".blob") && body.len() < (SINGLE as usize));
+            if !self.data.borrow().is_empty() {
+                return Err(Error::RemoteConflict);
+            }
             *self.data.borrow_mut() = body.to_vec();
         }
         Ok(())
@@ -54,6 +63,10 @@ impl Objects for Remote {
     fn complete(&self, _: &str, id: &str, tags: &[String]) -> Result<()> {
         assert_eq!(id, "attempt&1");
         self.merges.set(self.merges.get() + 1);
+        if let Some(failure) = self.reject_merge.take() {
+            self.parts.borrow_mut().remove(&2);
+            return Err(failure);
+        }
         let data = &mut *self.data.borrow_mut();
         assert!(data.is_empty());
         for (n, tag) in tags.iter().enumerate() {
@@ -70,7 +83,7 @@ impl Objects for Remote {
         assert!(key.ends_with(".manifest"));
         let proof = self.proof.borrow();
         if proof.is_empty() {
-            return Err(Error::NotFound);
+            return Err(Error::ObjectMissing);
         }
         if proof.len() > limit {
             return Err(Error::Limit);
@@ -84,7 +97,7 @@ impl Objects for Remote {
         }
         let data = self.data.borrow();
         if data.is_empty() {
-            return Err(Error::NotFound);
+            return Err(Error::ObjectMissing);
         }
         assert_eq!(data.len() as u64, total);
         self.ranges.borrow_mut().push(offset);
@@ -147,6 +160,9 @@ fn multipart_reuses_recorded_parts_and_reconciles_lost_completion_by_independent
     }
     let c = Catalog::open(&config, &key).unwrap();
     remote.absent.set(false);
+    // A committed remote object can outlive the local encrypted payload.
+    // Its authenticated manifest is still required.
+    std::fs::rename(m.batch.blob(&config.state), tmp.0.join("held-blob")).unwrap();
     send(&c, &remote, next(&c)).unwrap();
     assert!(c.pending(None, false).unwrap().is_none());
     assert_eq!(remote.starts.get(), 1);

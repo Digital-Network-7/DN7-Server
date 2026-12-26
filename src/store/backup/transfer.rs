@@ -1,4 +1,6 @@
 //! Remote object workflow.
+mod recovery;
+pub(super) use recovery::permit;
 
 use super::{
     Batch, Error, Inventory, Kind, Manifest, Objects, Result,
@@ -155,20 +157,6 @@ fn unwrap(key: &SecretKey, id: Uuid, n: u16, value: &[u8]) -> Result<String> {
     Ok(text)
 }
 
-fn reset_parts(c: &Catalog<'_>, job: Job) -> Result<()> {
-    let tx = c.db.unchecked_transaction()?;
-    if tx.execute(
-        "UPDATE jobs SET upload=NULL,phase=1 WHERE id=? AND phase=? AND phase IN (2,3)",
-        params![job.batch.id.as_bytes(), job.phase],
-    )? != 1
-    {
-        return Err(Error::Integrity);
-    }
-    tx.execute("DELETE FROM parts WHERE job=?", [job.batch.id.as_bytes()])?;
-    tx.commit()?;
-    Ok(())
-}
-
 /// Only a confirmed upload ID can enter PARTS. Reissuing the same part
 /// number and bytes after losing an acknowledgement is idempotent.
 fn multipart(
@@ -223,13 +211,7 @@ fn multipart(
             let left = len - etags.len() as u64 * PART;
             let mut body = vec![0; left.min(PART) as usize];
             blob.read_exact(&mut body)?;
-            let tag = match retry(|| remote.part(key, &token, n, &body)) {
-                Err(Error::NotFound) => {
-                    reset_parts(c, *job)?;
-                    return Err(Error::Incomplete);
-                }
-                other => other?,
-            };
+            let tag = retry(|| remote.part(key, &token, n, &body))?;
             c.db.execute(
                 "INSERT INTO parts(job,number,etag) VALUES (?,?,?)",
                 params![id.as_bytes(), n, wrap(c.key, id, n, &tag)?],
@@ -259,7 +241,10 @@ pub(super) fn fetch(
     let mut offset = 0;
     while offset < m.stored_bytes {
         let count = PART.min(m.stored_bytes - offset) as usize;
-        let block = retry(|| remote.range(key, offset, count, m.stored_bytes))?;
+        let block = match retry(|| remote.range(key, offset, count, m.stored_bytes)) {
+            Err(Error::ObjectMissing) if offset > 0 => return Err(Error::Incomplete),
+            other => other?,
+        };
         if block.len() != count {
             return Err(Error::Integrity);
         }
@@ -306,48 +291,60 @@ fn upload(
     key: &str,
     m: &Manifest,
 ) -> Result<bool> {
-    let mut checked = false;
+    // Check the object BEFORE touching the local blob. A lost merge reply
+    // and subsequent disk loss can coexist. The sealed local manifest and
+    // the queue digest still have to agree.
+    if job.phase == catalog::COMPLETING {
+        match check_remote(c, remote, key, m) {
+            Ok(()) => return Ok(true),
+            Err(Error::ObjectMissing) => (),
+            Err(e) => return Err(e),
+        }
+    }
     let mut blob = checked_blob(&m.batch.blob(&c.config.state), m)?;
-    if m.stored_bytes < SINGLE {
+    let result = if m.stored_bytes < SINGLE {
         if job.phase != catalog::LOCAL {
             return Err(Error::Integrity);
         }
         let mut buf = vec![0; m.stored_bytes as usize];
         blob.read_exact(&mut buf)?;
-        retry(|| remote.put(key, &buf))?;
+        retry(|| remote.put(key, &buf))
     } else {
-        checked = match job.phase {
-            catalog::COMPLETING => match check_remote(c, remote, key, m) {
-                Ok(()) => true,
-                Err(Error::NotFound) => false,
-                Err(e) => return Err(e),
-            },
-            catalog::LOCAL | catalog::PARTS => false,
-            _ => return Err(Error::Integrity),
-        };
-        if !checked {
-            match multipart(c, remote, key, job, &mut blob, m.stored_bytes) {
-                Ok(()) => (),
-                Err(e @ (Error::Transport | Error::NotFound))
-                    if job.phase == catalog::COMPLETING =>
-                {
-                    match check_remote(c, remote, key, m) {
-                        Ok(()) => checked = true,
-                        Err(Error::NotFound) if e == Error::NotFound => {
-                            reset_parts(c, *job)?;
-                            return Err(Error::Incomplete);
-                        }
-                        Err(Error::NotFound) => return Err(Error::Incomplete),
-                        Err(other) => return Err(other),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+        if !matches!(
+            job.phase,
+            catalog::LOCAL | catalog::PARTS | catalog::COMPLETING
+        ) {
+            return Err(Error::Integrity);
         }
+        multipart(c, remote, key, job, &mut blob, m.stored_bytes)
+    };
+    let error = match result {
+        Ok(()) => return Ok(false),
+        Err(e) => e,
+    };
+    if !matches!(
+        error,
+        Error::RemoteConflict | Error::UploadExpired | Error::InvalidPart
+    ) && !(error == Error::Transport && job.phase == catalog::COMPLETING)
+    {
+        return Err(error);
     }
-    c.mark(job.batch.id, job.phase, catalog::UPLOADED)?;
-    job.phase = catalog::UPLOADED;
-    Ok(checked)
+    match check_remote(c, remote, key, m) {
+        Ok(()) => Ok(true),
+        Err(Error::ObjectMissing) => match error {
+            Error::UploadExpired => {
+                recovery::missing(c, remote, m, *job, recovery::Loss::Upload)?;
+                Err(Error::Incomplete)
+            }
+            Error::InvalidPart if job.phase == catalog::COMPLETING => {
+                recovery::missing(c, remote, m, *job, recovery::Loss::Parts)?;
+                Err(Error::Incomplete)
+            }
+            Error::Transport => Err(Error::Incomplete),
+            other => Err(other),
+        },
+        Err(other) => Err(other),
+    }
 }
 
 pub(super) fn send(c: &Catalog<'_>, remote: &dyn Objects, mut job: Job) -> Result<()> {
@@ -370,15 +367,44 @@ pub(super) fn send(c: &Catalog<'_>, remote: &dyn Objects, mut job: Job) -> Resul
     }
     // A lost completion has already paid for a full independent readback.
     // A persisted UPLOADED marker alone never skips this check.
-    if job.phase == catalog::UPLOADED || !upload(c, remote, &mut job, &blob, &m)? {
-        check_remote(c, remote, &blob, &m)?;
+    let checked = if job.phase == catalog::UPLOADED {
+        false
+    } else {
+        let checked = if recovery::blocked(c, job.batch.id)? {
+            // A late completion can still settle without another write.
+            match check_remote(c, remote, &blob, &m) {
+                Ok(()) => true,
+                Err(Error::ObjectMissing) => return Err(Error::RepairRequired),
+                Err(e) => return Err(e),
+            }
+        } else {
+            upload(c, remote, &mut job, &blob, &m)?
+        };
+        c.mark(job.batch.id, job.phase, catalog::UPLOADED)?;
+        job.phase = catalog::UPLOADED;
+        checked
+    };
+    if !checked {
+        match check_remote(c, remote, &blob, &m) {
+            Err(Error::ObjectMissing) => {
+                recovery::missing(c, remote, &m, job, recovery::Loss::Object)?;
+                return Err(Error::Incomplete);
+            }
+            other => other?,
+        }
     }
+    // If publication later stalls, a subsequent disappearance must be
+    // established afresh. Never combine observations across a verified read.
+    c.db.execute(
+        "UPDATE transfer_recovery SET missing_ms=NULL WHERE job=? AND missing_ms IS NOT NULL",
+        [job.batch.id.as_bytes()],
+    )?;
     let read = || remote.get_small(&proof, envelope::MAX_MANIFEST);
     let published = match retry(read) {
-        Err(Error::NotFound) => {
-            retry(|| remote.put(&proof, &bytes))?;
-            retry(read)?
-        }
+        Err(Error::NotFound | Error::ObjectMissing) => match retry(|| remote.put(&proof, &bytes)) {
+            Ok(()) | Err(Error::RemoteConflict) => retry(read)?,
+            Err(e) => return Err(e),
+        },
         other => other?,
     };
     // Publication is last. A timed-out manifest PUT can be reconciled by

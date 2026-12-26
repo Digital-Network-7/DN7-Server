@@ -19,6 +19,7 @@ pub(super) const COMPLETING: i64 = 3;
 pub(super) const UPLOADED: i64 = 4;
 pub(super) const VERIFIED: i64 = 5;
 const SCHEMA: &str = include_str!("catalog.sql");
+const UPGRADES: &[&str] = &[include_str!("catalog/recovery.sql")];
 const APPLICATION_ID: i64 = 0x444e3742;
 
 pub(super) struct Catalog<'a> {
@@ -102,7 +103,7 @@ fn check_initialization(db: &Connection, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn journal(dir: &Path, key: &SecretKey, marker: &[u8]) -> Result<Connection> {
+fn journal(dir: &Path, key: &SecretKey, marker: &[u8]) -> Result<(Connection, usize)> {
     let path = dir.join("queue.sqlite3");
     if !path.try_exists()? {
         private::check_unbound(dir)?;
@@ -146,15 +147,21 @@ fn journal(dir: &Path, key: &SecretKey, marker: &[u8]) -> Result<Connection> {
     }
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
+    // Only an exact known prefix can advance. A malformed journal never
+    // receives a migration, even if it has the right application ID.
+    let actual = crate::store::catalog(&db).map_err(|_| Error::Schema)?;
+    let mut version = 0;
+    while actual != crate::store::catalog(&expected).map_err(|_| Error::Schema)? {
+        expected.execute_batch(UPGRADES.get(version).ok_or(Error::Schema)?)?;
+        version += 1;
+    }
     if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != APPLICATION_ID
-        || crate::store::catalog(&db).map_err(|_| Error::Schema)?
-            != crate::store::catalog(&expected).map_err(|_| Error::Schema)?
         || db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
     {
         return Err(Error::Schema);
     }
-    Ok(db)
+    Ok((db, version))
 }
 
 impl<'a> Catalog<'a> {
@@ -163,10 +170,13 @@ impl<'a> Catalog<'a> {
         let guard = lock(&config.state)?;
         let marker = serde_json::to_vec(&("dn7-backup-v1", config.environment, config.dataset))
             .map_err(|_| Error::Config)?;
-        let mut db = journal(&config.state, key, &marker)?;
+        let (mut db, version) = journal(&config.state, key, &marker)?;
         let tx = db.transaction()?;
         let established = bound(&tx, key, &marker)?;
         if !established {
+            if version != 0 {
+                return Err(Error::Integrity);
+            }
             check_initialization(&tx, &config.state)?;
             if tx
                 .prepare("SELECT 1 FROM jobs UNION ALL SELECT 1 FROM health LIMIT 1")?
@@ -188,6 +198,9 @@ impl<'a> Catalog<'a> {
             )? != 1
         {
             return Err(Error::Config);
+        }
+        for upgrade in &UPGRADES[version..] {
+            tx.execute_batch(upgrade)?;
         }
         tx.commit()?;
         if established {
@@ -291,6 +304,10 @@ impl<'a> Catalog<'a> {
             return Err(Error::Integrity);
         }
         tx.execute("DELETE FROM parts WHERE job=?", [b.id.as_bytes()])?;
+        tx.execute(
+            "DELETE FROM transfer_recovery WHERE job=?",
+            [b.id.as_bytes()],
+        )?;
         // A crash must not leave a verified queue head reporting its old failure.
         super::worker::health(&tx, super::worker::remote_label(b.kind), now, None)?;
         tx.commit()?;
