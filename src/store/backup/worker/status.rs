@@ -5,57 +5,153 @@ use orion::aead::{self, SecretKey};
 use rusqlite::OpenFlags;
 use std::time::Duration;
 
-fn stream(db: &Connection, cfg: &Config, kind: Kind) -> Result<Value> {
-    let (building, waiting, bytes, last_local, last_verified, pieces, records): (
-        u64,
-        u64,
-        u64,
-        Option<i64>,
-        Option<i64>,
-        u64,
-        u64,
-    ) = db.query_row(
-        "SELECT count(*) FILTER (WHERE phase=0),count(*) FILTER (WHERE phase BETWEEN 1 AND 4),
+#[cfg(test)]
+mod tests;
+
+struct Stream {
+    data: Value,
+    overdue: bool,
+    overdue_remote: bool,
+    attention: bool,
+}
+
+#[derive(serde::Serialize)]
+struct Pending {
+    batch: Batch,
+    phase: &'static str,
+    stored_bytes: u64,
+    records: u64,
+}
+
+fn batch(row: &rusqlite::Row<'_>, cfg: &Config, kind: Kind) -> rusqlite::Result<Batch> {
+    Ok(Batch {
+        id: Uuid::from_bytes(row.get(0)?),
+        dataset: cfg.dataset,
+        environment: cfg.environment,
+        kind,
+        created_ms: row.get(1)?,
+    })
+}
+
+fn pending(db: &Connection, cfg: &Config, kind: Kind, seq: i64) -> Result<Pending> {
+    let (batch, phase, stored_bytes, records) = db.query_row(
+        "SELECT id,created_ms,phase,stored_bytes,records FROM jobs WHERE seq=? AND kind=?",
+        params![seq, kind as i64],
+        |r| Ok((batch(r, cfg, kind)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    Ok(Pending {
+        batch,
+        phase: match phase {
+            catalog::LOCAL => "local",
+            catalog::PARTS => "parts",
+            catalog::COMPLETING => "completing",
+            catalog::UPLOADED => "uploaded",
+            _ => return Err(Error::Integrity),
+        },
+        stored_bytes,
+        records,
+    })
+}
+
+fn stream(
+    db: &Connection,
+    cfg: &Config,
+    kind: Kind,
+    window: Option<i64>,
+    now: Option<i64>,
+) -> Result<Stream> {
+    // Pick the same FIFO head as the sender in the existing aggregate pass.
+    // A wall-clock minimum could describe a completely different job.
+    let (building, waiting, bytes, last_local, last_verified, pieces, records, head) = db
+        .query_row(
+            "SELECT count(*) FILTER (WHERE phase=0),count(*) FILTER (WHERE phase BETWEEN 1 AND 4),
         coalesce(sum(stored_bytes) FILTER (WHERE phase BETWEEN 1 AND 4),0),
         max(created_ms) FILTER (WHERE phase>0),max(verified_ms),
-        count(*) FILTER(WHERE phase=5),coalesce(sum(records) FILTER(WHERE phase=5),0)
+        count(*) FILTER(WHERE phase=5),coalesce(sum(records) FILTER(WHERE phase=5),0),
+        min(seq) FILTER (WHERE phase BETWEEN 1 AND 4)
         FROM jobs WHERE kind=?",
-        [kind as i64],
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        },
-    )?;
+            [kind as i64],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, u64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, u64>(5)?,
+                    r.get::<_, u64>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        )?;
+    let oldest = head.map(|seq| pending(db, cfg, kind, seq)).transpose()?;
+    // Use verified_order backwards and break equal verification times by
+    // sequence. A new local snapshot can be much fresher than this one.
+    let verified_created = last_verified
+        .map(|ms| {
+            db.query_row(
+                "SELECT created_ms FROM jobs WHERE kind=? AND phase=5 AND verified_ms=?
+                 ORDER BY seq DESC LIMIT 1",
+                params![kind as i64, ms],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .transpose()?;
     let mut recent = Vec::new();
-    let mut jobs=db.prepare(
-        "SELECT id,created_ms,stored_bytes,records,verified_ms,phase FROM jobs WHERE kind=? AND phase>0 ORDER BY seq DESC LIMIT 10")?;
+    let mut jobs = db.prepare(
+        "SELECT id,created_ms,stored_bytes,records,verified_ms,phase FROM jobs
+         WHERE kind=? AND phase>0 ORDER BY seq DESC LIMIT 10",
+    )?;
     let mut rows = jobs.query([kind as i64])?;
     while let Some(r) = rows.next()? {
-        let id = Uuid::from_bytes(r.get(0)?);
-        let batch = Batch {
-            id,
-            dataset: cfg.dataset,
-            environment: cfg.environment,
-            kind,
-            created_ms: r.get(1)?,
-        };
+        let batch = batch(r, cfg, kind)?;
         recent.push(json!({
             "batch":batch,"stored_bytes":r.get::<_,u64>(2)?,"records":r.get::<_,u64>(3)?,
             "verified_ms":r.get::<_,Option<i64>>(4)?,"remote_verified":r.get::<_,i64>(5)?==catalog::VERIFIED
         }));
     }
-    Ok(
-        json!({"building":building,"awaiting_remote":waiting,"waiting_bytes":bytes,
-        "last_local_ms":last_local,"last_verified_ms":last_verified,"verified_batches":pieces,
-        "verified_records":records,"recent":recent}),
-    )
+    let remote = cfg.remote().is_ok();
+    let stale = |ms, limit| now.is_none_or(|at| at < ms || at.saturating_sub(ms) > limit);
+    let first = oldest.as_ref().map(|item| item.batch.created_ms);
+    let backlog = waiting > 10;
+    let pending_overdue = remote && first.is_some_and(|ms| stale(ms, DAY));
+    // A drained daily ledger may have no batches at all. Before the first
+    // scheduled run there is no persisted provisioning time to compare.
+    let (observed, limit) = match kind {
+        Kind::Full => (
+            last_local,
+            cfg.full_interval_days.map(|d| (i64::from(d) + 1) * DAY),
+        ),
+        Kind::Metering => (window, cfg.daily_archive.then_some(2 * DAY)),
+    };
+    // Before the first drain a partial export establishes progress, but a
+    // recent piece must never mask a previously missed drain.
+    let overdue = observed
+        .or(last_local)
+        .zip(limit)
+        .is_some_and(|(ms, age)| stale(ms, age));
+    let schedule = match (limit, observed, overdue) {
+        (None, _, _) => "disabled",
+        (_, _, true) => "overdue",
+        (_, None, _) => "unobserved",
+        _ => "current",
+    };
+    let overdue_remote = remote
+        && kind == Kind::Full
+        && verified_created
+            .or(first)
+            .zip(limit)
+            .is_some_and(|(ms, age)| stale(ms, age));
+    Ok(Stream {
+        data: json!({"building":building,"awaiting_remote":waiting,"waiting_bytes":bytes,
+            "last_local_ms":last_local,"last_verified_ms":last_verified,"verified_batches":pieces,
+            "verified_records":records,"recent":recent,"oldest_pending":oldest,
+            "last_verified_created_ms":verified_created,"backlog_over_10":backlog,
+            "pending_overdue":pending_overdue,"schedule_state":schedule}),
+        overdue,
+        overdue_remote,
+        attention: overdue || overdue_remote || pending_overdue || (remote && backlog),
+    })
 }
 
 pub(super) fn report(cfg: &Config, key: &SecretKey) -> Result<Value> {
@@ -140,20 +236,17 @@ pub(super) fn report(cfg: &Config, key: &SecretKey) -> Result<Value> {
     let remaining = private::available(&cfg.state)?;
     let floor = cfg.limits().floor;
     let low = remaining <= floor;
-    let full = stream(&tx, cfg, Kind::Full)?;
-    let metering = stream(&tx, cfg, Kind::Metering)?;
+    let now = super::super::now_ms().ok();
+    let full = stream(&tx, cfg, Kind::Full, window, now)?;
+    let metering = stream(&tx, cfg, Kind::Metering, window, now)?;
     let active = cfg.remote().is_ok();
-    let stale = cfg.full_interval_days.is_some_and(|d| {
-        let limit = DAY * (i64::from(d) + 1);
-        full["last_local_ms"].as_i64().is_none_or(|ms| {
-            super::super::now_ms().map_or(true, |now| now < ms || now - ms > limit)
-        })
-    });
     Ok(
         json!({"dataset":cfg.dataset,"environment":cfg.environment,"remote_enabled":active,"target_bound":target.is_some(),
-        "health":health,"attention":warning || low || stale,"overdue_full":stale,
+        "health":health,"attention":warning || low || full.attention || metering.attention,
+        "overdue_full":full.overdue,"overdue_remote_full":full.overdue_remote,
+        "overdue_metering":metering.overdue,
         "available_bytes":remaining,"reserve_bytes":floor,"disk_low":low,
         "automatic_deletion":false,"last_drained_window_ms":window,
-        "full":full,"metering":metering}),
+        "full":full.data,"metering":metering.data}),
     )
 }
