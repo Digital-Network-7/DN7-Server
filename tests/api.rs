@@ -233,6 +233,42 @@ async fn account_rotation_logout_and_expiry_survive_reopens() {
 }
 
 #[tokio::test]
+async fn inventory_retains_exact_managed_ssh_login_across_revisions() {
+    let dir = Data::new();
+    let app = dir.router();
+    let owner = register(&app, "identity@example.invalid").await;
+    let mut input = identity();
+    input["username"] = json!("漢".repeat(64));
+    let created = json_req(
+        &app,
+        owner.request("POST", "identities"),
+        input.clone(),
+        201,
+    )
+    .await;
+    let path = format!("identities/{}", created.value["id"].as_str().unwrap());
+    assert_eq!(created.value["username"], input["username"]);
+    for name in [
+        "𠮷".repeat(65),
+        " x".into(),
+        "x\u{2068}".into(),
+        "x\u{85}".into(),
+    ] {
+        input["username"] = json!(name);
+        json_req(&app, owner.change("PUT", &path, 1), input.clone(), 400)
+            .await
+            .error("invalid_input");
+    }
+    input["username"] = json!("𠮷".repeat(64));
+    let edited = json_req(&app, owner.change("PUT", &path, 1), input.clone(), 200).await;
+    assert_eq!(edited.value["username"], input["username"]);
+    drop(app);
+    let read = empty(&dir.router(), owner.request("GET", &path), 200).await;
+    assert_eq!(read.headers[header::ETAG], "\"2\"");
+    assert_eq!(read.value["username"], input["username"]);
+}
+
+#[tokio::test]
 async fn owners_are_isolated_in_queries_and_relations() {
     let dir = Data::new();
     let app = dir.router();

@@ -198,12 +198,11 @@ impl Entry for Identity {
 
     fn normalize(mut self) -> Result<Self> {
         self.name = label(&self.name, 1, 80)?;
-        if self.username.chars().any(char::is_whitespace)
+        if !dn7_policy::ssh::valid_username(&self.username)
             || !matches!(self.kind.as_str(), "password" | "private_key")
         {
             return Err(Error::InvalidInput);
         }
-        self.username = label(&self.username, 1, 64)?;
         Ok(self)
     }
 

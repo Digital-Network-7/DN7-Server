@@ -51,6 +51,10 @@ sh scripts/core.sh check
 cp Cargo.toml initial.toml
 sed '/^dn7-policy =/s/DN7-Core-[a-f0-9]*/DN7-Core-000000000001/' initial.toml >Cargo.toml
 reject check 'dn7-policy path'
+for feature in 's/, "accept"//' 's/"identity", //'; do
+    sed "/^dn7-policy =/$feature" initial.toml >Cargo.toml
+    reject check 'dn7-policy path'
+done
 cp initial.toml Cargo.toml
 mv core.lock missing
 reject check core.lock
