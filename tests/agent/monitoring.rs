@@ -140,6 +140,19 @@ async fn monitoring_requires_both_consents_valid_revision_and_current_ownership(
     .value;
     assert_eq!(off["revision"], 3);
     assert_eq!(off["policy"]["enabled"], false);
+    json_req(
+        &rig.app,
+        rig.owner.change("PUT", &url, 3),
+        policy(false),
+        200,
+    )
+    .await;
+    let mut altered = policy(false);
+    altered["cpu_percent"] = json!(42);
+    json_req(&rig.app, rig.owner.change("PUT", &url, 3), altered, 409).await;
+    let saved = get(&rig, &url).await;
+    assert_eq!(saved["revision"], 3);
+    assert_eq!(saved["policy"]["cpu_percent"], 75);
 }
 
 #[tokio::test]

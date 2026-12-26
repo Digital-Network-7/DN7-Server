@@ -118,11 +118,13 @@ fn configure(
         return Err(Error::BrowserClockBehind);
     }
     let prior = existing.is_some_and(|s| s.policy.enabled);
-    if existing.is_some_and(|s| s.policy == policy) {
+    if existing.map(|s| s.policy).unwrap_or_default() == policy {
         return Ok(());
     }
     if !prior && !policy.enabled {
-        return Ok(());
+        // Repeating the same stop is idempotent. A different threshold
+        // needs an explicit enable or an edit on an active monitor.
+        return Err(Error::OperationConflict);
     }
     let due = policy.enabled.then_some(now + GRACE);
     let count = tx.execute(

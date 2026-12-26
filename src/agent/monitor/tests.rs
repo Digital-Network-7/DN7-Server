@@ -399,3 +399,30 @@ fn episode_cursors_are_installation_local_and_are_not_reused_after_pruning() {
         json!([])
     );
 }
+
+#[test]
+fn stopped_policy_rejects_silent_threshold_changes_but_repeated_stop_is_safe() {
+    let mut db = database();
+    let tx = db.transaction().unwrap();
+    let stopped = Policy::default();
+    configure(&tx, ID, 1, stopped, NOW).unwrap();
+    assert!(settings(&tx, ID).unwrap().is_none());
+    let changed = Policy {
+        cpu_percent: 60,
+        ..stopped
+    };
+    assert!(matches!(
+        configure(&tx, ID, 1, changed, NOW),
+        Err(Error::OperationConflict)
+    ));
+    configure(&tx, ID, 1, policy(), NOW).unwrap();
+    configure(&tx, ID, 2, stopped, NOW + 1).unwrap();
+    configure(&tx, ID, 3, stopped, NOW + 2).unwrap();
+    assert!(matches!(
+        configure(&tx, ID, 3, changed, NOW + 2),
+        Err(Error::OperationConflict)
+    ));
+    let current = settings(&tx, ID).unwrap().unwrap();
+    assert!(current.policy == stopped);
+    assert_eq!(current.revision, 3);
+}
