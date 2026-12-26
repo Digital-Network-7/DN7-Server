@@ -14,8 +14,10 @@ CREDIT = 1 << 30
 TICK = 15
 LEASE = 60
 YEAR = 365 * 86400
+GROUP = 64
 TABLES = ("traffic_receipts", "traffic_renewals", "traffic_tasks",
-          "traffic_allocations", "traffic_periods")
+          "traffic_allocations", "traffic_periods", "meter_archive_events",
+          "meter_daily", "meter_generations", "meter_settlements")
 
 
 def require(ok, reason):
@@ -47,7 +49,8 @@ def initialize(db, sql):
     db.executescript(sql)
     require(db.execute("PRAGMA page_size").fetchone() == (4096,), "unsupported page size")
     guards = {"meter_receipts_no_update", "meter_receipts_no_delete", "meter_task_binding",
-              "meter_task_withdrawal", "meter_mode_guard"}
+              "meter_task_withdrawal", "meter_mode_guard", "meter_generation_no_reuse",
+              "meter_renewals_no_delete", "meter_renewals_no_update", "meter_group_append_only"}
     require(guards <= {name for name, in db.execute("SELECT name FROM sqlite_schema "
                                                     "WHERE type='trigger'")}, "check protections")
     db.execute("SELECT 1 FROM dbstat LIMIT 1").fetchone()
@@ -82,6 +85,40 @@ def renewal_expiries(elapsed_s, cap_s):
         end = grant
 
 
+def index_groups(db, tasks, scopes, rounds, base, renewals):
+    # Exercise the growth of interleaved UUID blobs. Pre-sizing every group
+    # would hide page splits. Use the same deterministic keys as the raw rows.
+    receipt = [None] * tasks
+    renewal = [None] * len(scopes)
+    for seq in range(1, rounds + 1):
+        raw = seq.to_bytes(8, "big")
+        for i in range(tasks):
+            if (seq - 1) % GROUP == 0:
+                receipt[i] = db.execute(
+                    "INSERT INTO meter_archive_events(kind,utc_day,task,first_sequence,"
+                    "last_sequence,records) VALUES('receipt',?,?,?,?,1)",
+                    (PERIOD, base + i + 1, raw, raw)).lastrowid
+            else:
+                db.execute("UPDATE meter_archive_events SET last_sequence=?,records=records+1 "
+                           "WHERE event_id=?", (raw, receipt[i]))
+        if seq % 2 or seq // 2 > renewals:
+            continue
+        n = seq // 2
+        for i, scope in enumerate(scopes):
+            key = uuid.UUID(uid(f"request-{n}-{i}")).bytes
+            if (n - 1) % GROUP == 0:
+                renewal[i] = db.execute(
+                    "INSERT INTO meter_archive_events(kind,utc_day,allocation_id,request_ids,"
+                    "records) VALUES('renewal',?,?,?,1)",
+                    (PERIOD, scope["allocation_id"], key)).lastrowid
+            else:
+                db.execute("UPDATE meter_archive_events SET request_ids=CAST(request_ids||? AS BLOB),"
+                           "records=records+1 WHERE event_id=?", (key, renewal[i]))
+    count = db.execute("SELECT sum(records) FROM meter_archive_events").fetchone()[0]
+    require(count == tasks * rounds + len(scopes) * renewals, "archive group coverage")
+    return tasks * ((rounds + GROUP - 1) // GROUP) + len(scopes) * ((renewals + GROUP - 1) // GROUP)
+
+
 def populate(db, tasks, per_share, rounds, step, base, closed):
     # Synthetic end states. The samples do not run the Rust authorization code.
     shares = tasks // per_share
@@ -101,6 +138,9 @@ def populate(db, tasks, per_share, rounds, step, base, closed):
                      instance_id=uid("instance"), control_id=uid(f"control-{i // 128}"),
                      period=str(PERIOD))
         scopes.append(scope)
+        if i % 128 == 0:
+            db.execute("INSERT INTO meter_generations(control_id,relay_id,instance_id,closed) "
+                       "VALUES(?,?,?,0)", (scope["control_id"], scope["relay_id"], scope["instance_id"]))
         grant = dict(scope=scope, budget_ref=f"sample-{i}", plan_revision="1", priority=3,
                      bps=5_000_000, burst_bytes="156250", high_bytes=str(CREDIT),
                      issued_at=timestamp(latest), expires_at=timestamp(latest + LEASE),
@@ -112,11 +152,14 @@ def populate(db, tasks, per_share, rounds, step, base, closed):
         db.execute("INSERT INTO accounts(id,email,password_hash,created_at) VALUES(?,?,?,?)",
                    (owner, f"s{i}@example.invalid", "synthetic", PERIOD))
         db.execute("INSERT INTO traffic_periods VALUES(?,?,?)", (owner, PERIOD, month))
+        db.execute("INSERT INTO meter_daily VALUES(?,?,?,?)", (owner, PERIOD, PERIOD, encode(known)))
         db.execute("INSERT INTO traffic_allocations(allocation_id,owner_id,period,control_id,"
                    "phase,permission,totals,expires_ms,rate_until_ms,receipt) VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (scope["allocation_id"], owner, PERIOD, scope["control_id"],
                     "settled" if closed else "active", encode(grant), totals, expires_ms,
                     (PERIOD + 5) * 1000 + 250 if closed else expires_ms + 250, receipt))
+        if closed:
+            db.execute("INSERT INTO meter_settlements VALUES(?,?,0)", (scope["allocation_id"], PERIOD + 5))
     keys = [dict(scope=scopes[i // per_share], kind="terminal", task_id=uid(f"task-{i}"))
             for i in range(tasks)]
 
@@ -138,8 +181,10 @@ def populate(db, tasks, per_share, rounds, step, base, closed):
                    ((scope["control_id"], uid(f"request-{seq}-{i}"), scope["allocation_id"],
                      int((PERIOD + end) * 1000))
                     for seq, end in enumerate(expiries, 1) for i, scope in enumerate(scopes)))
+    groups = index_groups(db, tasks, scopes, rounds, base, len(expiries))
     db.commit()
-    return (tasks * rounds, shares * len(expiries), tasks, shares, shares)
+    return (tasks * rounds, shares * len(expiries), tasks, shares, shares,
+            groups, shares, (shares + 127) // 128, shares if closed else 0)
 
 
 def measure(sql, label, per_share=1, step=1024, base=0, closed=False):
@@ -153,7 +198,8 @@ def measure(sql, label, per_share=1, step=1024, base=0, closed=False):
         groups = db.execute("SELECT s.tbl_name, sum(d.pgsize), "
                             "sum(CASE WHEN s.type='index' THEN d.pgsize ELSE 0 END) "
                             "FROM sqlite_schema s JOIN dbstat d ON d.name=s.name "
-                            "WHERE s.tbl_name GLOB 'traffic_*' GROUP BY s.tbl_name")
+                            "WHERE s.tbl_name GLOB 'traffic_*' OR s.tbl_name GLOB 'meter_*' "
+                            "GROUP BY s.tbl_name")
         sizes = {table: (size, indexes) for table, size, indexes in groups}
         print(f"\n{label:18s}  table                      rows      tree B     index B    B/row")
         rates = []
@@ -163,7 +209,9 @@ def measure(sql, label, per_share=1, step=1024, base=0, closed=False):
             rates.append(size / count if count else 0)
             print(f"{'':18s}  {table:21s} {count:9d} {size - indexes:11d} {indexes:11d}"
                   f" {rates[-1]:8.2f}" if count else f"{'':18s}  {table:21s} {0:9d}  (empty)")
-        return rates
+        # Mixed group sizes differ by task sharing. Keep both event types
+        # together and normalize over all task reports in this scenario.
+        return rates + [sizes["meter_archive_events"][0] / (tasks * rounds)]
 
 
 def main():
@@ -177,9 +225,9 @@ def main():
     shared = measure(sql, "eight-per-share", per_share=8)
     late = measure(sql, "large-task-id", base=100_000_000)
     short = measure(sql, "settled-5s", closed=True)
-    require(live[:2] == idle[:2], "check the effect of zero-byte reports")
-    print("\nSteady-state detail only | 365 days | decimal GB | zero RPC latency")
-    print("scenario               tasks shares  receipts  renewals      sum   72h generated")
+    require(live[:2] == idle[:2] and live[-1] == idle[-1], "check zero-byte report costs")
+    print("\nSteady-state detail and group indexes | 365 days | decimal GB | zero RPC latency")
+    print("scenario               tasks shares  receipts  renewals   groups      sum   72h generated")
     for label, tasks, shares, rates in (
             ("no tasks", 0, 0, live), ("one role", 128, 128, live),
             ("two roles", 256, 256, live), ("two roles shared", 256, 32, shared),
@@ -187,11 +235,13 @@ def main():
             ("scale shared", 1000, 125, shared), ("scale large task id", 1000, 1000, late)):
         receipts = tasks * YEAR / TICK * rates[0] / 1e9
         renewals = shares * YEAR / (LEASE / 2) * rates[1] / 1e9
-        total = receipts + renewals
+        groups = tasks * YEAR / TICK * rates[-1] / 1e9
+        total = receipts + renewals + groups
         print(f"{label:22s} {tasks:5d} {shares:6d} {receipts:9.2f} {renewals:9.2f}"
-              f" {total:8.2f} {total * 3 / 365:15.3f}")
-    print(f"10,000 short one-task shares/day, excluding periods: "
-          f"{sum(short[:4]) * 10_000 * 365 / 1e9:.2f} GB/year")
+              f" {groups:8.2f} {total:8.2f} {total * 3 / 365:15.3f}")
+    short_bytes = sum(short[:4]) + short[-1] + short[TABLES.index("meter_settlements")]
+    print(f"10,000 short one-task shares/day, excluding controls, days and periods: "
+          f"{short_bytes * 10_000 * 365 / 1e9:.2f} GB/year")
 
 
 if __name__ == "__main__":
