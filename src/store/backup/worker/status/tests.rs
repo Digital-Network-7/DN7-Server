@@ -214,3 +214,34 @@ fn a_first_upload_has_grace_and_only_verified_batches_count_after_readback() {
     assert_eq!(finished.data["verified_records"], 7);
     assert!(!finished.attention);
 }
+
+#[test]
+fn blocked_head_needs_attention_even_if_worker_stops_before_reporting_failure() {
+    let tmp = Temp::new();
+    let cfg = queue(&tmp);
+    let key = SecretKey::generate().unwrap();
+    let c = Catalog::open(&cfg, &key).unwrap();
+    let batch = insert(&c, Kind::Full, now_ms().unwrap(), catalog::COMPLETING, None);
+    c.db.execute(
+        "INSERT INTO transfer_recovery(job,retries,blocked) VALUES(?,1,1)",
+        [batch.id.as_bytes()],
+    )
+    .unwrap();
+    let result = report(&cfg, &key).unwrap();
+    let head = &result["full"]["oldest_pending"];
+    assert_eq!(head["batch"], json!(batch));
+    assert_eq!(head["repair_blocked"], true);
+    assert_eq!(head["repair_attempts"], 1);
+    assert_eq!(result["attention"], true);
+    c.db.execute_batch("DROP TABLE transfer_recovery").unwrap();
+    let old = report(&cfg, &key).unwrap();
+    assert_eq!(old["full"]["oldest_pending"]["repair_attempts"], 0);
+    assert_eq!(old["attention"], false);
+    assert!(
+        !c.db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name='transfer_recovery'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}

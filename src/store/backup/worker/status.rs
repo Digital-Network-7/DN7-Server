@@ -21,6 +21,9 @@ struct Pending {
     phase: &'static str,
     stored_bytes: u64,
     records: u64,
+    repair_attempts: u64,
+    repair_blocked: bool,
+    first_missing_ms: Option<i64>,
 }
 
 fn batch(row: &rusqlite::Row<'_>, cfg: &Config, kind: Kind) -> rusqlite::Result<Batch> {
@@ -39,7 +42,27 @@ fn pending(db: &Connection, cfg: &Config, kind: Kind, seq: i64) -> Result<Pendin
         params![seq, kind as i64],
         |r| Ok((batch(r, cfg, kind)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
+    // Status is read-only, including before the first writer has upgraded
+    // an existing queue. Reporting a durable block does not depend on a
+    // separate health update making it to disk.
+    let state = if db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='transfer_recovery'")?
+        .exists([])?
+    {
+        db.query_row(
+            "SELECT retries,blocked,missing_ms FROM transfer_recovery WHERE job=?",
+            [batch.id.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let (repair_attempts, repair_blocked, first_missing_ms) = state.unwrap_or((0, false, None));
     Ok(Pending {
+        repair_attempts,
+        repair_blocked,
+        first_missing_ms,
         batch,
         phase: match phase {
             catalog::LOCAL => "local",
@@ -113,6 +136,7 @@ fn stream(
     let remote = cfg.remote().is_ok();
     let stale = |ms, limit| now.is_none_or(|at| at < ms || at.saturating_sub(ms) > limit);
     let first = oldest.as_ref().map(|item| item.batch.created_ms);
+    let blocked = oldest.as_ref().is_some_and(|h| h.repair_blocked);
     let backlog = waiting > 10;
     let pending_overdue = remote && first.is_some_and(|ms| stale(ms, DAY));
     // A drained daily ledger may have no batches at all. Before the first
@@ -150,7 +174,7 @@ fn stream(
             "pending_overdue":pending_overdue,"schedule_state":schedule}),
         overdue,
         overdue_remote,
-        attention: overdue || overdue_remote || pending_overdue || (remote && backlog),
+        attention: overdue || overdue_remote || pending_overdue || (remote && (backlog || blocked)),
     })
 }
 
