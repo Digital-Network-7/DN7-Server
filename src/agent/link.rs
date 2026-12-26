@@ -16,6 +16,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::oneshot::error::TryRecvError,
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -168,10 +169,30 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
                     }
                     Ok((reply, recorder))
                 });
-                let (body, next) = crate::transport::while_valid(validity, request)
+                let result = crate::transport::while_valid(validity, request)
                     .await
-                    .ok_or("control expired")?
-                    .map_err(|_| "owner unavailable")?;
+                    .ok_or("control expired")?;
+                // An owner revocation or replacement may have committed ahead
+                // of this heartbeat in the writer queue. The client stops on
+                // denial, so deliver the committed event first on this link.
+                match event.try_recv() {
+                    Ok(Body::Revoked(id)) if id == control => {
+                        let notice = Message {
+                            request_id: None,
+                            body: Body::Revoked(id),
+                        };
+                        crate::transport::while_valid(validity, send(&mut socket, notice))
+                            .await
+                            .ok_or("control expired")??;
+                        break;
+                    }
+                    Ok(_) => return Err("unexpected control event".into()),
+                    // A new connection or storage failure can close the
+                    // sender without permanently retiring this installation.
+                    Err(TryRecvError::Closed) => break,
+                    Err(TryRecvError::Empty) => {}
+                }
+                let (body, next) = result.map_err(|_| "owner unavailable")?;
                 recorder = next;
                 send(
                     &mut socket,

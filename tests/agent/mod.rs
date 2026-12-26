@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 
 mod directory;
 mod monitoring;
+mod revocation;
 mod routes;
 
 const ENROLL: &str = "/agent/v1/enrollment";
