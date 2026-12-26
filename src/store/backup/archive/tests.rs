@@ -4,6 +4,8 @@ use crate::store::{self, APPLICATION_ID, MIGRATION_LOG};
 use orion::aead::SecretKey;
 use rusqlite::params;
 
+mod seals;
+
 const CONTROL: &str = "35373972-9a30-4317-8aac-068a9dac12e3";
 const ALLOC: &str = "21dd1dfc-f460-4b4f-a8ff-6596edba1da0";
 const OWNER: &str = "318c17f3-d60b-4519-baae-3c3163464182";
@@ -63,13 +65,13 @@ fn batch(c: &Catalog<'_>) -> Batch {
         kind: Kind::Metering,
     }
 }
-fn prior_schema(tmp: &Temp) -> (std::path::PathBuf, Connection) {
+fn database_at(tmp: &Temp, version: usize) -> (std::path::PathBuf, Connection) {
     let dir = tmp.child("data");
     let db = store::connect(&dir).unwrap();
     db.pragma_update(None, "application_id", APPLICATION_ID)
         .unwrap();
     db.execute_batch(MIGRATION_LOG).unwrap();
-    for (i, sql) in MIGRATIONS[..27].iter().enumerate() {
+    for (i, sql) in MIGRATIONS[..version].iter().enumerate() {
         db.execute_batch(sql).unwrap();
         db.execute(
             "INSERT INTO schema_migrations VALUES(?,?)",
@@ -77,6 +79,10 @@ fn prior_schema(tmp: &Temp) -> (std::path::PathBuf, Connection) {
         )
         .unwrap();
     }
+    (dir, db)
+}
+fn prior_schema(tmp: &Temp) -> (std::path::PathBuf, Connection) {
+    let (dir, db) = database_at(tmp, 27);
     seed(&db, true);
     (dir, db)
 }
@@ -219,8 +225,11 @@ fn concurrent_writer_cannot_extend_an_export_or_advance_a_failed_batch() {
     .unwrap()
     .unwrap();
     assert_eq!(inv.records, 68);
+    assert_eq!(inv.range.unwrap().seal.unwrap().through_event, 68);
     transfer::stage(&c, job, file, inv).unwrap();
-    assert_eq!(capture(&c, batch(&c)).unwrap().unwrap().1.records, 1);
+    let next = capture(&c, batch(&c)).unwrap().unwrap().1;
+    assert_eq!(next.records, 1);
+    assert_eq!(next.range.unwrap().seal.unwrap().through_event, 69);
 }
 #[test]
 fn a_corrupt_group_or_missing_receipt_never_advances_the_cursor() {

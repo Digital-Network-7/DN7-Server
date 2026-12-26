@@ -31,6 +31,36 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RECORDS: u64 = 1_000_000;
 const MAX_RUN: Duration = Duration::from_secs(90);
 const DAY: i64 = 86400;
+const SEAL_SCHEMA: usize = 31;
+
+// A later event can be identical in two restores even while an earlier
+// group was still growing. Bind the first seal that froze the whole prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Seal {
+    through_event: i64,
+    id: Uuid,
+}
+
+impl Seal {
+    fn covering(db: &Connection, event: i64, upper: i64) -> Result<Self> {
+        let seal = db
+            .prepare_cached(
+                "SELECT through_event,seal_id FROM meter_archive_seals
+                 WHERE through_event>=? AND through_event<=? ORDER BY through_event LIMIT 1",
+            )?
+            .query_row([event, upper], |r| {
+                Ok(Self {
+                    through_event: r.get(0)?,
+                    id: Uuid::from_bytes(r.get(1)?),
+                })
+            })
+            .optional()?
+            .ok_or(Error::Integrity)?;
+        require(event > 0 && !seal.id.is_nil())?;
+        Ok(seal)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,9 +79,27 @@ pub(super) struct Range {
     to: Cursor,
     previous: Option<[u8; 32]>,
     last_frame: [u8; 32],
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dn7_protocol::strict::optional_object"
+    )]
+    seal: Option<Seal>,
     receipts: u64,
     renewals: u64,
     undated: u64,
+}
+
+impl Range {
+    fn validate_seal(self, schema: usize) -> Result<()> {
+        match self.to {
+            Cursor::Events(n) if schema >= SEAL_SCHEMA => require(
+                self.seal
+                    .is_some_and(|s| s.through_event >= n && !s.id.is_nil()),
+            ),
+            _ => require(self.seal.is_none()),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,7 +190,11 @@ fn previous(c: &Catalog<'_>) -> Result<Option<Manifest>> {
         created_ms,
     };
     let (m, _) = c.proof(batch)?;
-    require(m.stored_sha256 == sha && m.inventory.range.is_some())?;
+    require(m.stored_sha256 == sha)?;
+    m.inventory
+        .range
+        .ok_or(Error::Integrity)?
+        .validate_seal(m.inventory.schema)?;
     Ok(Some(m))
 }
 
@@ -163,8 +215,9 @@ pub(super) fn check_predecessor(c: &Catalog<'_>, m: &Manifest) -> Result<()> {
 
 impl Header {
     fn inventory(self) -> Result<Inventory> {
+        let format = if self.schema >= SEAL_SCHEMA { 2 } else { 1 };
         require(
-            self.format == 1
+            self.format == format
                 && (28..=MIGRATIONS.len()).contains(&self.schema)
                 && self.batch.kind == Kind::Metering
                 && self.legacy_task >= 0
@@ -188,6 +241,7 @@ impl Header {
                 to: self.from,
                 previous: self.previous,
                 last_frame: [0; 32],
+                seal: None,
                 receipts: 0,
                 renewals: 0,
                 undated: 0,
@@ -320,6 +374,12 @@ pub(super) fn verify(path: &Path, m: &Manifest) -> Result<Inventory> {
     while let Some((frame, bytes)) = line::<_, Frame>(&mut reader)? {
         advance(&mut inv, &frame, &bytes)?;
     }
+    // Seal identities are authenticated source metadata in the manifest.
+    // A standalone restore has no source to consult and must still verify
+    // every frame and the exact cursor before accepting that metadata.
+    let span = inv.range.as_mut().ok_or(Error::Integrity)?;
+    span.seal = m.inventory.range.ok_or(Error::Integrity)?.seal;
+    span.validate_seal(inv.schema)?;
     require(inv.records > 0 && inv == m.inventory)?;
     Ok(inv)
 }
@@ -358,7 +418,10 @@ fn export(
             require(s.task == last.legacy_task && s.control == last.legacy_control)?;
             if let Cursor::Events(n) = last.to {
                 require(n <= s.sealed)?;
-                // Never skip ahead on a divergent restore under the same dataset.
+                // V1 data is still recoverable. An unbound event cursor may
+                // not be silently adopted by the first post-upgrade seal.
+                let expected = last.seal.ok_or(Error::Schema)?;
+                require(expected == Seal::covering(&tx, n, s.sealed)?)?;
                 require(
                     last.last_frame == digest(&SHA256, &encode(&read::event(&tx, n)?)?).as_ref(),
                 )?;
@@ -368,7 +431,7 @@ fn export(
         s
     };
     let head = Header {
-        format: 1,
+        format: 2,
         schema: MIGRATIONS.len(),
         batch,
         legacy_task: source.task,
@@ -427,6 +490,13 @@ fn export(
     }
     if inv.records == 0 {
         return Ok(None);
+    }
+    if let Cursor::Events(n) = cursor {
+        let tx = db.transaction()?;
+        source.accepts(Source::observe(&tx)?)?;
+        let seal = Seal::covering(&tx, n, source.sealed)?;
+        inv.range.as_mut().ok_or(Error::Integrity)?.seal = Some(seal);
+        tx.commit()?;
     }
     out.flush()?;
     drop(out);

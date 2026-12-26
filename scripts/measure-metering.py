@@ -50,7 +50,8 @@ def initialize(db, sql):
     require(db.execute("PRAGMA page_size").fetchone() == (4096,), "unsupported page size")
     guards = {"meter_receipts_no_update", "meter_receipts_no_delete", "meter_task_binding",
               "meter_task_withdrawal", "meter_mode_guard", "meter_generation_no_reuse",
-              "meter_renewals_no_delete", "meter_renewals_no_update", "meter_group_append_only"}
+              "meter_renewals_no_delete", "meter_renewals_no_update", "meter_group_append_only",
+              "meter_seal_prefix", "meter_seal_append", "meter_seal_no_update", "meter_seal_no_delete"}
     require(guards <= {name for name, in db.execute("SELECT name FROM sqlite_schema "
                                                     "WHERE type='trigger'")}, "check protections")
     db.execute("SELECT 1 FROM dbstat LIMIT 1").fetchone()
@@ -187,6 +188,21 @@ def populate(db, tasks, per_share, rounds, step, base, closed):
             groups, shares, (shares + 127) // 128, shares if closed else 0)
 
 
+def measure_seals(db, tasks):
+    # Reuse the short-task groups. Advance the prefix once per group to
+    # isolate seal storage from the per-task and per-receipt measurements.
+    prior = 0
+    for count in (1, 365, tasks):
+        db.executemany("UPDATE meter_archive_source SET sealed_through=? WHERE singleton=1",
+                       ((end,) for end in range(prior + 1, count + 1)))
+        require(db.execute("SELECT count(*) FROM meter_archive_seals").fetchone() == (count,),
+                "one identity per non-empty seal")
+        size = db.execute("SELECT sum(pgsize) FROM dbstat "
+                          "WHERE name='meter_archive_seals'").fetchone()[0]
+        print(f"seal identities {count:5d} | {size:8d} B total")
+        prior = count
+
+
 def measure(sql, label, per_share=1, step=1024, base=0, closed=False):
     # Short tasks end at five seconds with only a final report and no renewal.
     tasks, rounds = (4096, 1) if closed else (128, 1024)
@@ -209,6 +225,8 @@ def measure(sql, label, per_share=1, step=1024, base=0, closed=False):
             rates.append(size / count if count else 0)
             print(f"{'':18s}  {table:21s} {count:9d} {size - indexes:11d} {indexes:11d}"
                   f" {rates[-1]:8.2f}" if count else f"{'':18s}  {table:21s} {0:9d}  (empty)")
+        if closed:
+            measure_seals(db, tasks)
         # Mixed group sizes differ by task sharing. Keep both event types
         # together and normalize over all task reports in this scenario.
         return rates + [sizes["meter_archive_events"][0] / (tasks * rounds)]

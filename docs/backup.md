@@ -70,6 +70,14 @@ Watch `attention`, `health`, `disk_low`, `overdue_full`, per-stream `awaiting_re
 
 Sizes use MiB. The example caps one plaintext backup at 8192, reserves 1024 of free space and stops a read if the WAL grows by more than 256. Allow space for the active database, WAL, plaintext staging, encrypted artifacts, readback and backlog. The worker uses the [SQLite online backup API](https://www.sqlite.org/backup.html) in roughly 1 MiB steps with yields and a ten-minute read limit. Each incremental batch is capped at 256 MiB, one million records and a 90-second capture window. Each read burst covers at most 64 groups. Timeout or failed validation preserves the original data and the last committed cursor.
 
+## Resuming after a database upgrade or restore
+
+Upgrade Server and the worker together. [Schema 31](../migrations/0031_metering_seals.sql) assigns a random identity whenever the writer seals additional metering groups. An older snapshot can contain the same last event but lack updates to earlier open groups. A matching dataset and last event alone cannot establish a common history.
+
+New metering JSONL headers use format 2. For batches ending at an event, the authenticated manifest records the first seal covering that event in `inventory.range.seal`, including its `through_event` and `id`. Multiple batches can share one seal. Before extending the archive, the worker checks that identity in the source and verifies the last frame. A mismatch stops incremental capture with `integrity`. Keep both histories isolated and reconcile the missing records. A seal proves neither settlement nor eligibility for deletion.
+
+The encrypted container and queue schema remain unchanged. Keep the original queue, keys and destination for status checks, uploads of existing artifacts and recovery. The worker can still restore format 1 archives from schemas 28–30. If the last archived cursor already reached events without a seal, further incremental capture returns `schema`. Start a separate queue in an empty private directory with a new remote prefix and export from the beginning. Reconcile overlapping evidence before using it. An upgrade cannot retroactively establish which database branch produced an old batch.
+
 ## Verification and recovery
 
 Objects use `PREFIX/ENVIRONMENT/DATASET/UTC-DATE/KIND/CREATED_MS-UUID` with `.blob` and `.manifest` suffixes. Retain batch identifiers separately from the source system. The UTC date is the batch creation date. A batch can contain earlier days and undated evidence.

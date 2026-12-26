@@ -8,7 +8,7 @@
 
 Run `python3 -B scripts/measure-metering.py` from DN7-Server with Python 3.9+ and SQLite supporting STRICT, JSON, dbstat and the existing constraints under `trusted_schema=OFF`. The script applies migrations listed in `src/store.rs` in order. It creates and closes one synthetic in-memory database at a time, capped at 16,384 pages. It checks row counts, foreign keys, integrity, guard trigger names and renewal timing. It opens no business database, reads no credentials and makes no network requests.
 
-The reference run used Python 3.9.6, SQLite 3.51.0, 4 KiB pages and migrations 0001 through 0030. Each long-running sample interleaves 128 terminal tasks over 1,024 rounds. dbstat measures all table and index pages for 131,072 receipts, up to 65,536 renewals and their local event groups. The groups column includes both indexes. Totals use unrounded values, decimal GB and 365 days.
+The reference run used Python 3.9.6, SQLite 3.51.0, 4 KiB pages and migrations 0001 through 0031. Each long-running sample interleaves 128 terminal tasks over 1,024 rounds. dbstat measures all table and index pages for 131,072 receipts, up to 65,536 renewals and their local event groups. The groups column includes both indexes. Totals use unrounded values, decimal GB and 365 days.
 
 | Scenario | Open tasks | Renewing shares | Receipt GB/year | Renewal GB/year | Groups GB/year | Total GB/year | GB written in 72 hours |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -53,6 +53,10 @@ The 16-byte `source_id` in `meter_archive_source` identifies a database and cont
 - Read legacy receipts by `(task,sequence)` up to `legacy_task`. Scan old controls by `meter_generations.generation` up to `legacy_control`, then page by each control's `request_id`. Upgrade seeks distinct renewal key prefixes to preserve even a control missing from its allocation. Reject mismatched allocations, controls or keys and retain the original evidence. Both legacy streams have unknown dates.
 - Read new groups from `meter_archive_events` by increasing `event_id` up to `sealed_through`. Each group covers at most 64 records. Find a task's receipts by inclusive eight-byte big-endian sequence bounds and actual count. Allow gaps and read each original 32-byte digest. Only the task holds its last report. Each share's renewal group appends 16-byte request UUIDs in admission order. Look up the original control and request key to retrieve its expiry cap. Retries add no records. A first successful renewal counts even if expiry did not advance.
 - The controller seals the prefix at a trusted UTC day change, on recovery or after 24 monotonic hours. Maintenance runs even with no live connection. Unsettled evidence is included. A consistent full snapshot covers the open tail. Verify endpoints, counts, control and share before advancing. Resume an interrupted group at the same group and position. Neither a global maximum task sequence nor random UUID order tracks new admissions.
+
+[Migration 0031](../migrations/0031_metering_seals.sql) creates an immutable row in `meter_archive_seals` in the same transaction as each advance of `sealed_through`. An upgrade assigns one fresh identity to any already sealed prefix and leaves open groups untouched. A rollback undoes both changes. The worker uses the primary key to locate the first seal covering the last archived event, including batches split inside a single seal. See [archive compatibility](backup.md#resuming-after-a-database-upgrade-or-restore) before reusing an old queue. Earlier Server builds reject schema 31.
+
+The capacity script separately advances the boundary once per short-task group. With event IDs starting at 1, the seal table took 4, 16 and 112 KiB for 1, 365 and 4,096 seals. These totals are separate from the table above. Larger IDs and page fill can change them. The number of seals depends on nonempty closures, including recovery after interruptions.
 
 ## Future retention requirements
 

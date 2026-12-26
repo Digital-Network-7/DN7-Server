@@ -124,7 +124,7 @@ def exercise(root, binaries):
     for index, (batch, expected) in enumerate(zip(jobs, (first, second))):
         restored = root / ("restored-" + str(index))
         result = restore(batch, restored)
-        require(result["restored"] == batch and result["schema"] >= 29, "batch and schema")
+        require(result["restored"] == batch and result["schema"] >= 31, "batch and schema")
         require(set(p.name for p in restored.iterdir()) == {"control.sqlite3"}, "database only")
         require(restored.stat().st_mode & 0o777 == 0o700 and
                 (restored / "control.sqlite3").stat().st_mode & 0o777 == 0o600, "private destination")
