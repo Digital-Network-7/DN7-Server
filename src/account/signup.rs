@@ -1,6 +1,8 @@
 //! Opt-in, same-origin enrollment. Delivery and platform assertions belong to
 //! a private adapter. No verification code or MiniApp subject enters a reply.
+mod auxiliary;
 mod link;
+pub(crate) mod notices;
 
 use super::{Account, Session, User, check_password_length, names, security, time};
 use crate::{
@@ -18,7 +20,7 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -33,6 +35,25 @@ pub(crate) struct Adapter {
     path: Arc<Path>,
     uid: u32,
     key: Arc<hmac::Key>,
+    clock: Clock,
+}
+
+/// The process id invalidates short-lived proofs on restart. Wall time is
+/// checked independently by the account writer for every use.
+#[derive(Clone)]
+struct Clock {
+    process: String,
+    origin: Instant,
+}
+
+impl Clock {
+    fn elapsed(&self) -> Result<i64> {
+        i64::try_from(self.origin.elapsed().as_millis()).map_err(|_| Error::Unavailable)
+    }
+    fn deadline(&self, seconds: i64) -> Result<i64> {
+        let ms = seconds.checked_mul(1000).ok_or(Error::Unavailable)?;
+        self.elapsed()?.checked_add(ms).ok_or(Error::Unavailable)
+    }
 }
 
 impl Adapter {
@@ -56,6 +77,10 @@ impl Adapter {
             path: path.into(),
             uid: sock.uid(),
             key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &random::<32>()?)),
+            clock: Clock {
+                process: Uuid::new_v4().to_string(),
+                origin: Instant::now(),
+            },
         })
     }
 
@@ -90,8 +115,12 @@ impl Adapter {
 }
 
 pub(crate) fn routes(adapter: Adapter, factors: Option<crate::mail::Keys>) -> Router<State> {
-    Router::new()
-        .merge(link::routes(factors))
+    let routes = link::routes(factors.clone(), adapter.clock.clone());
+    let routes = match factors {
+        Some(keys) => routes.merge(auxiliary::routes(keys)),
+        None => routes,
+    };
+    routes
         .route("/api/v1/auth/mini/login", post(mini_login))
         .route("/api/v1/auth/signup/start", post(start))
         .route("/api/v1/auth/signup/verify", post(verify))
@@ -122,6 +151,21 @@ struct Challenge {
 enum Delivery<'a> {
     VerifyMini {
         platform_code: &'a str,
+    },
+    SendAuxiliaryCode {
+        to: &'a str,
+        code: &'a str,
+        challenge_id: &'a str,
+        account: &'a str,
+        purpose: &'a str,
+        expires_at: i64,
+    },
+    SecurityNotice {
+        delivery_id: &'a str,
+        to: &'a str,
+        account: &'a str,
+        event: &'a str,
+        occurred_at: i64,
     },
     SendLinkCode {
         to: &'a str,

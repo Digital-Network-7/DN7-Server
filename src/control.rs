@@ -17,6 +17,7 @@ pub struct Controller {
     db: Store,
     pub(crate) browser: crate::web::Browser,
     pub(crate) mail: Option<crate::mail::Service>,
+    pub(crate) notices: Option<crate::account::signup::Adapter>,
     relay: Option<(TcpListener, terminal::Transport)>,
     networks: Vec<(TcpListener, crate::networks::link::Endpoint)>,
     agents: Option<(TcpListener, agent::Transport)>,
@@ -164,6 +165,7 @@ impl Controller {
         Ok(Self {
             db,
             mail: None,
+            notices: None,
             networks,
             relay,
             agents,
@@ -216,6 +218,12 @@ impl Controller {
                     None=>std::future::pending().await,
                 }
             }=>result,
+            result = async {
+                match self.notices {
+                    Some(adapter) => crate::account::signup::notices::run(self.db.clone(),adapter).await,
+                    None => std::future::pending().await,
+                }
+            } => result,
             result = maintain(&self.db,wake) => result,
         }
     }

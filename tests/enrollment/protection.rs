@@ -40,6 +40,32 @@ impl Lab {
             worker,
         }
     }
+    pub(super) async fn restart(&mut self) {
+        self.worker.abort();
+        let _ = (&mut self.worker).await;
+        self.app = Router::new();
+        let socket = self.root.0.join("codes.sock");
+        let (app, control) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                if let Ok(pair) = dn7_server::mailbox_control_plane(
+                    &self.db.0,
+                    ORIGIN,
+                    Default::default(),
+                    &socket,
+                    &self.root.0,
+                )
+                .await
+                {
+                    break pair;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        self.worker = tokio::spawn(control.run());
+        self.app = app;
+    }
     pub async fn register(&mut self, name: &str) -> Browser {
         let request_body =
             json!({"source":"web","name":name,"auxiliary_email":format!("{name}@example.invalid")});

@@ -44,6 +44,29 @@ Use 3–32 ASCII letters, digits, dots, underscores or hyphens. Start and end wi
 - One rename is available per calendar year starting January 1 at 00:00 in Beijing. Unused changes do not accumulate. The previous name is protected for exactly 30 days, with a single return. A return consumes the current year's allowance, including after New Year. No repeated swap is allowed.
 - Before changes, warn about external systems still using an old address. Only the current address can sign in. No personal mail is forwarded during the protection period. Old mail and assets follow the permanent ID. On a stale revision (412), expired proof (400), conflict (409), or uncertain response, read the profile again before acting. Never silently confirm release of a different name.
 
+## Replace a lost auxiliary address
+
+This private flow requires both verified enrollment and the mailbox key store. All paths below require a live user session. All writes require its CSRF token. Never send the current DN7 address, the original external address, an owner ID or the authenticator seed as a proof. The Server resolves the owner and the previously verified address itself.
+
+| Action under `/api/v1/account/auxiliary` | Body | Result |
+| --- | --- | --- |
+| GET | None | 200 with `account,observed_at,eligible,pending` |
+| POST `/start` | `current_password,authenticator_code,new_email,confirm:true` | 201 with `challenge_id,observed_at,expires_at` |
+| POST `/request` | `challenge_id,email_code,recovery_code,confirm:true` | 202 with status and a pending request |
+| POST `/review` | Same fields as start plus the exact `request_id` | 201 with a fresh challenge for the same new address |
+| POST `/confirm` | `request_id,challenge_id,email_code,confirm:true` | 204, external address changed, all ordinary sessions revoked |
+| POST `/cancel` | `request_id,confirm:true` | 204, that request and its review revoked |
+
+The server reports eligibility to start a request when a confirmed pack has an unused recovery code. A pending request also prevents starting another one. A short challenge lasts at most five minutes and ends on logout, expiry, restart or five failed checks. Codes never appear in a response. Submitting a valid request consumes one saved code once. Cancellation does not return it. The external address must be unique, outside dn7.cn and its subdomains.
+
+`pending` is null or `{request_id,created_at,stage,review_at,expires_at}` in Unix seconds. Neither external address appears in this status.
+
+- `notifying` waits for a durable acknowledgement of a warning addressed to the original mailbox. The old mailbox does not have to respond. The review date is null. If delivery is still unconfirmed after 24 hours the request expires.
+- `waiting` lasts 72 hours from that acknowledgement. Normal logout preserves the wait. A change to the password, login generation, account suspension, username, MiniApp link, original factor or recovery batch invalidates it.
+- `review` is open for 24 hours, with an exclusive end. Sign in again, re-enter the exact new email, current password and fresh authenticator code. Then explicitly confirm with a fresh email code. The short challenge cannot extend the review. Expiry never changes an address. A successful commit keeps the UID, name, device trust and inbox, ends every ordinary session, and queues separate warnings to the old and new addresses.
+
+Refresh status after an interrupted write. Never resubmit a request automatically, including after a relogin. Resolve a stale request or concurrent address claim by reading current state. Recovery uses the persisted browser clock and an additional monotonic guard during each process lifetime. After restart the long wait depends on the server clock. A reliable time source remains a deployment requirement.
+
 ## Private verification adapter
 
 The local socket must be in a canonical, private directory belonging to its owner, with no group or other permissions on either path. Server checks the peer UID on every connection. The adapter must also restrict its caller. One JSON object is followed by a write half-close. Reply within three seconds and close. The response limit is 256 bytes.
@@ -52,6 +75,8 @@ The local socket must be in a canonical, private directory belonging to its owne
 | --- | --- | --- |
 | `send_code` | `to, code, challenge_id, account, expires_at` | Exact bytes `OK` only after accepting delivery |
 | `send_link_code` | `to, code, challenge_id, account, expires_at` | Exact bytes `OK` after accepting a separate binding notification with a sign-out warning |
+| `send_auxiliary_code` | `to, code, challenge_id, account, purpose, expires_at` | Exact bytes `OK` for the new address. The purpose is `request` or `review`. |
+| `security_notice` | `delivery_id, to, account, event, occurred_at` | Return `OK` only after durable acceptance. Deduplicate by delivery ID across reconnects and restarts. Events are `auxiliary_requested`, `auxiliary_cancelled`, `auxiliary_changed`. |
 | `verify_mini` | `platform_code` | `{"subject":"opaque-app-scoped-id"}` only after checking issuer, application, expiry and single use |
 
 Keep the channel private, discard raw codes after use and never log bodies. For offline tests use `cargo test --frozen --test api enrollment::`. It uses a temporary database and in-memory test adapter. It sends no email and contacts no platform.

@@ -1,4 +1,5 @@
 use super::*;
+mod auxiliary;
 mod linking;
 mod mail;
 mod protection;
@@ -56,7 +57,14 @@ fn adapter(root: &Path) -> (PathBuf, mpsc::Receiver<Value>) {
                 "send_link_code" if payload["account"] == "failure@dn7.cn" => {
                     peer.write_all(b"rejected").await.unwrap();
                 }
-                "send_code" | "send_link_code" => {
+                "security_notice" => {
+                    let held = payload["to"] == "gate@example.invalid";
+                    send.send(payload).await.unwrap();
+                    peer.write_all(if held { b"later" } else { b"OK" })
+                        .await
+                        .unwrap();
+                }
+                "send_code" | "send_link_code" | "send_auxiliary_code" => {
                     send.send(payload).await.unwrap();
                     peer.write_all(b"OK").await.unwrap();
                 }

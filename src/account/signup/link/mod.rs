@@ -22,7 +22,6 @@ use data_encoding::BASE32_NOPAD;
 use ring::{digest, hmac};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -32,11 +31,10 @@ pub(super) const PROOF_PREFIX: &str = "ml1.";
 #[derive(Clone)]
 struct Context {
     factors: Option<Keys>,
-    process: String,
-    origin: Instant,
+    clock: super::Clock,
 }
 
-pub(super) fn routes(factors: Option<Keys>) -> Router<State> {
+pub(super) fn routes(factors: Option<Keys>, clock: super::Clock) -> Router<State> {
     Router::new()
         .route("/api/v1/account/mini", get(browser::status))
         .route("/api/v1/account/mini/start", post(browser::start))
@@ -45,18 +43,10 @@ pub(super) fn routes(factors: Option<Keys>) -> Router<State> {
         .route("/api/v1/auth/mini/link/preview", post(mobile::preview))
         .route("/api/v1/auth/mini/link/approve", post(mobile::approve))
         .route("/api/v1/auth/mini/link/cancel", post(mobile::cancel))
-        .layer(Extension(Context {
-            factors,
-            process: Uuid::new_v4().to_string(),
-            origin: Instant::now(),
-        }))
+        .layer(Extension(Context { factors, clock }))
 }
 
 impl Context {
-    fn elapsed(&self) -> Result<i64> {
-        i64::try_from(self.origin.elapsed().as_millis()).map_err(|_| Error::Unavailable)
-    }
-
     // A persisted wall-clock high-water mark rejects clock rollback. A
     // process-local deadline also bounds a stopped clock. Never reuse an
     // instant or an HMAC from a previous process after restart or restore.
@@ -65,7 +55,7 @@ impl Context {
         tx.execute(
             "DELETE FROM mini_links WHERE process_id<>?1 OR issued_at>?2 OR expires_at<=?2
              OR deadline_ms<=?3 OR failures>=5",
-            params![self.process, now, self.elapsed()?],
+            params![self.clock.process, now, self.clock.elapsed()?],
         )?;
         Ok(())
     }

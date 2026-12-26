@@ -44,6 +44,29 @@
 - 北京时间每年 1 月 1 日零点获得一次改名机会，不累积。旧名保护 30 × 24 小时，期间可换回一次。换回后当年不能再改，跨年换回占用新年度机会，不可循环换回。
 - 提交前提醒迁移外部绑定。仅当前地址可用于登录，保护期内不转发个人信件，历史邮件和资产随 UID 保留。遇到版本过期、冲突、凭证失效或响应不明，重新读取资料再操作，不得静默确认释放其他名称。
 
+## 原辅助邮箱不可用时换绑
+
+此私有流程需同时启用验证注册和邮箱密钥库。所有接口均要求有效的用户会话，写入时须带 CSRF 令牌。Server 根据当前登录读取 UID 和原验证地址。请求无需提供原邮箱地址、UID 或验证器密钥。
+
+| 操作，路径相对 `/api/v1/account/auxiliary` | 请求体字段 | 结果 |
+| --- | --- | --- |
+| GET | 无 | 200，返回 `account,observed_at,eligible,pending` |
+| POST `/start` | `current_password,authenticator_code,new_email,confirm:true` | 201，返回 `challenge_id,observed_at,expires_at` |
+| POST `/request` | `challenge_id,email_code,recovery_code,confirm:true` | 202，返回含申请记录的状态 |
+| POST `/review` | 与发起相同，另附原申请的 `request_id` | 201，重新向同一新邮箱发送验证码 |
+| POST `/confirm` | `request_id,challenge_id,email_code,confirm:true` | 204，换绑并注销所有普通会话 |
+| POST `/cancel` | `request_id,confirm:true` | 204，取消该申请和复核凭证 |
+
+恢复码组已确认且还有未使用的恢复码时，`eligible` 为真。已有申请时无法另开。短期凭证与发起会话绑定，最长五分钟，注销、过期、重启或连续 5 次校验失败后失效。验证码不随接口返回。申请受理时消耗一枚恢复码，取消不返还。新邮箱须在 dn7.cn 及其子域以外，且没有其他账号使用。
+
+`pending` 为空或 `{request_id,created_at,stage,review_at,expires_at}`，使用 Unix 秒。状态接口不返回原邮箱和新邮箱。
+
+- `notifying` 等待投递服务确认已接收给原邮箱的警告，原邮箱无需回复。复核时间为空。24 小时内未收到投递回执，申请失效。
+- `waiting` 从回执确认时起等待 72 小时，普通退出保留等待。改密、登录版本变化、账号暂停、改名、小程序绑定、验证器或恢复码换组会作废此次申请。
+- `review` 复核窗口为 24 小时，到期时刻即关闭。重新登录后须再次输入同一新邮箱、当前密码和新的验证器动态码，再用新邮箱接收的全新验证码主动确认。短期凭证不能延长复核窗口。过期不会自动换绑。成功后保留 UID、用户名、设备信任和历史邮件，注销全部普通会话，并向新旧邮箱分别发送通知。
+
+写入中断或遇到旧申请、归属冲突时，重新查询状态。即使重新登录，也不自动重提。长等待期在进程内同时校验系统时间和单调时钟。重启后依赖服务端时钟和持久化的时间记录，部署前须验证时钟来源。
+
 ## 私有验证适配器
 
 套接字父目录使用规范绝对路径，目录和套接字同一所有者且不给组和其他用户任何权限。每次连接检查对端 UID，适配器也须限制调用方。每次发送一个 JSON 对象后半关闭写端，适配器 3 秒内应答并关闭连接，响应最多 256 字节。
@@ -52,6 +75,8 @@
 | --- | --- | --- |
 | `send_code` | `to, code, challenge_id, account, expires_at` | 接受投递后仅返回两个字节 `OK` |
 | `send_link_code` | `to, code, challenge_id, account, expires_at` | 独立的绑定通知，包含退出提醒，接受后仅返回两个字节 `OK` |
+| `send_auxiliary_code` | `to, code, challenge_id, account, purpose, expires_at` | 新邮箱验证码，区分 `request` 和 `review`，接受后返回 `OK` |
+| `security_notice` | `delivery_id, to, account, event, occurred_at` | 持久接收后返回 `OK`，跨重试和重启按投递编号去重。事件为 `auxiliary_requested`、`auxiliary_cancelled`、`auxiliary_changed` |
 | `verify_mini` | `platform_code` | 核验签发方、应用、时效和单次使用后返回 `{"subject":"应用内稳定标识"}` |
 
 用后清除原始凭证，不记录请求体。运行 `cargo test --frozen --test api enrollment::` 可在临时数据库和内存适配器上验证，无需连接平台或发送邮件。

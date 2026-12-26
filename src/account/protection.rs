@@ -212,6 +212,32 @@ struct Pack {
 fn proof_input(batch: &str, kind: &str, code: &str) -> Zeroizing<String> {
     Zeroizing::new(format!("DN7:recovery:v1:{batch}:{kind}:{code}"))
 }
+/// A confirmed recovery code is charged exactly once in the same
+/// transaction as the operation it authorizes. Never refund cancellation.
+pub(super) fn consume_recovery(
+    tx: &Transaction<'_>,
+    keys: &Keys,
+    owner: &str,
+    batch: &str,
+    code: &str,
+    now: i64,
+) -> Result<bool> {
+    let normalized = Zeroizing::new(code.to_ascii_uppercase());
+    if normalized.len() != 26
+        || !normalized
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || matches!(c, b'2'..=b'7'))
+    {
+        return Ok(false);
+    }
+    let tag = keys.tag(proof_input(batch, "recover", &normalized).as_bytes());
+    Ok(tx.execute(
+        "UPDATE recovery_codes SET used_at=?1 WHERE batch_id=?2 AND tag=?3 AND used_at IS NULL
+         AND EXISTS(SELECT 1 FROM recovery_batches WHERE id=?2 AND owner_id=?4 AND confirmed_at<=?1)",
+        params![now,batch,tag.as_ref(),owner],
+    )?==1)
+}
+
 fn issue(tx: &Transaction<'_>, keys: &Keys, owner: &str, hash: &[u8], now: i64) -> Result<Pack> {
     let batch_id = Uuid::new_v4().to_string();
     let confirmation = Zeroizing::new(BASE32_NOPAD.encode(&random::<10>()?));

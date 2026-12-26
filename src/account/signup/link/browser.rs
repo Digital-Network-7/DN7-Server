@@ -103,10 +103,7 @@ pub(super) async fn start(
                 |row| row.get(0),
             )?;
             let expires_at = session_end.min(now + TTL);
-            let deadline = ctx
-                .elapsed()?
-                .checked_add((expires_at - now) * 1000)
-                .ok_or(Error::Unavailable)?;
+            let deadline = ctx.clock.deadline(expires_at - now)?;
             let id = Uuid::new_v4().to_string();
             let link = code()?;
             let delivery = if profile.status.method == "email" {
@@ -131,7 +128,7 @@ pub(super) async fn start(
                     hash.as_ref(),
                     id,
                     profile.revision,
-                    ctx.process,
+                    ctx.clock.process,
                     now,
                     expires_at,
                     deadline,
@@ -312,7 +309,7 @@ pub(super) async fn confirm(
             let checked_at = crate::store::wall()?;
             if checked_at < now
                 || checked_at >= pending.expires_at
-                || ctx.elapsed()? >= pending.deadline_ms
+                || ctx.clock.elapsed()? >= pending.deadline_ms
             {
                 tx.execute("DELETE FROM mini_links WHERE challenge_id=?", [&id])?;
                 return Ok(false);

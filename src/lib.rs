@@ -258,6 +258,7 @@ async fn verified_plane(
         None => None,
     };
     if let (Some(dir), Some(keys)) = (mail_dir, &keys) {
+        service.notices = Some(delivery.clone());
         service.mail =
             Some(mail::Service::bind(dir, keys.clone()).map_err(|_| StartupError::Mail)?);
     }
