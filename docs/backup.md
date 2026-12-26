@@ -129,4 +129,26 @@ dn7-backup restore-pair "$CONFIG" full "$CREATED_MS" "$BATCH_ID" "$PAIR_DIRECTOR
 
 This explicit path never reads or recreates a queue, contacts storage or starts Server. The other commands never fall back to it. Check for `verification=single_pair` and compare the returned batch, schema and contents with independent records. A single `metering` batch returns `chain_verified=false`. Check adjacent authenticated manifests, seals, cursors and the underlying ledger before relying on continuity. Preserve the original files and audit evidence. After interruption, inspect the private output parent for staging files.
 
+### Verify a complete indexed metering prefix
+
+While the original queue is healthy, export a separate encrypted index to a **new file** under a private parent. Save each index independently from the queue and keep its key separately. Record the first batch, last batch, count, scope and export time in your own inventory. Compare them with the expected recovery point before using an older index.
+
+```sh
+dn7-backup chain-index "$CONFIG" local "$NEW_INDEX"
+dn7-backup chain-index "$CONFIG" verified "$NEW_VERIFIED_INDEX"
+```
+
+- `local` includes every committed metering batch in queue order. `verified` includes only the contiguous prefix previously read back from storage. Neither operation contacts storage or certifies the data. Full snapshots and uncommitted captures are excluded. The files are never overwritten.
+- Each index holds up to 16,384 batches and 4 MiB. Empty selections return `incomplete`. Exceeding either limit fails without truncating the index. Preserve the original queue, all earlier exports and sealed pairs. Never start a new queue just to bypass an index limit.
+- On an isolated recovery host, use the same private configuration requirements as for `restore-pair`. Use `chain-list` with offset 0, then the returned `next` offset until null. A page names up to 100 batches. Copy exactly the listed UUID-named `.blob` and `.manifest` pairs into their own private directory. Keep the index outside it. The data files may be read-only.
+
+```sh
+dn7-backup chain-list "$CONFIG" "$INDEX" 0
+dn7-backup verify-chain "$CONFIG" "$INDEX" "$PAIRS_DIRECTORY"
+```
+
+Verification processes one batch at a time without writing plaintext. It checks each authenticated manifest and payload against the index, recomputes record counts and cursors, and checks the initial origin, preceding digest, legacy boundaries and seal transitions. A continuation across batches within one seal must retain that seal. An older event cursor without a seal can still be restored separately but cannot establish a verified chain. Missing or extra files, mixed scopes, discontinuities and raised resource requirements cause failure.
+
+`chain_verified=true` covers **only the indexed prefix**. `undated` is a subset of the receipts and renewals. An old valid index can omit later work. The check cannot establish a current remote copy, an up-to-date source ledger or eligibility for deletion. Neither listing nor verification uses the source, queue or cloud. An index cannot restore a database or replace the recovery key.
+
 **Keep the restored authority isolated.** Backups preserve access as of capture. Reconcile later revocations, password and key changes, session state, accounting corrections, frozen reservations and upload history. Preserve separate copies of installation material, mail keys, configuration, the backup catalog and any other required files. The database backup excludes those files. Verify the restored dataset against the exact release and reconcile missing transactions before considering service cutover. Never run two authorities for the same live dataset.

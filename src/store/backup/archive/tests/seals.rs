@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{BufRead, BufReader};
 
 // An earlier receipt group can still grow after a different task or
 // allocation opens a later group. The last event alone cannot prove lineage.
@@ -87,6 +88,8 @@ fn split_batches_use_the_first_covering_seal_even_if_newer_epochs_already_exist(
     assert_ne!(first.id, second.id);
     let mut received = 0;
     let mut pages = 0;
+    let mut chain = Chain::default();
+    let mut previous_seal: Option<Seal> = None;
     for i in 0..12 {
         let c = Catalog::open(&cfg, &key).unwrap();
         let job = c.begin(Kind::Metering, TIME + i).unwrap();
@@ -96,6 +99,20 @@ fn split_batches_use_the_first_covering_seal_even_if_newer_epochs_already_exist(
         assert_eq!(range.to, Cursor::Events(received as i64));
         assert_eq!(range.seal, Some(if received <= 8 { first } else { second }));
         let m = transfer::stage(&c, job, file, inv).unwrap();
+        verify_blob(&key, &m, &m.batch.blob(&cfg.state)).unwrap();
+        if let Some(last) = previous_seal {
+            let mut bad = m;
+            let seal = bad.inventory.range.as_mut().unwrap().seal.as_mut().unwrap();
+            seal.id = if last == *seal {
+                Uuid::new_v4()
+            } else {
+                last.id
+            };
+            assert_eq!(chain.append(bad), Err(Error::Integrity));
+        }
+        chain.append(m).unwrap();
+        previous_seal = range.seal;
+        assert_eq!(chain.counts(), (received, 0, 0));
         pages += 1;
         if received == 12 {
             assert!(capture(&c, batch(&c)).unwrap().is_none());
@@ -155,6 +172,7 @@ fn a_v1_event_archive_still_restores_and_uploads_but_needs_a_fresh_queue_to_cont
     let file = Scratch::new(&cfg.state).unwrap();
     file.file().write_all(&raw).unwrap();
     let m = transfer::stage(&c, job, file, inv).unwrap();
+    assert_eq!(Chain::default().append(m), Err(Error::Schema));
     assert!(!serde_json::to_string(&m).unwrap().contains("\"seal\""));
     drop(c);
     store::migrate(&mut db).unwrap();

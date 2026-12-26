@@ -178,7 +178,12 @@ fn stream(
     })
 }
 
-pub(super) fn report(cfg: &Config, key: &SecretKey) -> Result<Value> {
+/// Use a single read snapshot for both status and disaster recovery metadata.
+pub(super) fn inspect<T>(
+    cfg: &Config,
+    key: &SecretKey,
+    read: impl FnOnce(&Connection, Option<i64>, bool) -> Result<T>,
+) -> Result<T> {
     let path = cfg.state.join("queue.sqlite3");
     private::open(&path)?;
     for name in [
@@ -227,6 +232,21 @@ pub(super) fn report(cfg: &Config, key: &SecretKey) -> Result<Value> {
             return Err(Error::Config);
         }
     }
+    read(&tx, window, target.is_some())
+}
+
+pub(super) fn report(cfg: &Config, key: &SecretKey) -> Result<Value> {
+    inspect(cfg, key, |tx, window, bound| {
+        report_snapshot(cfg, tx, window, bound)
+    })
+}
+
+fn report_snapshot(
+    cfg: &Config,
+    tx: &Connection,
+    window: Option<i64>,
+    bound: bool,
+) -> Result<Value> {
     let mut health = serde_json::Map::new();
     let mut warning = false;
     for task in ["full", "metering", "send_full", "send_metering"] {
@@ -261,11 +281,11 @@ pub(super) fn report(cfg: &Config, key: &SecretKey) -> Result<Value> {
     let floor = cfg.limits().floor;
     let low = remaining <= floor;
     let now = super::super::now_ms().ok();
-    let full = stream(&tx, cfg, Kind::Full, window, now)?;
-    let metering = stream(&tx, cfg, Kind::Metering, window, now)?;
+    let full = stream(tx, cfg, Kind::Full, window, now)?;
+    let metering = stream(tx, cfg, Kind::Metering, window, now)?;
     let active = cfg.remote().is_ok();
     Ok(
-        json!({"dataset":cfg.dataset,"environment":cfg.environment,"remote_enabled":active,"target_bound":target.is_some(),
+        json!({"dataset":cfg.dataset,"environment":cfg.environment,"remote_enabled":active,"target_bound":bound,
         "health":health,"attention":warning || low || full.attention || metering.attention,
         "overdue_full":full.overdue,"overdue_remote_full":full.overdue_remote,
         "overdue_metering":metering.overdue,

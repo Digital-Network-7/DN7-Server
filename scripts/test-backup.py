@@ -185,6 +185,68 @@ def exercise(root, binaries):
     require(before == fixture["snapshot"](root / "stopped"), "original offline source preserved")
     print("Passed independent read-only pair recovery with unavailable database and queue.")
 
+    # Start a separate queue from a disposable full restore. Split its
+    # metering export over three processes, with an independent tail index.
+    working = root / "metering"
+    queue = root / "archive-queue"
+    queue.mkdir(mode=0o700)
+    previous = {**policy, "source": str(root / "stopped")}
+    config.write_text(json.dumps(previous), encoding="utf-8")
+    restore(jobs[0], working)
+    config.write_text(json.dumps({**policy, "source": str(working), "state": str(queue)}),
+                      encoding="utf-8")
+    budget = runpy.run_path(str(Path(__file__).with_name("measure-metering.py")))
+    batches = []
+    with closing(sqlite3.connect(working / "control.sqlite3")) as writer:
+        require(writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",), "archive WAL")
+        writer.executescript("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")
+        counts = budget["populate"](writer, 2, 2, 130, 5, 0, False)
+        for through in (1, 3, counts[5]):
+            writer.execute("UPDATE meter_archive_source SET sealed_through=?", (through,))
+            writer.commit()
+            added = invoke("archive")["captured"]
+            require(len(added) == 1 and added[0]["kind"] == "metering", "export increment")
+            batches.extend(added)
+        require(not invoke("archive")["captured"], "no duplicate tail")
+        live = invoke("snapshot")["captured"][0]
+    checkpoint = root / "independent.index"
+    invoke("chain-index", "verified", checkpoint, fail=True)
+    require(not checkpoint.exists(), "no unwitnessed prefix")
+    catalog = invoke("chain-index", "local", checkpoint)
+    require(catalog["batches"] == 3 and catalog["last"] == batches[-1]
+            and not catalog["chain_verified"], "last committed prefix")
+    original = checkpoint.read_bytes()
+    invoke("chain-index", "local", checkpoint, fail=True)
+    require(checkpoint.read_bytes() == original, "no overwrite of index")
+    new_copy = root / "metering-snapshot"
+    restore(live, new_copy)
+    pieces = impaired / "incremental"
+    pieces.mkdir(mode=0o700)
+    for item in reversed(batches):
+        for ext in (".blob", ".manifest"):
+            name = item["id"] + ext
+            (pieces / name).write_bytes((queue / name).read_bytes())
+            (pieces / name).chmod(0o400)
+    config.write_text(json.dumps({**policy, "source": str(broken_data), "state": str(broken_queue)}),
+                      encoding="utf-8")
+    page = invoke("chain-list", checkpoint, "0")
+    require(page["entries"] == batches and page["next"] is None, "independent batch order")
+    tail = pieces / (batches[-1]["id"] + ".manifest")
+    outside = root / "withheld"
+    tail.rename(outside)
+    require(invoke("verify-chain", checkpoint, pieces, fail=True)["error"] == "incomplete",
+            "missing final pair")
+    outside.rename(tail)
+    saved = fixture["snapshot"](impaired)
+    check = invoke("verify-chain", checkpoint, pieces)
+    require(check["chain_verified"] and check["batches"] == 3 and not check["source_checked"]
+            and not check["remote_checked"] and not check["automatic_deletion"]
+            and (check["receipts"], check["renewals"], check["undated"]) == (counts[0], counts[1], 0),
+            "indexed metering totals")
+    require(saved == fixture["snapshot"](impaired) and checkpoint.read_bytes() == original,
+            "chain verification left all recovery inputs intact")
+    print("Passed separate index, three metering batches and missing-tail detection.")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -15,15 +15,20 @@ use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{BufWriter, Read, Write},
     path::Path,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
+mod chain;
+mod decode;
 mod read;
 #[cfg(test)]
 mod tests;
+
+pub(super) use chain::Chain;
+pub(super) use decode::{verify, verify_blob};
 
 const LINE: usize = 16 * 1024;
 const BURST: usize = 64;
@@ -354,41 +359,6 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
         return Err(Error::Limit);
     }
     Ok(bytes)
-}
-
-fn line<R: BufRead, T: serde::de::DeserializeOwned + Serialize>(
-    r: &mut R,
-) -> Result<Option<(T, Vec<u8>)>> {
-    let mut bytes = Vec::new();
-    if r.take((LINE + 1) as u64).read_until(b'\n', &mut bytes)? == 0 {
-        return Ok(None);
-    }
-    require(bytes.len() <= LINE && bytes.last() == Some(&b'\n'))?;
-    // Canonical re-encoding also rejects duplicate fields, surrogate
-    // substitutions, alternate representations and trailing bytes.
-    let row: T = serde_json::from_slice(&bytes).map_err(|_| Error::Integrity)?;
-    require(encode(&row)? == bytes)?;
-    Ok(Some((row, bytes)))
-}
-
-pub(super) fn verify(path: &Path, m: &Manifest) -> Result<Inventory> {
-    let file = private::open(path)?;
-    require(file.metadata()?.len() <= MAX_BYTES)?;
-    let mut reader = BufReader::new(file);
-    let (head, _) = line::<_, Header>(&mut reader)?.ok_or(Error::Integrity)?;
-    require(head.batch == m.batch)?;
-    let mut inv = head.inventory()?;
-    while let Some((frame, bytes)) = line::<_, Frame>(&mut reader)? {
-        advance(&mut inv, &frame, &bytes)?;
-    }
-    // Seal identities are authenticated source metadata in the manifest.
-    // A standalone restore has no source to consult and must still verify
-    // every frame and the exact cursor before accepting that metadata.
-    let span = inv.range.as_mut().ok_or(Error::Integrity)?;
-    span.seal = m.inventory.range.ok_or(Error::Integrity)?.seal;
-    span.validate_seal(inv.schema)?;
-    require(inv.records > 0 && inv == m.inventory)?;
-    Ok(inv)
 }
 
 pub(super) fn capture(c: &Catalog<'_>, batch: Batch) -> Result<Option<(Scratch, Inventory)>> {

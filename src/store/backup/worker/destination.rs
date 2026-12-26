@@ -54,6 +54,48 @@ fn protected(cfg: &Config) -> impl Iterator<Item = &Path> {
         .chain(cfg.s3.iter().map(|s| s.credentials_file.as_path()))
 }
 
+/// Reject a recovery input in any managed tree, even when the queue and
+/// source database have disappeared and only their configured paths remain.
+pub(super) fn check_input(
+    cfg: &Config,
+    policy: &Path,
+    input: &Path,
+    directory: bool,
+) -> Result<()> {
+    check_source(&cfg.source)?;
+    let dir = if directory {
+        input
+    } else {
+        let parent = input.parent().ok_or(Error::Access)?;
+        if parent
+            .join(input.file_name().ok_or(Error::Access)?)
+            .as_os_str()
+            != input.as_os_str()
+        {
+            return Err(Error::Access);
+        }
+        parent
+    };
+    private::directory(dir)?;
+    if protected(cfg).chain([policy]).any(|p| overlaps(input, p)) {
+        return Err(Error::Access);
+    }
+    for protected in [&cfg.source, &cfg.state] {
+        outside(dir, protected)?;
+        if directory {
+            outside(protected, dir)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn separate(input: &Path, index: &Path) -> Result<()> {
+    if overlaps(input, index) {
+        return Err(Error::Access);
+    }
+    outside(index, input)
+}
+
 pub(super) struct Destination<'a> {
     cfg: &'a Config,
     target: &'a Path,
@@ -82,21 +124,11 @@ impl<'a> Destination<'a> {
     }
 
     pub(super) fn check_pair(&self, policy: &Path, input: &Path) -> Result<()> {
-        private::directory(input)?;
-        if overlaps(input, self.target)
-            || overlaps(self.target, policy)
-            || protected(self.cfg)
-                .chain([policy])
-                .any(|p| overlaps(input, p))
-        {
+        check_input(self.cfg, policy, input, true)?;
+        if overlaps(input, self.target) || overlaps(self.target, policy) {
             return Err(Error::Access);
         }
-        outside(self.parent, input)?;
-        for protected in [&self.cfg.source, &self.cfg.state] {
-            outside(input, protected)?;
-            outside(protected, input)?;
-        }
-        Ok(())
+        outside(self.parent, input)
     }
 
     pub(super) fn publish(self, plaintext: private::Scratch, manifest: &Manifest) -> Result<Value> {

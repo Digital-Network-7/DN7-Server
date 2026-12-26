@@ -4,6 +4,7 @@ use crate::store::{self, APPLICATION_ID, MIGRATION_LOG};
 use orion::aead::SecretKey;
 use rusqlite::params;
 
+mod chain;
 mod limits;
 mod seals;
 
@@ -181,6 +182,7 @@ fn legacy_upgrade_exports_every_sealed_key_once_even_across_small_batches() {
     let key = SecretKey::generate().unwrap();
     let mut receipts = 0;
     let mut renewals = 0;
+    let mut chain = Chain::default();
     let mut prev = None;
     for n in 0..10 {
         let c = Catalog::open(&cfg, &key).unwrap();
@@ -196,9 +198,12 @@ fn legacy_upgrade_exports_every_sealed_key_once_even_across_small_batches() {
         assert_eq!(range.undated, inv.records);
         assert!(inv.first_ms.is_none());
         let m = transfer::stage(&c, job, src, inv).unwrap();
+        verify_blob(&key, &m, &m.batch.blob(&cfg.state)).unwrap();
+        chain.append(m).unwrap();
         prev = Some(m.stored_sha256);
     }
     assert_eq!((receipts, renewals), (131, 130));
+    assert_eq!(chain.counts(), (131, 130, 261));
     let c = Catalog::open(&cfg, &key).unwrap();
     assert!(capture(&c, batch(&c)).unwrap().is_none());
 }

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::{ffi::OsString, path::Path};
 use uuid::Uuid;
 
+mod chain;
 mod destination;
 mod pair;
 mod status;
@@ -293,6 +294,11 @@ pub fn execute(args: &[OsString]) -> Result<Value> {
     let key = cfg.key()?;
     match (action, rest.len()) {
         ("status", 0) => status::report(&cfg, &key),
+        ("chain-index", 2) => chain::export(&cfg, &key, string(&rest[0])?, Path::new(&rest[1])),
+        ("chain-list", 2) => chain::list(&cfg, &key, path, Path::new(&rest[0]), string(&rest[1])?),
+        ("verify-chain", 2) => {
+            chain::verify(&cfg, &key, path, Path::new(&rest[0]), Path::new(&rest[1]))
+        }
         ("permit-repair", 3) => {
             let batch = selection(&cfg, rest)?;
             cfg.remote()?;
