@@ -55,6 +55,15 @@ fn snapshot(tx: &Transaction<'_>, uid: &str, now: i64) -> Result<Snapshot> {
     let plan = membership.plan.entitlement();
     let mut items = items(tx, uid)?;
     let active = items.iter().filter(|i| i.state == Status::Eligible).count();
+    // A batch tick may have reached 64 earlier owners. Catch up only this
+    // owner's due milestone, within the same authenticated transaction. Do
+    // not advance membership, reissue grants or change the network revision.
+    if tx
+        .prepare_cached("SELECT 1 FROM network_profiles WHERE owner_id=? AND next_notice<=?")?
+        .exists(params![uid, now])?
+    {
+        notices(tx, uid, now, membership, &mut items)?;
+    }
     // Milestone receipts remain durable even if the wall clock steps back.
     // Only display an issued notice whose window fits this snapshot's time.
     let notice_days = if forecast(&mut items, membership)?
@@ -243,4 +252,55 @@ fn clock_rollback_hides_premature_notices_but_preserves_delivery_history() {
             tx.rollback().unwrap();
         }
     }
+}
+
+#[test]
+fn a_read_catches_its_own_due_notice_beyond_the_writer_batch() {
+    use super::tests::{END, setup};
+    let mut db = setup();
+    let tx = db.transaction().unwrap();
+    let now = END - 7 * DAY as i64;
+    for n in 0..65 {
+        let id = format!("p{n:03}");
+        tx.execute(
+            "INSERT INTO accounts(id,email,password_hash,created_at,plan,membership_started_at,membership_ends_at)
+               VALUES(?1,?1||'@example.invalid','dummy',1,'pro',1,?2)", params![id, END]
+        ).unwrap();
+        tx.execute("INSERT INTO network_profiles(owner_id) VALUES(?)", [&id])
+            .unwrap();
+        tx.execute(
+            "INSERT INTO private_networks(id,owner_id,name,name_key,region,created_at,state,revision)
+               VALUES(?,?,'A','a','overseas',1,'eligible',1)",
+            params![Uuid::new_v4().to_string(), id],
+        ).unwrap();
+        reconcile(&tx, &id, now - 2).unwrap();
+    }
+    let count = || {
+        tx.query_row("SELECT count(*) FROM network_notices", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(snapshot(&tx, "u", now - 1).unwrap().notice_days, None);
+    tick(&tx, now).unwrap();
+    assert_eq!(count(), 64);
+    let version = current(&tx, "u").unwrap();
+    time::issue(&tx, now).unwrap();
+    for _ in 0..2 {
+        let result = snapshot(&tx, "u", now).unwrap();
+        assert_eq!(result.notice_days, Some(7));
+        assert_eq!(result.revision, version);
+        assert_eq!(count(), 65);
+    }
+    assert_eq!(
+        tx.query_row(
+            "SELECT next_notice FROM network_profiles WHERE owner_id='u'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        END - 3 * DAY as i64
+    );
+    tick(&tx, now).unwrap();
+    assert_eq!(count(), 66);
 }
