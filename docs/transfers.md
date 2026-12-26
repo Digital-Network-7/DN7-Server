@@ -58,10 +58,15 @@ Use [same-origin authentication](api.md#account) and CSRF protection for writes.
 | GET `/capabilities` | 200 with `items`. Each has `device_id`, `device_version`, `identity_id`, `identity_version`, `relay_origin`, `operations` and `max_bytes`. No active approval yields an empty array. |
 | POST at base path | 201 [Issued](https://github.com/Digital-Network-7/DN7-Core/blob/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9/contracts/transfer/v1/fixtures/valid/issued.json) for a valid [Create](https://github.com/Digital-Network-7/DN7-Core/blob/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9/contracts/transfer/v1/fixtures/valid/create.json). |
 | POST `/status` | 200 [Status](https://github.com/Digital-Network-7/DN7-Core/blob/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9/contracts/transfer/v1/fixtures/valid/status.json) for the same login, idempotency key and canonical Create. The ticket cannot be recovered. |
+| POST `/reconcile` | Explicitly close a missing creation or read the existing status. Use the same login, CSRF protection, idempotency key and canonical Create as above. |
 | GET `/{id}` | 200 with the owner's current status, including after a fresh login. |
 | DELETE `/{id}` | Send no body. Returns 200 with the current status. Cancelling a stopped task leaves the result intact. |
 
 Creation may fail with 403 `transfer_denied`, 409 `operation_conflict` or 503 `relay_unavailable`. Unknown or inaccessible status queries return 404. After a lost response, check status first. Never automatically repeat an upload or follow redirects. Send the ticket in one Bearer header to the exact approved operation URL without browser cookies.
+
+A 404 from `/status` is a point-in-time read. If no ticket arrived, the user can choose to prevent a late creation with `/reconcile`. In one transaction, the Server returns HTTP 200 with either `{"created":true,"status":…}` for a matching task, or `{"created":false}` after reserving that key against subsequent creation. Neither outcome issues a ticket, sends bytes or cancels a task. Preserve uncertainty on conflicts, timeouts, invalid replies and older services that lack this endpoint. Never resubmit an upload automatically.
+
+A negative decision stores digests scoped to the owner and login. An identical retry is safe. Other logins or a different request with that key conflict. The login can hold up to 256 negative decisions, released only when it is retired. Existing status reads and repeated decisions remain available at capacity. A later explicit transfer uses a new key.
 
 ## Persistence and interruption
 

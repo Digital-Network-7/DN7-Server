@@ -58,10 +58,15 @@ cargo run --frozen -- --data-dir .local --origin https://localhost:5173 --transf
 | GET `/capabilities` | 200，`items` 每项含 `device_id`、`device_version`、`identity_id`、`identity_version`、`relay_origin`、`operations`、`max_bytes`。无可用授权时为空数组。 |
 | POST 根路径 | 提交有效的 [Create](https://github.com/Digital-Network-7/DN7-Core/blob/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9/contracts/transfer/v1/fixtures/valid/create.json) 后返回 201 [Issued](https://github.com/Digital-Network-7/DN7-Core/blob/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9/contracts/transfer/v1/fixtures/valid/issued.json)。 |
 | POST `/status` | 相同登录、幂等键与规范 Create 可查询 200 [Status](https://github.com/Digital-Network-7/DN7-Core/blob/70b8294ea89e2c4a35fc8a59418c45137d1853a23de4388cb607bcbdf5c533e9/contracts/transfer/v1/fixtures/valid/status.json)。不补发票据。 |
+| POST `/reconcile` | 用户主动核对并阻止迟到创建。与创建时使用同一登录、CSRF 保护、幂等键及规范 Create。 |
 | GET `/{id}` | 200，所有者可查询当前状态，重新登录后仍可读取。 |
 | DELETE `/{id}` | 请求体为空。返回 200 和当前状态，重复取消保留原有停止结果。 |
 
 创建可能遇到 403 `transfer_denied`、409 `operation_conflict` 或 503 `relay_unavailable`。任务不存在或无权查看时返回 404。响应丢失后先查状态，禁止自动重放上传或跟随重定向。仅向已核验的操作地址发送单个 Bearer 票据，禁止附带浏览器 Cookie。
+
+单次 `/status` 返回 404 仅代表查询时的结果。未收到票据时，用户可选择 `/reconcile`。Server 在同一事务中确认已有任务并返回 HTTP 200 和 `{"created":true,"status":…}`，或阻止迟到请求创建后返回 HTTP 200 和 `{"created":false}`。两种结果都不会下发票据、传输文件或取消已有任务。遇到冲突、超时、响应无效或旧服务不支持时，继续保留待核对状态。禁止自动重试上传。
+
+未创建的决定只存摘要，绑定当前所有者和登录。原样核对可重试，换登录或更改请求内容会冲突。同一登录最多保留 256 个未创建的决定，登录失效后自动清除。达到容量上限仍能读取已有状态和重复核对。用户明确重新传输时使用新键。
 
 ## 持久化与中断
 

@@ -23,6 +23,7 @@ pub(crate) fn routes() -> Router<State> {
         .route("/api/v1/transfers/capabilities", get(capabilities))
         .route("/api/v1/transfers", post(create))
         .route("/api/v1/transfers/status", post(status))
+        .route("/api/v1/transfers/reconcile", post(reconcile))
         .route("/api/v1/transfers/{id}", get(inspect).delete(cancel))
 }
 
@@ -104,6 +105,29 @@ async fn status(App(state): App<State>, session: Session, op: Intent) -> Result<
         })
         .await
         .map(Json)
+}
+
+async fn reconcile(
+    App(state): App<State>,
+    session: Session,
+    op: Intent,
+) -> Result<Json<serde_json::Value>> {
+    let result = session
+        .coordinated(&state, move |tx, user, login, _, _| {
+            journal::reconcile(
+                tx,
+                &Caller {
+                    owner: user.id,
+                    login,
+                },
+                &op,
+            )
+        })
+        .await?;
+    Ok(Json(match result {
+        Some(status) => serde_json::json!({"created":true,"status":status}),
+        None => serde_json::json!({"created":false}),
+    }))
 }
 
 async fn inspect(

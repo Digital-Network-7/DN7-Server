@@ -4,7 +4,7 @@
 use super::policy::Policy;
 use crate::error::{Error, Result};
 use dn7_protocol::transfer::v1::{self, Create, Grant, Machine, Status, TransferId};
-use ring::digest::Digest;
+use ring::digest::{Digest, SHA256, digest};
 use rusqlite::{OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
@@ -19,13 +19,72 @@ pub(super) struct Intent {
 
 pub(super) fn check_new(tx: &Transaction<'_>, caller: &Caller, op: &Intent) -> Result<()> {
     if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM transfer_tasks WHERE owner_id=? AND operation_hash=?)",
+        "SELECT EXISTS(SELECT 1 FROM transfer_tasks WHERE owner_id=?1 AND operation_hash=?2)
+           OR EXISTS(SELECT 1 FROM transfer_fences WHERE owner_id=?1 AND operation_hash=?2)",
         params![caller.owner, op.key.as_ref()],
         |row| row.get::<_, bool>(0),
     )? {
         return Err(Error::OperationConflict);
     }
     Ok(())
+}
+
+// A status read alone can race the original creation. A user choosing to
+// close that race either gets the original status or prevents a late insert.
+// No ticket is issued or cancelled. Creation and this decision share the
+// same SQLite writer and authenticated login check.
+pub(super) fn reconcile(
+    tx: &Transaction<'_>,
+    caller: &Caller,
+    op: &Intent,
+) -> Result<Option<Status>> {
+    match resolve(tx, caller, op) {
+        Ok(status) => return Ok(Some(status)),
+        Err(Error::NotFound) => (),
+        Err(other) => return Err(other),
+    }
+    let canonical = v1::encode(&op.request).map_err(|_| Error::InvalidInput)?;
+    let body_hash = digest(&SHA256, &canonical);
+    let found = tx
+        .query_row(
+            "SELECT login_hash=?3 AND request_digest=?4 FROM transfer_fences
+            WHERE owner_id=?1 AND operation_hash=?2",
+            params![
+                caller.owner,
+                op.key.as_ref(),
+                caller.login.as_ref(),
+                body_hash.as_ref()
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    if let Some(same) = found {
+        return if same {
+            Ok(None)
+        } else {
+            Err(Error::OperationConflict)
+        };
+    }
+    // A 404 may also mean that a different login owns this operation.
+    // Never confirm absence or disclose status across logins.
+    check_new(tx, caller, op)?;
+    if tx
+        .prepare_cached("SELECT 1 FROM transfer_fences WHERE login_hash=? LIMIT 1 OFFSET 255")?
+        .exists([caller.login.as_ref()])?
+    {
+        return Err(Error::RateLimited);
+    }
+    tx.execute(
+        "INSERT INTO transfer_fences(owner_id,login_hash,operation_hash,request_digest)
+                VALUES(?,?,?,?)",
+        params![
+            caller.owner,
+            caller.login.as_ref(),
+            op.key.as_ref(),
+            body_hash.as_ref()
+        ],
+    )?;
+    Ok(None)
 }
 
 pub(super) struct Admission<'a> {
