@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::{ffi::OsString, path::Path};
 use uuid::Uuid;
 
+mod pair;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -252,6 +253,15 @@ fn restore(c: &Catalog<'_>, remote: bool, batch: Batch, target: &Path) -> Result
     };
     let plaintext = transfer::restore(cfg, c.key, &manifest, &blob, staging)?;
     private::create_dir(target)?;
+    publish(plaintext, &manifest, target)
+}
+
+fn publish(
+    plaintext: private::Scratch,
+    manifest: &super::Manifest,
+    target: &Path,
+) -> Result<Value> {
+    let batch = manifest.batch;
     let filename = match batch.kind {
         Kind::Full => "control.sqlite3",
         Kind::Metering => "metering.jsonl",
@@ -266,7 +276,7 @@ fn string(value: &OsString) -> Result<&str> {
     value.to_str().ok_or(Error::Config)
 }
 fn selection(cfg: &Config, args: &[OsString]) -> Result<Batch> {
-    let [kind, time, id, ..] = args else {
+    let [kind, time, id] = args else {
         return Err(Error::Config);
     };
     let created_ms = string(time)?.parse().map_err(|_| Error::Config)?;
@@ -315,10 +325,18 @@ pub fn execute(args: &[OsString]) -> Result<Value> {
             cycle(&c, action, super::now_ms()?)
         }
         ("restore-local" | "restore-remote", 4) => {
-            let batch = selection(&cfg, rest)?;
+            let batch = selection(&cfg, &rest[..3])?;
             let c = Catalog::open(&cfg, &key)?;
             restore(&c, action == "restore-remote", batch, Path::new(&rest[3]))
         }
+        ("restore-pair", 5) => pair::restore(
+            path,
+            &cfg,
+            &key,
+            selection(&cfg, &rest[..3])?,
+            Path::new(&rest[3]),
+            Path::new(&rest[4]),
+        ),
         _ => Err(Error::Config),
     }
 }
