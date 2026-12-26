@@ -23,7 +23,7 @@ fn main() {
                 .all(|b| b.is_ascii_alphanumeric() || b"./-".contains(&b)),
         "Unexpected Core checkout path"
     );
-    for path in ["core.lock", "scripts/core.sh", core] {
+    for path in ["core.lock", "Cargo.toml", "scripts/core.sh", core] {
         println!("cargo:rerun-if-changed={path}");
     }
     println!("cargo:rustc-env=DN7_VERIFIED_CORE={core}");

@@ -10,13 +10,13 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/scripts"
 cp scripts/core.sh "$work/scripts/"
-cp core.lock "$work/"
+cp core.lock Cargo.toml "$work/"
 cd "$work"
 
 repo=$(sed -n 's/^repository=//p' core.lock)
 tag=$(sed -n 's/^tag=//p' core.lock)
 ref=refs/tags/$tag
-core=.deps/DN7-Core-ecad31ce306e
+core=$(sed -n 's@^dn7-protocol = { path = "\(\.deps/DN7-Core-[a-f0-9]*\)/crates/dn7-protocol" }$@\1@p' Cargo.toml)
 base=$(sed -n 's/^commit=//p' core.lock)
 agent=$(sed -n 's/^agent_commit=//p' core.lock)
 transfer=$(sed -n 's/^transfer_commit=//p' core.lock)
@@ -48,6 +48,10 @@ sh scripts/core.sh prepare
 sh scripts/core.sh prepare
 sh scripts/core.sh check
 [ "$(sh scripts/core.sh verified-path)" = "$core" ] || exit 1
+cp Cargo.toml initial.toml
+sed '/^dn7-policy =/s/DN7-Core-[a-f0-9]*/DN7-Core-000000000001/' initial.toml >Cargo.toml
+reject check 'dn7-policy path'
+cp initial.toml Cargo.toml
 mv core.lock missing
 reject check core.lock
 for change in 's/protocol=V1/protocol=V2/' 's/DN7-Core.git/other.git/' 's/tag=.*/tag=main/' 's/commit=.*/commit=deadbeef/'; do
