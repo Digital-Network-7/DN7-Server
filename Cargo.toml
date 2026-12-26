@@ -15,7 +15,27 @@ unsafe_code = "forbid"
 exclude = [".deps/DN7-Core-2dbc524961e1"]
 resolver = "3"
 
+[[bin]]
+name = "dn7-backup"
+path = "src/bin/dn7-backup/main.rs"
+required-features = ["backup"]
+
+[features]
+backup = [
+    "rusqlite/backup", "dep:orion", "dep:flate2", "dep:rustix", "dep:reqwest",
+    "dep:aws-sigv4", "dep:aws-credential-types", "dep:quick-xml", "dep:rustls-native-certs", "dep:time",
+]
+
 [dependencies]
+time = { version = "0.3", optional = true }
+rustls-native-certs = { version = "0.8.5", optional = true }
+orion = { version = "0.18.2", optional = true }
+flate2 = { version = "1.1", optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-manual-roots-no-provider"], optional = true }
+aws-sigv4 = { version = "1.7.2", default-features = false, features = ["sign-http", "http1"], optional = true }
+aws-credential-types = { version = "1.4.0", optional = true }
+quick-xml = { version = "0.41", optional = true }
 dn7-protocol = { path = ".deps/DN7-Core-2dbc524961e1/crates/dn7-protocol" }
 dn7-policy = { path = ".deps/DN7-Core-2dbc524961e1/crates/dn7-policy", features = ["identity"] }
 futures-util = { version = "0.3", default-features = false, features = ["std","async-await","sink"] }

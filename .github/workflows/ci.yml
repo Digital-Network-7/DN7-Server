@@ -69,6 +69,17 @@ jobs:
       - run: cargo clippy --all-targets --frozen -- -D warnings
       - run: cargo test --frozen
       - run: cargo doc --no-deps --frozen
+      - name: Verify the optional worker, local S3 fixture and isolated restore
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -eu
+          cargo clippy --features backup --all-targets --frozen -- -D warnings
+          cargo test --features backup --lib --frozen
+          cargo build --frozen --bin dn7-server
+          cargo build --features backup --bin dn7-backup --frozen
+          python3 -B scripts/test-backup.py --bin-dir target/debug
       - name: Build release binary
         if: matrix.toolchain == 'pinned'
         run: cargo build --release --frozen

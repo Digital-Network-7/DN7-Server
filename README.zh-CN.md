@@ -72,6 +72,10 @@ cargo build --release --frozen
 
 [CI](.github/workflows/ci.yml) 在 macOS 与 Ubuntu 上使用两版 Rust。独立进程测试需监听随机回环端口，全部凭据与数据均为临时生成。测试覆盖持久化、登出、并发编辑、跨账户权限、错误请求与迁移保护。
 
+## 在线加密备份
+
+使用[独立备份程序与恢复演练](docs/backup.zh-CN.md)生成包含已提交 WAL 的一致快照，归档已封组的计量证据。Server 运行不依赖 S3。备份功能按需启用，自动删除保持关闭。
+
 ## 演练停机备份与升级
 
 [升级检查](scripts/test-upgrade.py)使用[第 13 版数据库对应的历史构建](https://github.com/Digital-Network-7/DN7-Server/commit/8c42d28360550d08948603475c96fc9c438df26e9bc11a479765be1904269a38)和当前候选构建。请用普通测试账户，将两份可信构建分别存放在独立目录，准备 Python 3.9 以上及 SQLite 3.37 以上。脚本自行生成私有测试数据，只监听随机回环端口，不接受外部数据库。

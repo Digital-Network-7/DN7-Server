@@ -26,6 +26,8 @@ pub mod scheduler;
 mod session;
 mod snippets;
 mod store;
+#[cfg(feature = "backup")]
+pub use store::backup;
 mod terminal;
 mod transfer;
 pub use control::Controller;

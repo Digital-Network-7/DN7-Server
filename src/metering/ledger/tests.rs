@@ -3,6 +3,8 @@
 mod archive;
 mod clock;
 mod recovery;
+#[cfg(feature = "backup")]
+mod restore;
 use super::*;
 use crate::{membership::Catalog, metering::policy::Budget};
 use dn7_protocol::{

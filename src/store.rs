@@ -24,6 +24,9 @@ pub(crate) fn test_schema(db: &Connection) {
         db.execute_batch(migration).unwrap()
     }
 }
+#[cfg(feature = "backup")]
+pub mod backup;
+
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_accounts.sql"),
     include_str!("../migrations/0002_terminals.sql"),

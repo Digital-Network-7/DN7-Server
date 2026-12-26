@@ -72,6 +72,10 @@ cargo build --release --frozen
 
 [CI](.github/workflows/ci.yml) runs both toolchains on macOS and Ubuntu. Process tests require random loopback ports and use disposable credentials and data. Tests exercise persistence, logout, concurrent editors, ownership, malformed requests and migration checks.
 
+## Encrypted online backups
+
+Use the [optional backup worker and restoration exercise](docs/backup.md) to capture consistent live WAL snapshots and sealed metering evidence in a separate process. Server stays independent of S3. The feature is opt-in and automatic deletion remains disabled.
+
 ## Rehearse a stopped backup
 
 [The upgrade check](scripts/test-upgrade.py) uses a [reviewed schema-13 build](https://github.com/Digital-Network-7/DN7-Server/commit/8c42d28360550d08948603475c96fc9c438df26e9bc11a479765be1904269a38) and this checkout's candidate. Use two trusted builds in separate directories, Python 3.9+ with SQLite 3.37+ and a non-privileged test account. The script creates its own private data, launches only on random loopback ports and takes no input database.
