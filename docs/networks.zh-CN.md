@@ -36,6 +36,8 @@ Free 可保留一个中国大陆私网。Pro 和 Ultra 在两区合计可用两�
 - PUT 需携带 CSRF、清单版本和 `{"device_id":"<uuid>","agent_id":"<uuid>","requested":true,"confirm":true}`。撤回时将 `requested` 设为 false。返回两个设备标识、`network_id`、`requested`、更新后的 `revision` 和 `forwarding: false`。携带当前版本重复提交相同意图不会再次变更。新增申请要求所属设备已配对、待命验证完成，且由 Server 选定具备独立私网控制通道的同区节点。冻结时返回 409，分区冲突返回 403，缺少可用路由返回 503。冻结或离线期间仍可撤回。
 - `unassigned` 表示没有对应节点，`pending` 表示等待当前版本的回执，`acknowledged` 表示节点已确认失效通知。回执不能证明当前在线或设备获准加入。删除和移除后，未确认的撤销通知会继续保留至收到匹配回执。
 
+离线设备的[原节点到期退役](routes.zh-CN.md)时，即使 Server 在截止时刻停机且旧监听已移除，申请也会转为 `unassigned`。原申请时间、会员冻结状态和旧回执证据均保留。同分区的新路由须通过认证并完成证明后，申请才会关联新节点。新节点仍须确认自己的版本。这些步骤都不会开启转发。
+
 ## 可选的本机通知通道
 
 在对应待命节点的 `routes.json` 配置 `region` 和 `network_control`，例如 `127.0.0.1:18448`。同目录下新建仅本用户可读写的 `network/`，放入独立的 `control-ca.der`、`control.der`、`control.key` 及固定的 `instance.der`。客户端证书通用名必须为 `<instance_id>.network`。使用独立的 IPv4 本机非特权端口，各角色不得共用密钥。未配置此监听的原有环境继续可用。[私网控制 V1](https://github.com/Digital-Network-7/DN7-Core/blob/2dbc524961e1a287308f1de26ff0aa3ed34e81a6c90555f4feb4d02e80b1d8cf/contracts/network/v1/README.zh-CN.md) 只传送失效通知。

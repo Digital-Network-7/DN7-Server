@@ -14,6 +14,7 @@ use dn7_protocol::{
     types::{RelayId, RequestId},
 };
 use rusqlite::Transaction;
+mod removed;
 mod report;
 mod selection;
 use std::{collections::HashMap, num::NonZeroU32, str::FromStr, time::Instant};
@@ -79,6 +80,7 @@ struct Relay {
 #[derive(Default)]
 pub(crate) struct Registry {
     policies: HashMap<RelayId, Policy>,
+    removed: removed::Removed,
     preferred: Option<RelayId>,
     node: crate::node::Window,
     clients: HashMap<AgentId, Client>,
@@ -142,11 +144,13 @@ impl Registry {
                 .retirement
                 .recover(tx, crate::capacity::now_ms()? as u64 / 1000)?;
         }
+        self.removed.refresh(tx, &self.policies)?;
         self.failed = false;
         Ok(())
     }
     pub(crate) fn needs_maintenance(&self) -> bool {
         self.failed
+            || self.removed.due()
             || self
                 .policies
                 .values()
@@ -159,6 +163,7 @@ impl Registry {
     /// A late notification must never close a replacement connection.
     /// Overflow closes the affected socket, causing its allocations to expire.
     pub(crate) fn committed(&mut self) {
+        self.removed.committed();
         for (route, audience) in self.outbox.drain(..) {
             let id = route.control.binding.agent_id;
             if audience != Audience::Relay
@@ -219,6 +224,9 @@ impl Registry {
         self.node = node;
         if self.failed {
             return self.reset(tx);
+        }
+        if self.removed.due() {
+            self.removed.refresh(tx, &self.policies)?;
         }
         for (&id, policy) in &mut self.policies {
             policy.retirement.maintain(tx)?;

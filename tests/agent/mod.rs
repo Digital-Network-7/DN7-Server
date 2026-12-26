@@ -179,9 +179,18 @@ impl Rig {
         self.restart_with(enabled, None).await
     }
     async fn restart_with(&mut self, enabled: bool, routes: Option<&Data>) {
+        self.restart_after(enabled, routes, |_| {}).await
+    }
+    async fn restart_after(
+        &mut self,
+        enabled: bool,
+        routes: Option<&Data>,
+        stopped: impl FnOnce(&Data),
+    ) {
         self.service.abort();
         let _ = (&mut self.service).await;
         self.app = Router::new();
+        stopped(&self.data);
         let path = enabled.then_some(self.config.path.0.as_path());
         let (app, server) = timeout(WAIT, async {
             loop {

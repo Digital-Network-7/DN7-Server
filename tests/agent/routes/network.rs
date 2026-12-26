@@ -17,7 +17,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> (Config, Self) {
         let agents = Config::new();
-        let mut standby = Standby::new(&agents);
+        let fixture = Self::for_agents(&agents);
+        (agents, fixture)
+    }
+    fn for_agents(agents: &Config) -> Self {
+        let mut standby = Standby::new(agents);
         let dir = Data(standby.path.0.join("network"));
         fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
         let ca = transport::authority(&dir, "control-ca.der", "control");
@@ -39,16 +43,13 @@ impl Fixture {
         standby.config["region"] = json!("mainland");
         standby.config["network_control"] = json!(addr);
         configure(&standby.config, &standby);
-        (
-            agents,
-            Self {
-                standby,
-                addr,
-                key,
-                unapproved,
-                _dir: dir,
-            },
-        )
+        Self {
+            standby,
+            addr,
+            key,
+            unapproved,
+            _dir: dir,
+        }
     }
     async fn open(&self) -> Socket {
         timeout(
@@ -158,6 +159,93 @@ async fn apply(rig: &Rig, path: &str, body: &Value, version: u64, status: u16) -
     )
     .await
     .value
+}
+
+#[tokio::test]
+async fn removed_carrier_retires_offline_and_only_a_proved_successor_rebinds_the_request() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let (agents, mut old) = Fixture::new();
+    let new = Fixture::for_agents(&agents);
+    old.standby.config["expires_at"] = json!(now() + 86_400);
+    configure(&old.standby.config, &old.standby);
+    let (mut rig, _) = Rig::configured(false, agents, Some(&old.standby.path)).await;
+    let binding = rig.bind(0, None).await;
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let mut relay = old.standby.open().await;
+    establish(&mut agent, &mut relay, &control, 1).await;
+    let network = json_req(
+        &rig.app,
+        rig.owner.change("POST", "networks", 1),
+        json!({"name":"local","region":"mainland"}),
+        200,
+    )
+    .await
+    .value;
+    let path = format!(
+        "networks/{}/requests",
+        network["items"][0]["id"].as_str().unwrap()
+    );
+    let mut request = binding.clone();
+    request["requested"] = json!(true);
+    request["confirm"] = json!(true);
+    apply(&rig, &path, &request, 2, 200).await;
+    let mut notices = old.open().await;
+    let initial = receive_notice(&mut notices).await;
+    assert_eq!(initial.change.unwrap().action, Action::Recheck);
+    reply(&mut notices, initial).await;
+    barrier(&mut notices).await;
+    let before = read_page(&rig, &path).await;
+    assert_eq!(before["items"][0]["delivery"], "acknowledged");
+    drop((agent, relay, notices));
+
+    // Advance only the stopped fixture's expiry relative to UTC. The new
+    // configuration omits the old listener and the Agent remains offline.
+    rig.restart_after(true, Some(&new.standby.path), |data| {
+        assert_eq!(
+            data.db()
+                .execute(
+                    "UPDATE route_retirements SET expires_at=? WHERE retired=0",
+                    [now() - 1]
+                )
+                .unwrap(),
+            1
+        );
+    })
+    .await;
+    let offline = read_page(&rig, &path).await;
+    assert_eq!(offline["items"][0]["delivery"], "unassigned");
+    assert_eq!(
+        offline["items"][0]["requested_at"],
+        before["items"][0]["requested_at"]
+    );
+    rig.restart_with(true, Some(&new.standby.path)).await;
+    assert_eq!(read_page(&rig, &path).await, offline);
+
+    let (mut agent, control) = rig.connect(0, &binding, false).await;
+    let mut relay = new.standby.open().await;
+    let open = allocate(&mut agent, &control, 2).await;
+    assert_eq!(open["route"]["relay_id"], new.standby.config["relay_id"]);
+    let proof = prove(&mut relay, &open).await;
+    assert_eq!(read_page(&rig, &path).await, offline);
+    ask(&mut agent, "route.confirm", proof, "route.ready").await;
+    assert_eq!(
+        read_page(&rig, &path).await["items"][0]["delivery"],
+        "pending"
+    );
+    let mut notices = new.open().await;
+    let notice = receive_notice(&mut notices).await;
+    assert_eq!(notice.change.unwrap().action, Action::Recheck);
+    reply(&mut notices, notice).await;
+    barrier(&mut notices).await;
+    let after = read_page(&rig, &path).await;
+    assert_eq!(after["items"], before["items"]);
+    assert_eq!(after["forwarding"], false);
 }
 
 #[tokio::test]

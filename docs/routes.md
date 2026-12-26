@@ -12,6 +12,8 @@ Add an optional positive UTC second `expires_at` to the Server’s `routes.json`
 
 Migration 0020 preserves the logical device ID, monotonically increasing binding revision, Relay identifiers and retirement times. Repeat reads and process restarts keep the same revision. Credentials and lease epochs follow the separate Route V1 protocol. The control link, tickets and renewals expire no later than the retirement boundary. A missing successor leaves a warning window for the last 48 hours and stops standby at expiry. Enrollment and heartbeat remain independent.
 
+Server also honors deadlines for removed listeners. Startup and authority recovery seal overdue IDs in the same SQLite transaction as the route reset. The writer remembers the next absent listener's deadline. Either UTC or the original monotonic limit can trigger maintenance, even with no Agent or Relay online. An aborted transaction leaves the schedule due for another check. Routine writes need no scan of past retirements. Removing a profile alone cannot retire an indefinite node or shorten a future schedule.
+
 ## Same-region standby handover
 
 In an isolated standby authority, set `region` to `mainland` or `overseas` and list approved Relay UUIDs in `alternates` on the primary Server profile. Place each additional profile in a private child directory named exactly after its UUID, with the same five files below, a matching `relay_id`, an explicit region and separate keys, listener, standby address, instance and peer IDs. One installation can only be approved in one partition. Each node ID retains its operator partition across restarts. This designation does not establish the Agent’s private network egress location.
