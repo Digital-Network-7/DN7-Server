@@ -1,6 +1,6 @@
 # Relay 用量计量
 
-[English](metering.md) · [个人会员](membership.zh-CN.md) · [终端授权](terminals.zh-CN.md) · [文件任务](transfers.zh-CN.md)
+[English](metering.md) · [个人会员](membership.zh-CN.md) · [终端授权](terminals.zh-CN.md) · [文件任务](transfers.zh-CN.md) · [存储测算与保留](metering-retention.zh-CN.md)
 
 可选的本地控制服务向认证后的终端与文件进程分配有界的用量份额。Relay 测量成功写入的数据，Server 校验任务授权、用量上限和累计证据，再保存账户总量。计量结果仍依赖受信进程如实测量。当前没有支付、退款或生产计费接口。
 

@@ -1,6 +1,6 @@
 # Relay metering
 
-[简体中文](metering.zh-CN.md) · [Personal membership](membership.md) · [Terminal grants](terminals.md) · [File transfers](transfers.md)
+[简体中文](metering.zh-CN.md) · [Personal membership](membership.md) · [Terminal grants](terminals.md) · [File transfers](transfers.md) · [Storage estimates and retention](metering-retention.md)
 
 The optional local authority approves bounded traffic shares for authenticated terminal and file processes. The Relay measures successful writes. Server verifies the authorized task, limits and cumulative evidence, then saves the account totals. An authenticated process remains a trusted source of those measurements. This service has no payment, refund or production billing interface.
 
