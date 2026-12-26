@@ -1,5 +1,6 @@
 //! Same-origin user sessions. The account is resolved inside each transaction.
 pub(crate) mod names;
+pub(crate) mod protection;
 pub(crate) mod security;
 pub(crate) mod signup;
 pub(crate) mod time;
@@ -33,8 +34,8 @@ pub(crate) struct Credentials {
 #[derive(Serialize)]
 pub(crate) struct User {
     pub(crate) id: String,
-    email: String,
-    plan: String,
+    pub(crate) email: String,
+    pub(crate) plan: String,
 }
 
 #[derive(Serialize)]

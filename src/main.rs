@@ -11,7 +11,7 @@ use std::{
 use tokio::{net::TcpListener, signal, time::timeout};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173 | --webapp-api] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--node-budget-dir DIR] [--admin-dir DIR] [--signup-socket SOCKET]\ndn7-server credential-status SOCKET DAEMON_UID\ndn7-server verify-relay PRIVATE_DIR\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
+const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173 | --webapp-api] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--node-budget-dir DIR] [--admin-dir DIR] [--signup-socket SOCKET [--mail-dir DIR]]\ndn7-server credential-status SOCKET DAEMON_UID\ndn7-server verify-relay PRIVATE_DIR\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
 
 enum Frontend {
     SameOrigin(String),
@@ -28,6 +28,7 @@ struct Config {
     node_budget: Option<PathBuf>,
     admin: Option<PathBuf>,
     signup: Option<PathBuf>,
+    mail: Option<PathBuf>,
     frontend: Frontend,
     listen: SocketAddr,
 }
@@ -41,6 +42,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
     let mut node_budget = None;
     let mut admin = None;
     let mut signup = None;
+    let mut mail = None;
     while let Some(key) = args.next() {
         if key == "--webapp-api" && frontend.is_none() {
             frontend = Some(Frontend::WebAppApi);
@@ -72,6 +74,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
             "--routes-dir" if routes.is_none() && !value.is_empty() => {
                 routes = Some(PathBuf::from(value))
             }
+            "--mail-dir" if mail.is_none() && !value.is_empty() => {
+                mail = Some(PathBuf::from(value))
+            }
             "--signup-socket" if signup.is_none() && !value.is_empty() => {
                 signup = Some(PathBuf::from(value))
             }
@@ -88,7 +93,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
         }
     }
     let listen = listen.unwrap_or_else(|| ([127, 0, 0, 1], 18700).into());
-    if signup.is_some() && matches!(frontend, Some(Frontend::WebAppApi)) {
+    if mail.is_some() && signup.is_none()
+        || signup.is_some() && matches!(frontend, Some(Frontend::WebAppApi))
+    {
         return None;
     }
     listen.ip().is_loopback().then_some(Config {
@@ -101,6 +108,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
         node_budget,
         admin,
         signup,
+        mail,
         frontend: frontend.unwrap_or_else(|| Frontend::SameOrigin("http://localhost:5173".into())),
         listen,
     })
@@ -117,9 +125,15 @@ async fn serve(cfg: Config) -> Result<(), &'static str> {
     };
     let (app, controller) = match cfg.frontend {
         Frontend::SameOrigin(origin) => match cfg.signup {
-            Some(socket) => {
-                dn7_server::enrollment_control_plane(&cfg.data, &origin, dirs, &socket).await
-            }
+            Some(socket) => match cfg.mail {
+                Some(mail) => {
+                    dn7_server::mailbox_control_plane(&cfg.data, &origin, dirs, &socket, &mail)
+                        .await
+                }
+                None => {
+                    dn7_server::enrollment_control_plane(&cfg.data, &origin, dirs, &socket).await
+                }
+            },
             None => dn7_server::control_plane_with_options(&cfg.data, &origin, dirs).await,
         },
         Frontend::WebAppApi => dn7_server::webapp_control_plane(&cfg.data, dirs).await,
@@ -147,6 +161,9 @@ async fn serve(cfg: Config) -> Result<(), &'static str> {
         dn7_server::StartupError::Admin => "Check private admin configuration",
         dn7_server::StartupError::InvalidOrigin => "Invalid browser origin",
         dn7_server::StartupError::Storage => "Check the private data directory and schema version",
+        dn7_server::StartupError::Mail => {
+            "Check the private inbox directory, key and receipt socket"
+        }
         dn7_server::StartupError::Passwords => "Could not initialize the password service",
     })?;
     let listener = TcpListener::bind(cfg.listen)

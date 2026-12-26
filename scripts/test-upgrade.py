@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import traceback
 
 ORIGIN = "http://localhost:5173"
 
@@ -149,7 +150,7 @@ def exercise(root, previous, candidate):
         other.call(port, "auth/me", 401)
         owner.verify(port, inventory)
         neighbor.verify(port, empty)
-    version = inspect(target, 16)
+    version = inspect(target, 18)
     print("Passed upgrade, login retirement, owner separation and SQLite checks.", flush=True)
 
     # An old executable must refuse a *copy* of the newer database. A launch
@@ -175,7 +176,7 @@ def exercise(root, previous, candidate):
         other.call(port, "auth/me", 401)
         Browser(port, changed).verify(port, inventory)
         neighbor.verify(port, empty)
-    require(inspect(target, 16) == version, "unexpected repeat migration")
+    require(inspect(target, 18) == version, "unexpected repeat migration")
 
     # This branch deliberately restores old credentials. It is never exposed
     # to another client or reused as the upgraded service.
@@ -205,5 +206,12 @@ if __name__ == "__main__":
         main()
     except CheckFailed as exc:
         sys.exit("Upgrade check failed at " + str(exc))
-    except Exception:
-        sys.exit("Upgrade check failed in the test environment.")
+    except Exception as error:
+        # Keep OS and HTTP messages private. Report the exception class,
+        # numeric errno and nearest fixture line to make CI failures actionable.
+        frames = traceback.extract_tb(error.__traceback__)
+        lines = [f.lineno for f in frames if Path(f.filename).name == "test-upgrade.py"]
+        code = getattr(error, "errno", None)
+        suffix = f", errno {code}" if isinstance(code, int) else ""
+        site = lines[-1] if lines else 0
+        sys.exit(f"Upgrade check failed on line {site} ({type(error).__name__}{suffix}).")

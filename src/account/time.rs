@@ -36,7 +36,7 @@ pub(crate) fn expire(tx: &Transaction<'_>, now: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn issue(tx: &Transaction<'_>, now: i64) -> Result<()> {
+pub(crate) fn issue(tx: &Transaction<'_>, now: i64) -> Result<()> {
     let high = high_water(tx)?;
     if now < high {
         // Protect the lifetime bound without conflating a skewed clock with

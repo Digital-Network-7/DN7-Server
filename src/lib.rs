@@ -15,6 +15,7 @@ mod error;
 mod host_keys;
 mod inventory;
 mod json;
+mod mail;
 mod membership;
 mod metering;
 mod node;
@@ -52,6 +53,8 @@ pub enum StartupError {
     InvalidOrigin,
     /// Private directory permissions, database creation or schema validation failed.
     Storage,
+    /// Private inbox key material or local receipt socket is invalid.
+    Mail,
     /// Password service initialization failed.
     Passwords,
     /// Relay mappings, trust material or the dedicated listener failed validation.
@@ -215,6 +218,28 @@ pub async fn enrollment_control_plane(
     dirs: ControlDirectories<'_>,
     socket: &Path,
 ) -> Result<(Router, Controller), StartupError> {
+    verified_plane(data, origin, dirs, socket, None).await
+}
+
+/// Verified enrollment plus private inboxes. Both listeners are local and
+/// the hosted API remains completely separate from this configuration.
+pub async fn mailbox_control_plane(
+    data: &Path,
+    origin: &str,
+    dirs: ControlDirectories<'_>,
+    socket: &Path,
+    mail_dir: &Path,
+) -> Result<(Router, Controller), StartupError> {
+    verified_plane(data, origin, dirs, socket, Some(mail_dir)).await
+}
+
+async fn verified_plane(
+    data: &Path,
+    origin: &str,
+    dirs: ControlDirectories<'_>,
+    socket: &Path,
+    mail_dir: Option<&Path>,
+) -> Result<(Router, Controller), StartupError> {
     let frontend = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
     let parsed = url::Url::parse(origin).map_err(|_| StartupError::InvalidOrigin)?;
     if !matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
@@ -222,21 +247,34 @@ pub async fn enrollment_control_plane(
     }
     let delivery = account::signup::Adapter::open(socket).map_err(|_| StartupError::Storage)?;
     let browser = Browser::SameOrigin(frontend);
-    let service = Controller::open(data, browser.clone(), dirs).await?;
+    let mut service = Controller::open(data, browser.clone(), dirs).await?;
+    let keys = match mail_dir {
+        Some(dir) => Some(
+            mail::Keys::load(&service.store(), data, dir)
+                .await
+                .map_err(|_| StartupError::Mail)?,
+        ),
+        None => None,
+    };
+    if let (Some(dir), Some(keys)) = (mail_dir, &keys) {
+        service.mail =
+            Some(mail::Service::bind(dir, keys.clone()).map_err(|_| StartupError::Mail)?);
+    }
     Ok((
-        account_router(browser, service.store(), Some(delivery))?,
+        account_router(browser, service.store(), Some(delivery), keys)?,
         service,
     ))
 }
 
 fn router(browser: Browser, db: Store) -> Result<Router, StartupError> {
-    account_router(browser, db, None)
+    account_router(browser, db, None, None)
 }
 
 fn account_router(
     browser: Browser,
     db: Store,
     enrollment: Option<account::signup::Adapter>,
+    keys: Option<mail::Keys>,
 ) -> Result<Router, StartupError> {
     let state = State {
         db,
@@ -287,6 +325,10 @@ fn account_router(
                 .put(inventory::update::<inventory::Identity>)
                 .delete(inventory::delete::<inventory::Identity>),
         );
+    let routes = match keys {
+        Some(keys) => routes.merge(mail::routes(keys)),
+        None => routes,
+    };
     let registration = if enrollment.is_some() {
         "verified"
     } else {

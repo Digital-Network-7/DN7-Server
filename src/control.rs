@@ -16,6 +16,7 @@ use tokio::{
 pub struct Controller {
     db: Store,
     pub(crate) browser: crate::web::Browser,
+    pub(crate) mail: Option<crate::mail::Service>,
     relay: Option<(TcpListener, terminal::Transport)>,
     agents: Option<(TcpListener, agent::Transport)>,
     files: Option<(TcpListener, transfer::Transport)>,
@@ -138,6 +139,7 @@ impl Controller {
         let db = Store::with_registry(dir, registry).map_err(|_| StartupError::Storage)?;
         Ok(Self {
             db,
+            mail: None,
             relay,
             agents,
             files,
@@ -153,7 +155,11 @@ impl Controller {
 
     /// Stop the HTTP listener if any configured service or maintenance fails.
     pub async fn run(self) -> io::Result<()> {
-        if self.relay.is_none() && self.agents.is_none() && self.files.is_none() {
+        if self.relay.is_none()
+            && self.agents.is_none()
+            && self.files.is_none()
+            && self.mail.is_none()
+        {
             return std::future::pending().await;
         }
         tokio::select! {
@@ -184,6 +190,12 @@ impl Controller {
             result=async {
                 match self.metering {
                     Some((listener,transport))=>metering::run(self.db.clone(),listener,transport).await,
+                    None=>std::future::pending().await,
+                }
+            }=>result,
+            result = async{
+                match self.mail {
+                    Some(service)=>service.run(self.db.clone()).await,
                     None=>std::future::pending().await,
                 }
             }=>result,

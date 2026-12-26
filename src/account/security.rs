@@ -253,13 +253,13 @@ async fn change(
 
 // Recheck the live session and both account epochs in the writer transaction.
 // This proof never leaves the current request and cannot authorize another UID.
-pub(super) struct CurrentPassword {
+pub(crate) struct CurrentPassword {
     version: super::LoginVersion,
     email: String,
     phc: String,
 }
 impl CurrentPassword {
-    pub(super) fn check(&self, tx: &Transaction<'_>, user: &super::User) -> Result<()> {
+    pub(crate) fn check(&self, tx: &Transaction<'_>, user: &super::User) -> Result<()> {
         if user.id != self.version.id || user.email != self.email {
             return Err(Error::Unauthorized);
         }
@@ -271,7 +271,7 @@ impl CurrentPassword {
     }
 }
 
-pub(super) async fn verify_current(
+pub(crate) async fn verify_current(
     state: &State,
     session: &Session,
     password: Zeroizing<String>,

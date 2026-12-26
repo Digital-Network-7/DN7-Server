@@ -85,7 +85,7 @@ The check stops the older service cleanly, copies the complete directory and upg
 ## Planned work
 
 - Add authenticated live host key observations, temporary credential delivery and multi-Relay scheduling.
-- Add device access controls, email verification, multi-factor authentication and credential management.
+- Extend device access controls and credential management. Test delivery providers, recovery and second-factor enforcement before opening public registration.
 - Implement authorized Agent data transport, payment processing, audited reconciliation and dynamic cross-node budgets. The current SQLite design targets a single local control plane.
 
 ## Related projects

@@ -39,6 +39,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0014_browser_logins.sql"),
     include_str!("../migrations/0015_addresses.sql"),
     include_str!("../migrations/0016_username_prompt.sql"),
+    include_str!("../migrations/0017_account_protection.sql"),
+    include_str!("../migrations/0018_inboxes.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -94,7 +96,7 @@ pub(crate) struct Store {
     authority: Arc<fs::File>,
 }
 
-fn wall() -> Result<i64> {
+pub(crate) fn wall() -> Result<i64> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Unavailable)?;
