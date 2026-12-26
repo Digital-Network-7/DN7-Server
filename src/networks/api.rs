@@ -55,10 +55,16 @@ fn snapshot(tx: &Transaction<'_>, uid: &str, now: i64) -> Result<Snapshot> {
     let plan = membership.plan.entitlement();
     let mut items = items(tx, uid)?;
     let active = items.iter().filter(|i| i.state == Status::Eligible).count();
-    let notice_days = if forecast(&mut items, membership)? {
+    // Milestone receipts remain durable even if the wall clock steps back.
+    // Only display an issued notice whose window fits this snapshot's time.
+    let notice_days = if forecast(&mut items, membership)?
+        && let Some(end) = membership.ends_at
+        && let Some(nearest) = networks::notice(now as u64, end as u64)
+    {
         tx.query_row(
-            "SELECT min(days) FROM network_notices WHERE owner_id=? AND membership_revision=?",
-            params![uid, membership.revision],
+            "SELECT min(days) FROM network_notices WHERE owner_id=? AND membership_revision=?
+               AND issued_at<=? AND days>=?",
+            params![uid, membership.revision, now, nearest],
             |r| r.get::<_, Option<u8>>(0),
         )?
     } else {
@@ -204,4 +210,37 @@ async fn remove(
         set_order(tx, uid, &keep.into_iter().map(|v| v.1).collect::<Vec<_>>())
     })
     .await
+}
+
+#[test]
+fn clock_rollback_hides_premature_notices_but_preserves_delivery_history() {
+    use super::tests::{END, setup};
+    let mut db = setup();
+    for (i, days) in [7, 3, 1].into_iter().enumerate() {
+        let at = END - days * DAY as i64;
+        let tx = db.transaction().unwrap();
+        // The maintenance tick can issue a reminder while no browser is signed in.
+        tick(&tx, at).unwrap();
+        tx.commit().unwrap();
+        for (now, expected) in [
+            (at - 120, [None, Some(7), Some(3)][i]),
+            (at, Some(days as u8)),
+        ] {
+            let tx = db.transaction().unwrap();
+            tick(&tx, now).unwrap();
+            time::issue(&tx, now).unwrap();
+            let data = snapshot(&tx, "u", now).unwrap();
+            assert_eq!(data.observed_at, now);
+            assert_eq!(data.notice_days, expected);
+            assert_eq!(data.items.len(), 1);
+            assert_eq!(
+                tx.query_row("SELECT count(*) FROM network_notices", [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                i + 1
+            );
+            // Do not advance the browser clock across iterations.
+            tx.rollback().unwrap();
+        }
+    }
 }

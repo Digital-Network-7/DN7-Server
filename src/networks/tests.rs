@@ -1,10 +1,10 @@
 use super::*;
 use rusqlite::Connection;
 
-const END: i64 = 2_000_000_000;
+pub(super) const END: i64 = 2_000_000_000;
 const DAY_S: i64 = DAY as i64;
 
-fn setup() -> Connection {
+pub(super) fn setup() -> Connection {
     let mut db = Connection::open_in_memory().unwrap();
     crate::store::test_schema(&db);
     let tx = db.transaction().unwrap();

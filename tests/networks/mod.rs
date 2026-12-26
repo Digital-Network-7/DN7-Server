@@ -305,3 +305,29 @@ async fn standalone_server_enforces_expiry_even_without_any_clients() {
     assert_eq!(after["revision"], 3);
     assert_eq!(state(&after), ["frozen_region"]);
 }
+
+#[tokio::test]
+async fn pro_after_ultra_previews_both_frozen_overseas_and_restored_mainland() {
+    let data = Data::new();
+    let app = data.router();
+    let owner = register(&app, "preview@example.invalid").await;
+    paid(&data, "ultra");
+    add(&app, &owner, 1, "first", "overseas", 200).await;
+    add(&app, &owner, 2, "second", "overseas", 200).await;
+    add(&app, &owner, 3, "third", "mainland", 200).await;
+    paid(&data, "pro");
+    let view = list(&app, &owner).await;
+    assert_eq!(state(&view), ["eligible", "eligible", "frozen_limit"]);
+    let expiry = view["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["on_expiry"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(expiry, ["frozen_region", "frozen_region", "eligible"]);
+    assert_eq!(view["notice_days"], 1);
+    expire(&data);
+    let actual = list(&app, &owner).await;
+    assert_eq!(state(&actual), expiry);
+    assert_eq!(actual["forwarding"], false);
+}
