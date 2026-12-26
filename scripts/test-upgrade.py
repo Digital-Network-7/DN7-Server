@@ -149,7 +149,7 @@ def exercise(root, previous, candidate):
         other.call(port, "auth/me", 401)
         owner.verify(port, inventory)
         neighbor.verify(port, empty)
-    version = inspect(target, 14)
+    version = inspect(target, 15)
     print("Passed upgrade, login retirement, owner separation and SQLite checks.", flush=True)
 
     # An old executable must refuse a *copy* of the newer database. A launch
@@ -175,7 +175,7 @@ def exercise(root, previous, candidate):
         other.call(port, "auth/me", 401)
         Browser(port, changed).verify(port, inventory)
         neighbor.verify(port, empty)
-    require(inspect(target, 14) == version, "unexpected repeat migration")
+    require(inspect(target, 15) == version, "unexpected repeat migration")
 
     # This branch deliberately restores old credentials. It is never exposed
     # to another client or reused as the upgraded service.

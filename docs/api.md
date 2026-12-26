@@ -10,6 +10,8 @@ OPTIONS accepts the route's GET, POST, PUT or DELETE method and the headers `Acc
 
 ## Account
 
+The registration row below is for local fixtures with an external address. See [verified enrollment and username changes](enrollment.md) for the isolated DN7 flow.
+
 | Request | Body | Successful response |
 | --- | --- | --- |
 | `POST /auth/register` | `{email,password}` | 201 with sign-in |

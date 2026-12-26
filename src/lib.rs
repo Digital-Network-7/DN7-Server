@@ -206,7 +206,38 @@ async fn open_plane(
     Ok((router(browser, service.store())?, service))
 }
 
+/// Opt-in enrollment for an isolated same-origin installation. Its adapter
+/// verifies platform assertions and delivers codes out-of-band. This router
+/// deliberately excludes legacy email-only registration.
+pub async fn enrollment_control_plane(
+    data: &Path,
+    origin: &str,
+    dirs: ControlDirectories<'_>,
+    socket: &Path,
+) -> Result<(Router, Controller), StartupError> {
+    let frontend = validation::origin(origin).ok_or(StartupError::InvalidOrigin)?;
+    let parsed = url::Url::parse(origin).map_err(|_| StartupError::InvalidOrigin)?;
+    if !matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        return Err(StartupError::InvalidOrigin);
+    }
+    let delivery = account::signup::Adapter::open(socket).map_err(|_| StartupError::Storage)?;
+    let browser = Browser::SameOrigin(frontend);
+    let service = Controller::open(data, browser.clone(), dirs).await?;
+    Ok((
+        account_router(browser, service.store(), Some(delivery))?,
+        service,
+    ))
+}
+
 fn router(browser: Browser, db: Store) -> Result<Router, StartupError> {
+    account_router(browser, db, None)
+}
+
+fn account_router(
+    browser: Browser,
+    db: Store,
+    enrollment: Option<account::signup::Adapter>,
+) -> Result<Router, StartupError> {
     let state = State {
         db,
         passwords: Passwords::new().map_err(|_| StartupError::Passwords)?,
@@ -256,10 +287,24 @@ fn router(browser: Browser, db: Store) -> Result<Router, StartupError> {
                 .put(inventory::update::<inventory::Identity>)
                 .delete(inventory::delete::<inventory::Identity>),
         );
+    let registration = if enrollment.is_some() {
+        "verified"
+    } else {
+        "local"
+    };
     match browser {
         Browser::SameOrigin(_) => Ok(upstream(
             state,
-            routes.route("/api/v1/auth/register", post(account::register)),
+            match enrollment {
+                Some(adapter) => routes
+                    .merge(account::signup::routes(adapter))
+                    .merge(account::names::routes()),
+                None => routes.route("/api/v1/auth/register", post(account::register)),
+            }
+            .route(
+                "/api/v1/auth/registration",
+                get(move || async move { axum::Json(serde_json::json!({"mode": registration})) }),
+            ),
             browser,
         )),
         // Keep registration out of both routing and preflight. The outer

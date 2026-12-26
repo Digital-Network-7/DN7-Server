@@ -1,5 +1,7 @@
 //! Same-origin user sessions. The account is resolved inside each transaction.
+pub(crate) mod names;
 pub(crate) mod security;
+pub(crate) mod signup;
 pub(crate) mod time;
 pub(crate) use crate::session::Session;
 use crate::{
@@ -235,7 +237,10 @@ async fn authenticate(
     flow: Flow,
 ) -> Result<Response> {
     let previous = Session::previous(&headers)?;
-    let email = validation::email(&input.email)?;
+    let email = match flow {
+        Flow::Register => names::external(&input.email)?,
+        Flow::Login => validation::email(&input.email)?,
+    };
     let password = input.password;
     check_password_length(&password)?;
     let hints = security::Hints::read(&headers);

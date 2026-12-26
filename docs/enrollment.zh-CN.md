@@ -1,0 +1,43 @@
+# DN7 用户名与验证注册
+
+[English](enrollment.md) · **简体中文** · [浏览器接口](api.zh-CN.md)
+
+## 可用范围
+
+公网保持关闭注册。正式 WebApp 接口未挂载注册、平台登录和改名。仅在隔离的本机环境使用回环来源和专用验证适配器。旧库升级后地址表为空，不从测试账户、原邮箱或昵称推断归属。
+
+| 本机同源模式 | GET /auth/registration | 可用操作 |
+| --- | --- | --- |
+| 默认测试模式 | `{"mode":"local"}` | 仅用外部邮箱创建旧版测试账户，不能占用 DN7 名称 |
+| 指定 `--signup-socket /绝对路径/私有套接字` | `{"mode":"verified"}` | 使用验证注册，关闭旧版注册接口 |
+
+本机模式在单库中提交。开放前仍需独立副本确认归属、生产防滥用和真实验证渠道。请求失败或响应不可验证时，客户端不得降级为旧版注册。
+
+## 注册与登录
+
+路径相对 `/api/v1`。沿用[浏览器接口](api.zh-CN.md)的来源、会话和错误处理。每个账号有永久 UID 和唯一当前登录地址。平台身份和规范化后的辅助邮箱分别最多绑定一个已验证账号。
+
+1. 向 `POST /auth/signup/start` 提交 `{source:"web",name,auxiliary_email}` 或 `{source:"mini",platform_code,auxiliary_email}`。成功返回 202 和 `{challenge_id,email,expires_at}`，暂不占用名称。小程序经适配器核验后分配 wx 加 8 位随机小写字母或数字。辅助邮箱不得属于 dn7.cn 或其子域。每分钟同一辅助邮箱最多申请 3 次，全局 60 次。
+2. 向 `POST /auth/signup/verify` 提交 `{challenge_id,code}`，保留六位验证码开头的零。成功返回 200 和单次 `{grant}`。错误 5 次后失效。申请、验证码和凭证共用申请时起 10 分钟的期限，重启后失效。凭证仅用于本次注册，不能登录或访问资产。
+3. 向 `POST /auth/signup/finish` 提交 `{challenge_id,grant,password}`。服务端复核凭证及名称可用性，在同一事务中建号。201 仅返回 `{email}`，使用完整地址和密码另行登录。客户端不持久化验证码、凭证或密码。
+4. 向 `POST /auth/mini/login` 提交全新的 `{platform_code}`。已绑定身份取得原 UID 的正常会话，改名后同样有效。未绑定返回 404，重复注册已绑定身份返回 409，均不覆盖原账户资料。改密时所有浏览器和小程序会话一并撤销。
+
+## 改名
+
+使用 3–32 位英文字母、数字、点、下划线和连字符，首尾为字母或数字，不能连续使用点或选择系统保留名。服务端转小写并添加固定后缀 `@dn7.cn`。
+
+- `GET /account/name` 返回 `{name,revision,year,remaining,next_reset_at,observed_at,protected}`。时间为 UTC 整秒。保护记录为空或 `{name,expires_at,can_restore}`。
+- `PUT /account/name` 需要会话 CSRF 令牌、带引号的版本头 `If-Match` 和请求体 `{current_password,change}`。改名提交 `{action:"rename",name}`，若需提前释放更早的旧名，提示用户确认并在 `change.release` 中提交确切旧名。换回提交 `{action:"restore",name}`。
+- 北京时间每年 1 月 1 日零点获得一次改名机会，不累积。旧名保护 30 × 24 小时，期间可换回一次。换回后当年不能再改，跨年换回占用新年度机会，不可循环换回。
+- 提交前提醒迁移外部绑定。仅当前地址可用于登录，保护期内不转发个人信件，历史邮件和资产随 UID 保留。遇到版本过期、冲突、凭证失效或响应不明，重新读取资料再操作，不得静默确认释放其他名称。
+
+## 私有验证适配器
+
+套接字父目录使用规范绝对路径，目录和套接字同一所有者且不给组和其他用户任何权限。每次连接检查对端 UID，适配器也须限制调用方。每次发送一个 JSON 对象后半关闭写端，适配器 3 秒内应答并关闭连接，响应最多 256 字节。
+
+| 操作 | 额外字段 | 应答 |
+| --- | --- | --- |
+| `send_code` | `to, code, challenge_id, account, expires_at` | 接受投递后仅返回两个字节 `OK` |
+| `verify_mini` | `platform_code` | 核验签发方、应用、时效和单次使用后返回 `{"subject":"应用内稳定标识"}` |
+
+用后清除原始凭证，不记录请求体。运行 `cargo test --frozen --test api enrollment::` 可在临时数据库和内存适配器上验证，无需连接平台或发送邮件。

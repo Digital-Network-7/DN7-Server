@@ -251,15 +251,31 @@ async fn change(
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, clear)]).into_response())
 }
 
-// Both operations recheck the live session, owner and login epoch after the
-// bounded Argon2 workers finish. An independently committed revocation or
-// password change wins. Retirement of dependent grants is in the same commit.
-async fn secure(
+// Recheck the live session and both account epochs in the writer transaction.
+// This proof never leaves the current request and cannot authorize another UID.
+pub(super) struct CurrentPassword {
+    version: super::LoginVersion,
+    email: String,
+    phc: String,
+}
+impl CurrentPassword {
+    pub(super) fn check(&self, tx: &Transaction<'_>, user: &super::User) -> Result<()> {
+        if user.id != self.version.id || user.email != self.email {
+            return Err(Error::Unauthorized);
+        }
+        authorized_plan(tx, &self.version, &self.email, &self.phc).map_err(|e| match e {
+            Error::InvalidCredentials => Error::VersionConflict,
+            other => other,
+        })?;
+        Ok(())
+    }
+}
+
+pub(super) async fn verify_current(
     state: &State,
     session: &Session,
     password: Zeroizing<String>,
-    replacement: Option<Zeroizing<String>>,
-) -> Result<()> {
+) -> Result<CurrentPassword> {
     check_password_length(&password)?;
     let (email, record) = session
         .access(state, |tx, user| {
@@ -279,19 +295,27 @@ async fn secure(
             Error::InvalidCredentials => Error::CurrentPasswordInvalid,
             other => other,
         })?;
+    Ok(CurrentPassword {
+        version,
+        email,
+        phc,
+    })
+}
+
+async fn secure(
+    state: &State,
+    session: &Session,
+    password: Zeroizing<String>,
+    replacement: Option<Zeroizing<String>>,
+) -> Result<()> {
+    let proof = verify_current(state, session, password).await?;
     let next = match replacement {
         Some(value) => Some(state.passwords.hash(value).await?),
         None => None,
     };
     session
         .coordinated(state, move |tx, user, hash, _, _| {
-            if user.id != version.id || user.email != email {
-                return Err(Error::Unauthorized);
-            }
-            authorized_plan(tx, &version, &email, &phc).map_err(|e| match e {
-                Error::InvalidCredentials => Error::VersionConflict,
-                other => other,
-            })?;
+            proof.check(tx, &user)?;
             let changed = tx.execute(
                 "UPDATE accounts
                  SET login_epoch=login_epoch+1, password_hash=coalesce(?1,password_hash)

@@ -11,7 +11,7 @@ use std::{
 use tokio::{net::TcpListener, signal, time::timeout};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173 | --webapp-api] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--node-budget-dir DIR] [--admin-dir DIR]\ndn7-server credential-status SOCKET DAEMON_UID\ndn7-server verify-relay PRIVATE_DIR\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
+const USAGE: &str = "dn7-server --data-dir DIR [--origin http://localhost:5173 | --webapp-api] [--listen 127.0.0.1:18700] [--relay-dir DIR] [--agent-dir DIR] [--transfer-dir DIR] [--routes-dir DIR] [--metering-dir DIR] [--node-budget-dir DIR] [--admin-dir DIR] [--signup-socket SOCKET]\ndn7-server credential-status SOCKET DAEMON_UID\ndn7-server verify-relay PRIVATE_DIR\ndn7-server provision-admin --data-dir DIR --username NAME --role ROLE < private-password-input";
 
 enum Frontend {
     SameOrigin(String),
@@ -27,6 +27,7 @@ struct Config {
     metering: Option<PathBuf>,
     node_budget: Option<PathBuf>,
     admin: Option<PathBuf>,
+    signup: Option<PathBuf>,
     frontend: Frontend,
     listen: SocketAddr,
 }
@@ -39,6 +40,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
     let mut metering = None;
     let mut node_budget = None;
     let mut admin = None;
+    let mut signup = None;
     while let Some(key) = args.next() {
         if key == "--webapp-api" && frontend.is_none() {
             frontend = Some(Frontend::WebAppApi);
@@ -70,6 +72,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
             "--routes-dir" if routes.is_none() && !value.is_empty() => {
                 routes = Some(PathBuf::from(value))
             }
+            "--signup-socket" if signup.is_none() && !value.is_empty() => {
+                signup = Some(PathBuf::from(value))
+            }
             "--admin-dir" if admin.is_none() && !value.is_empty() => {
                 admin = Some(PathBuf::from(value))
             }
@@ -83,6 +88,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
         }
     }
     let listen = listen.unwrap_or_else(|| ([127, 0, 0, 1], 18700).into());
+    if signup.is_some() && matches!(frontend, Some(Frontend::WebAppApi)) {
+        return None;
+    }
     listen.ip().is_loopback().then_some(Config {
         data: data?,
         relay,
@@ -92,6 +100,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Option<Config> {
         metering,
         node_budget,
         admin,
+        signup,
         frontend: frontend.unwrap_or_else(|| Frontend::SameOrigin("http://localhost:5173".into())),
         listen,
     })
@@ -107,9 +116,12 @@ async fn serve(cfg: Config) -> Result<(), &'static str> {
         node_budget: cfg.node_budget.as_deref(),
     };
     let (app, controller) = match cfg.frontend {
-        Frontend::SameOrigin(origin) => {
-            dn7_server::control_plane_with_options(&cfg.data, &origin, dirs).await
-        }
+        Frontend::SameOrigin(origin) => match cfg.signup {
+            Some(socket) => {
+                dn7_server::enrollment_control_plane(&cfg.data, &origin, dirs, &socket).await
+            }
+            None => dn7_server::control_plane_with_options(&cfg.data, &origin, dirs).await,
+        },
         Frontend::WebAppApi => dn7_server::webapp_control_plane(&cfg.data, dirs).await,
     }
     .map_err(|e| match e {

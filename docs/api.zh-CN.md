@@ -10,6 +10,8 @@ OPTIONS 只允许对应路由支持的 GET、POST、PUT、DELETE 方法，请求
 
 ## 账户
 
+下表的注册接口仅用于使用外部邮箱的本机测试账户。DN7 用户名流程见[验证注册与年度改名](enrollment.zh-CN.md)。
+
 | 请求 | 请求体 | 成功响应 |
 | --- | --- | --- |
 | `POST /auth/register` | `{email,password}` | 201，注册后自动登录 |

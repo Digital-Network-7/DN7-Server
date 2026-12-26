@@ -650,4 +650,5 @@ async fn http_inputs_require_named_fields_and_preserve_duplicate_detection() {
     let page = empty(&app, user.request("GET", "identities"), 200).await;
     assert_eq!(page.value["items"], json!([]));
 }
+mod enrollment;
 mod webapp;
