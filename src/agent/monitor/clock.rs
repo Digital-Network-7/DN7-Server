@@ -44,6 +44,10 @@ impl Clock {
         self.current
     }
 
+    pub(crate) fn paused(&self) -> bool {
+        self.current.is_none()
+    }
+
     fn observe(&mut self, now: Reading) -> bool {
         let Some(anchor) = self.anchor else {
             return false;

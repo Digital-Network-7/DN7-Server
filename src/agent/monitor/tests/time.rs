@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn clock_displacement_blocks_history_for_hours_until_utc_returns_to_the_reference() {
+    for shift in [-5, 5, 10_800] {
+        let mut db = database();
+        let tx = db.transaction().unwrap();
+        let mut time = Timeline::new(&tx);
+        configure(&tx, ID, 1, policy(), NOW).unwrap();
+        time.advance(&tx, NOW + 60).unwrap();
+        let mut recorder = Recorder::default();
+        recorder
+            .record(&tx, &time.clock, sample(1, Some(9500), 1))
+            .unwrap();
+        let at = |t| time.start + Duration::from_secs(t);
+        for t in (70..=21_600).step_by(10) {
+            time.clock.tick(&tx, NOW + t + shift, at(t as u64)).unwrap();
+            assert_eq!(time.clock.current(), None);
+        }
+        recorder
+            .record(&tx, &time.clock, sample(2, Some(9500), 2))
+            .unwrap();
+        assert_eq!(
+            settings(&tx, ID).unwrap().unwrap().last_sample,
+            Some(NOW + 60)
+        );
+        assert_eq!(elapsed(&tx), 60);
+        assert_eq!(state(&tx, 21_600)["active"], json!([]));
+        let restored = NOW + 21_610;
+        time.clock.tick(&tx, restored, at(21_610)).unwrap();
+        assert_eq!(time.clock.current(), Some(restored));
+        assert_eq!(elapsed(&tx), 60);
+        recorder
+            .record(&tx, &time.clock, sample(3, Some(9500), 3))
+            .unwrap();
+        assert_eq!(
+            settings(&tx, ID).unwrap().unwrap().last_sample,
+            Some(restored)
+        );
+        assert_eq!(state(&tx, 21_610)["active"], json!([]));
+    }
+}
+
+#[test]
+fn clock_short_restart_uses_the_host_reading_without_crediting_the_gap() {
+    let mut db = database();
+    let tx = db.transaction().unwrap();
+    let mut time = Timeline::new(&tx);
+    configure(&tx, ID, 1, policy(), NOW).unwrap();
+    time.advance(&tx, NOW + 60).unwrap();
+    let at = time.start + Duration::from_secs(61);
+    time.clock.tick(&tx, NOW + 66, at).unwrap();
+    assert_eq!(time.clock.current(), None);
+    tx.commit().unwrap();
+    let tx = db.transaction().unwrap();
+    let mut restarted = Clock::default();
+    restarted
+        .start(&tx, NOW + 67, at + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(restarted.current(), Some(NOW + 67));
+    assert_eq!(elapsed(&tx), 60);
+}
+
+#[test]
 fn a_forward_jump_cannot_prune_recent_history_or_advance_alert_deadlines() {
     let mut db = database();
     let tx = db.transaction().unwrap();

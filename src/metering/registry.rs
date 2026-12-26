@@ -128,6 +128,9 @@ impl Registry {
     pub(crate) fn enabled(&self) -> bool {
         !self.policies.is_empty()
     }
+    pub(crate) fn dates_paused(&self) -> bool {
+        self.retention.as_ref().is_some_and(ledger::Clock::paused)
+    }
     pub(crate) fn tick_archive(
         &mut self,
         tx: &Transaction<'_>,

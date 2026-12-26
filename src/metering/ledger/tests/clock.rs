@@ -21,6 +21,54 @@ fn progress(tx: &Transaction<'_>) -> (i64, bool, i64) {
 }
 
 #[test]
+fn clock_displacement_never_redates_old_reports_after_correction_or_restart() {
+    for (shift, restart) in [(-5, false), (5, false), (5, true), (10_800, false)] {
+        let (mut db, b) = db();
+        let tx = db.transaction().unwrap();
+        let start = Instant::now();
+        let mut clock = Clock::start(&tx, read(start, 0, MONTH)).unwrap();
+        let a = request(peer());
+        let g = grant(&tx, &b, &a, N).unwrap();
+        for t in (10..=21_600).step_by(10) {
+            let now = MONTH + t + shift;
+            clock.tick(&tx, read(start, t as u64, now)).unwrap();
+            assert_eq!(progress(&tx), (0, false, 0));
+            if t == 10 {
+                Ledger::at(&tx, a.control, now * 1000)
+                    .unwrap()
+                    .report(report(&g, &a, 1, 4, 1, false))
+                    .unwrap();
+            }
+        }
+        let wall = MONTH + 21_610 + if restart { shift } else { 0 };
+        tx.commit().unwrap();
+        let tx = db.transaction().unwrap();
+        if restart {
+            // A new authority seals the prefix and closes the old control.
+            recover(&tx).unwrap();
+            clock = Clock::start(&tx, read(start, 21_610, wall)).unwrap();
+            clock.tick(&tx, read(start, 21_669, wall + 59)).unwrap();
+        } else {
+            clock.tick(&tx, read(start, 21_610, wall)).unwrap();
+        }
+        let sealed = i64::from(restart);
+        assert_eq!(progress(&tx), (0, false, sealed));
+        clock.tick(&tx, read(start, 21_670, wall + 60)).unwrap();
+        assert_eq!(progress(&tx), (0, true, sealed));
+        assert_eq!(totals(&tx, &b).known.high, 5);
+        assert!(
+            tx.query_row(
+                "SELECT utc_day IS NULL AND json_extract(totals,'$.high')=5 AND
+             (SELECT utc_day IS NULL FROM meter_archive_events) FROM meter_daily",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+    }
+}
+
+#[test]
 fn idle_new_year_rollover_seals_an_open_task_and_preserves_its_original_period() {
     let (mut db, b) = db();
     let tx = db.transaction().unwrap();

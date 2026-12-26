@@ -185,8 +185,11 @@ impl Store {
         std::thread::Builder::new()
             .name("dn7-sqlite".to_owned())
             .spawn(move || {
+                let mut diagnostics = clock::Diagnostics::default();
+                diagnostics.observe(&registry);
                 while let Some(job) = jobs.blocking_recv() {
                     job(&mut db, &mut registry);
+                    diagnostics.observe(&registry);
                 }
             })
             .map_err(|_| Error::Unavailable)?;

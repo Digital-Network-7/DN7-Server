@@ -102,6 +102,10 @@ impl Clock {
         self.interrupted = true;
     }
 
+    pub(in crate::metering) fn paused(&self) -> bool {
+        !self.trusted
+    }
+
     pub(in crate::metering) fn tick(&mut self, tx: &Transaction<'_>, now: Reading) -> Result<()> {
         let interval = now.verified_since(self.previous, CHECKPOINT);
         let uptime = now.mono.checked_duration_since(self.anchor.mono);
