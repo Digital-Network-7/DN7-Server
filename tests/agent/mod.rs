@@ -18,6 +18,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
+mod monitoring;
 mod routes;
 
 const ENROLL: &str = "/agent/v1/enrollment";

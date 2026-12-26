@@ -34,6 +34,7 @@ struct Live {
     // Absolute upper bound for a queued standby response. Agent V1 expires
     // after exactly three missed heartbeats, independently of standby traffic.
     last_heartbeat: Instant,
+    reports: bool,
     metrics: Option<Metrics>,
     event: oneshot::Sender<Body>,
 }
@@ -160,6 +161,13 @@ impl Registry {
         });
     }
 
+    /// Capability belongs to this authenticated incarnation only.
+    pub(super) fn reporting(&mut self, binding: Binding) -> Option<bool> {
+        let live = self.live.get(&binding.agent_id)?;
+        let (control, reports) = (live.control, live.reports);
+        (control.binding == binding && self.current(control)).then_some(reports)
+    }
+
     pub(super) fn devices(&self, tx: &Transaction<'_>, owner: &str) -> Result<Vec<Device>> {
         let mut items = Vec::new();
         for (binding, device_name) in storage::devices(tx, owner)? {
@@ -241,6 +249,7 @@ impl Registry {
             Live {
                 validity: installation.control.validity,
                 last_heartbeat: observed,
+                reports: request.supports_metrics,
                 control,
                 presence,
                 metrics: None,
@@ -326,6 +335,7 @@ mod tests {
             Live {
                 validity,
                 last_heartbeat: registry.origin,
+                reports: true,
                 control,
                 presence,
                 event,

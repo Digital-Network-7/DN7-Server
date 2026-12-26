@@ -108,6 +108,7 @@ fn check_request(browser: &Browser, req: &Request) -> Result<()> {
                         | "/api/v1/identities"
                         | "/api/v1/snippets"
                         | "/api/v1/account/usage"
+                        | "/api/v1/agent/monitoring/{agent_id}"
                         | "/api/v1/account/logins"
                         | "/admin/v1/accounts"
                         | "/admin/v1/operators"

@@ -49,7 +49,23 @@ HTTP 200 indicates success. An owner denial, conflict or rate limit returns `own
 ## Guarantees and recovery
 
 - Confirmation, replacement and revocation share the authorization transaction. Server sends `pairing.bound` and `agent.revoked` after commit. Replacement retains the logical device ID and creates a new Agent ID. A retired slot and either of its keys cannot enroll again.
-- Send `agent.register` on a fresh control connection for each boot or reconnect. A new registration supersedes the old connection. Only fresh, increasing heartbeat sequences on the current channel extend presence. A disconnect or three missed 30-second intervals makes the device offline. Server also caps the connection by the client, Server and CA certificate lifetimes using wall and monotonic clocks. A restart clears all online state and metrics.
-- Server stores only durable binding records, credential fingerprints, internal login generations and rate counters for this feature. Codes, previews and samples expire in memory. If the device misses the committed binding notice, revoke the abandoned installation and provision a fresh slot. Production recovery automation remains open.
+- Send `agent.register` on a fresh control connection for each boot or reconnect. A new registration supersedes the old connection. Only fresh, increasing heartbeat sequences on the current channel extend presence. A disconnect or three missed 30-second intervals makes the device offline. Server also caps the connection by the client, Server and CA certificate lifetimes using wall and monotonic clocks. A restart clears online state and live readings.
+- Server stores bindings, credential fingerprints, internal login generations and rate counters. Codes and previews expire in memory. Recording history requires the separate consent below. If the device misses the committed binding notice, revoke the abandoned installation and provision a fresh slot. Production recovery automation remains open.
+
+## History and alerts
+
+The owner opens `GET /monitoring/{agent_id}`. Use the installation ID, even after replacing an Agent on the same logical device. A missing, retired or foreign installation returns 404. The response includes both IDs, a policy revision, capability, live presence, last recorded heartbeat and sample times, history and alert episodes. Times are Server Unix seconds. A null reading means unknown.
+
+History starts disabled. The owner must enable local sampling on the Agent and connect it before consenting on Server. Use `PUT /monitoring/{agent_id}` with the session CSRF header and a quoted `If-Match` revision. The initial revision is 1. A stale write returns 412. A first activation without an online, metrics-capable Agent returns 409. This resource uses ordinary JSON.
+
+```json
+{"enabled":true,"cpu_percent":90,"memory_percent":90,"disk_percent":90,"confirm":true}
+```
+
+- Thresholds are whole percentages from 1 through 100. Three consecutive readings at or above a threshold open an alert. Two below resolve it. Missing values and connection changes break confirmation runs. Rule changes close outstanding resource episodes with a separate outcome.
+- After 90 seconds without recorded heartbeats the installation has an offline alert. Heartbeats without readings have a separate no-data alert. Live presence can go offline earlier. Disconnecting alone does not prove a resource recovered.
+- `period=hour|day|week` selects 60 one-minute, 96 fifteen-minute or 168 one-hour buckets ending at the observation time. Values are floored sample means in basis points or bits per second. Gaps are null. Byte counts and rates use decimal strings. Traffic totals include only comparable, consecutive 20–60 second intervals on one connection within the selected window. Check `traffic.seconds` for coverage. These totals measure the host independently of subscription usage or Relay billing.
+- Open episodes accompany each page of up to 20 closed episodes. Pass the returned `alerts.next` as `before` to read older records. Cursors belong to one installation. A PUT returns the first hour view. Read again after an interrupted write.
+- Disabling stops recording, closes alerts and preserves existing history until expiry. Samples and completed episodes age out after seven days, with bounded database cleanup. Revocation removes visibility immediately. Replacement requires new consent. History uses authenticated Agent reports only. No SSH probing, external notifications or production monitoring are enabled here.
 
 Run `cargo test --frozen --test api -- agent::` for [real local mTLS, recovery and rollback tests](../tests/agent/mod.rs).

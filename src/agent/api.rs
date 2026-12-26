@@ -21,6 +21,7 @@ const REVOKE: &str = "/api/v1/agent/revoke";
 
 pub(crate) fn routes() -> Router<State> {
     Router::new()
+        .merge(super::monitor::routes())
         .route("/api/v1/agent/devices", get(devices))
         .route("/api/v1/agent/routes", get(standby))
         .route(PREVIEW, post(owner))

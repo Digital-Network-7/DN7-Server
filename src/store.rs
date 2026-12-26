@@ -44,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0019_networks.sql"),
     include_str!("../migrations/0020_placement.sql"),
     include_str!("../migrations/0021_route_partitions.sql"),
+    include_str!("../migrations/0022_agent_monitoring.sql"),
 ];
 
 use crate::{agent, terminal, transfer};
@@ -224,6 +225,7 @@ impl Store {
                 let before = tx.total_changes();
                 crate::account::time::expire(&tx, observed)?;
                 crate::networks::tick(&tx, observed)?;
+                crate::agent::monitor::tick(&tx, observed)?;
                 let maintain = registry.needs_maintenance();
                 if maintain || tx.total_changes() != before {
                     if maintain {

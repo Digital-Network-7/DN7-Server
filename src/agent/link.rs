@@ -81,6 +81,7 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
         },
     )
     .await?;
+    let mut recorder = super::monitor::Recorder::default();
     let Some(mut event) = opened.event else {
         return Ok(());
     };
@@ -160,12 +161,21 @@ async fn connection(db: Store, transport: Arc<Transport>, io: TcpStream) -> Resu
                 let Body::Heartbeat(heartbeat) = message.body else {
                     return Err("invalid state".into());
                 };
-                let body = db
-                    .coordinated(move |_, _, registry| {
-                        Ok(registry.agents.heartbeat(control, heartbeat))
+                // Keep comparison state private to this socket. Only an accepted
+                // sequence can alter history. Publish it after the durable commit.
+                let (body, next) = db
+                    .coordinated(move |tx, now, registry| {
+                        let reply = registry.agents.heartbeat(control, heartbeat);
+                        if matches!(reply, Body::Received(_))
+                            && registry.agents.authorized(tx, peer.slot, control)?
+                        {
+                            recorder.accept(tx, now, heartbeat)?;
+                        }
+                        Ok((reply, recorder))
                     })
                     .await
                     .map_err(|_| "owner unavailable")?;
+                recorder = next;
                 send(
                     &mut socket,
                     Message {

@@ -2,6 +2,7 @@
 //! capability, historical routing or Relay grant during registration.
 mod api;
 mod link;
+pub(crate) mod monitor;
 mod policy;
 mod registry;
 mod storage;
